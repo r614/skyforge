@@ -72,6 +72,9 @@ def prime(tree, env, project):
     return cache.read_bytes()
 
 
+EXPERIMENTS = ("functions", "msvc", "combined")
+
+
 def worker(data):
     name, mode, paths, edit, driver, store, trial = data
     project = oss.PROJECTS[name]
@@ -79,6 +82,12 @@ def worker(data):
     env = os.environ.copy()
     if mode.startswith(("jobs-", "driver-jobs-")):
         env["CARGO_BUILD_JOBS"] = mode.rsplit("-", 1)[1]
+    if mode in EXPERIMENTS:
+        env["RUSTC"] = driver
+        if mode in ("functions", "combined"):
+            env["SKYFORGE_FUNCTIONS"] = "1"
+        if mode in ("msvc", "combined"):
+            env["SKYFORGE_MSVC_INCREMENTAL"] = "1"
     if mode in ("driver", "trace", "capped", "two") or mode.startswith(("lld", "driver-")):
         env.update(RUSTC=driver, SKYFORGE_SEMANTIC_DIR=store)
         if mode in ("capped", "lld1"):
@@ -106,8 +115,13 @@ def worker(data):
 
 def run(args, name, root, env):
     project = oss.PROJECTS[name]
-    checkouts, _, sha = oss.prepare(root, name, project, env, args.agents)
-    trees = checkouts[1:]
+    # A different partition or link plan needs its own uninterrupted history.
+    separate = any(mode in EXPERIMENTS for mode in args.modes)
+    count = args.agents * (len(args.modes) if separate else 1)
+    checkouts, _, sha = oss.prepare(root, name, project, env, count, copies=separate)
+    groups = {mode: checkouts[1+i*args.agents:1+(i+1)*args.agents] if separate
+              else checkouts[1:] for i, mode in enumerate(args.modes)}
+    trees = checkouts[1:1+args.agents]
     oss.emit(project=name, revision=project.revision, lock_sha256=sha,
              platform=platform.platform(), agents=args.agents, modes=args.modes,
              rustc=oss.command(root, env, "rustc", "-vV").strip(),
@@ -122,6 +136,13 @@ def run(args, name, root, env):
         raw = subprocess.check_output([sys.executable, __file__, "--worker"], input=json.dumps(data),
                                       env=env, text=True)
         record = json.loads(raw)
+        if mode in EXPERIMENTS and trial == -1:
+            # Audit placement outside the timed worker. Presence alone cannot
+            # prove either LLVM reuse or an incremental LINK update.
+            targets = [tree / "target/skyforge" for tree in copies]
+            record["function_objects"] = [
+                sum(len(p.name) == 37 for p in target.rglob("sf1*.o")) for target in targets]
+            record["link_databases"] = [len(list(target.rglob("*.ilk"))) for target in targets]
         if "tests_sha256" in record:
             if manifest is None:
                 manifest = record["tests_sha256"]
@@ -129,8 +150,9 @@ def run(args, name, root, env):
                 raise RuntimeError("test names or outcomes changed between waves")
         oss.emit(**record)
 
-    for tree in trees:
-        wave("cargo", 0, [tree], -2)
+    for mode in (args.modes if separate else ["cargo"]):
+        for tree in groups.get(mode, trees):
+            wave(mode if mode in EXPERIMENTS else "cargo", 0, [tree], -2)
     if args.launchers:
         flag, target = project.target
         subprocess.run(["pwsh", "-NoProfile", "-File", oss.ROOT / "tools/measure-launch.ps1",
@@ -139,7 +161,8 @@ def run(args, name, root, env):
     for trial in range(-1, args.rounds):
         modes = args.modes if trial % 2 == 0 else args.modes[::-1]
         for i, mode in enumerate(modes):
-            wave(mode, 10 + (trial + 1) * len(modes) + i, trees, trial)
+            edit = 10 + (trial + 1) * len(modes) + (0 if separate else i)
+            wave(mode, edit, groups[mode], trial)
 
 
 def main():
@@ -151,7 +174,7 @@ def main():
     parser.add_argument("--launchers", action="store_true",
                         help="compare the two Windows launchers on one unchanged checkout")
     parser.add_argument("--modes", nargs="+", default=["cargo", "driver", "capped"],
-                        choices=["cargo", "driver", "capped", "two", "lld", "lld1", "lld-1", "lld-4", "trace", "fresh",
+                        choices=[*EXPERIMENTS, "cargo", "driver", "capped", "two", "lld", "lld1", "lld-1", "lld-4", "trace", "fresh",
                                  "list", "no-run", "threads-1", "threads-4", "threads-8",
                                  "fresh-threads-1", "fresh-threads-4", "fresh-threads-8",
                                  "driver-threads-4", "jobs-1", "jobs-4", "jobs-8", "driver-jobs-4"])
@@ -162,6 +185,8 @@ def main():
         parser.error("invalid count")
     if len(set(args.modes)) != len(args.modes):
         parser.error("duplicate mode")
+    if any(m in ("msvc", "combined") for m in args.modes) and sys.platform != "win32":
+        parser.error("MSVC modes require Windows")
     if any(m.startswith("lld") for m in args.modes) and sys.platform != "win32":
         parser.error("LLD modes require Windows MSVC")
     args.driver = args.driver.resolve()

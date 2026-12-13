@@ -1,5 +1,27 @@
 # Skyforge performance log
 
+## Function-level codegen and incremental LINK on Windows 11, 2026-12-13
+
+**The native experiments reduced CPU in combination but did not speed up ripgrep.** Both remain disabled by default. The [focused commands](oss.md#focused-native-code-experiments) compare three concurrent, unrestricted Cargo release test builds with incremental compilation enabled. Each mode has three separate clones and targets. The benchmark alternates order, runs the same edit in each arm, primes compiler probes outside timing and checks all 115 test outcomes per checkout including the edit-specific oracle. The [raw ripgrep waves](results/windows/ripgrep-codegen.jsonl) include the pin, driver digest and all warmups. Only ripgrep was rerun for this change.
+
+| Mode | Median wave | Median aggregate CPU | Median peak job commit | Maximum job commit |
+| --- | ---: | ---: | ---: | ---: |
+| Cargo | 1,450 ms | 5,898 ms | 778.5 MiB | 782.2 MiB |
+| Function isolation | 1,472 ms | 6,055 ms | 776.5 MiB | 782.1 MiB |
+| Isolation + development LINK | 1,549 ms | 4,859 ms | 753.8 MiB | 755.2 MiB |
+
+Six measured waves per mode. The combined mode used 17.6% less measured process-tree CPU and 3.2% less median peak committed memory. It took 6.8% longer at the median. The first two combined waves took 4.666 and 6.570 seconds and remain in the results. Windows Job Object commit is distinct from resident memory. The combined mode disables dead-code elimination and identical-code folding at link time, so use ordinary Cargo for production validation. These data do not isolate a benefit from the linker alone.
+
+For individual invocations the median interval from Cargo's first compilation message to its run message fell from 1,086 to 1,055 ms in combined mode. The median from that run message to libtest's first harness message grew from 122 to 294 ms. Test execution through the result message took 6 and 9 ms respectively. These are observed boundaries, not attribution to any specific OS service. Time to the first compilation message alone was about 198 ms for Cargo. A 10× end-to-end target here would allow only 145 ms total.
+
+The initial diagnostic pilot rejected ripgrep's private `generate_digits` dependency and skipped LINK because of manifest flags. The revised driver keeps the callee at home with hidden external linkage and permits the manifest arguments. A separate trace reported 4 changed modules out of 418 with no full-link fallback. In the timed run each experimental checkout had one isolated function object at warmup. Tracing was off, so no per-wave LINK hit rate is claimed.
+
+### Native reuse check
+
+The [direct compiler probe](results/windows/function-probe.jsonl) puts 402 arithmetic functions in one module. After alternating between two edited functions, six of seven objects kept their filesystem identities, including the unchanged isolated function. Old objects were hard-linked outside rustc's garbage collector to prevent file ID recycling. Every executable was run. A separate caller test exercised ABI changes, a failed build, missing ILK state, disabling partitioning, custom link arguments and one codegen unit.
+
+On steps 2, 4 and 5, repeated edits to already isolated functions, median compilation took 354 ms with stock rustc, 189 ms with isolation and 177 ms with both experiments. LINK reported incremental updates on all three. The first splits on steps 1 and 3 forced full links and took 351 and 358 ms combined. This small sequential probe establishes a reuse mechanism. Its timings exclude Cargo, use a fixed order and include diagnostic tracing in the driver arms.
+
 ## Cargo startup and test execution on Windows 11, 2026-12-13
 
 **Correction to earlier warm numbers.** The benchmark environment used empty strings for the two rustc wrapper variables. With the pinned Cargo, `CARGO_LOG=cargo::util::rustc=trace` showed that fingerprinting an empty path failed and disabled the compiler information cache. Removing the variables restored hits. Changing the RUSTC path between arms can also evict the previous compiler's probes. The measurements below supersede earlier warm Cargo comparisons. They prime the current compiler before edits and verify that Cargo's probe file stays unchanged.

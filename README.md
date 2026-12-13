@@ -52,6 +52,8 @@ This uses nightly rustc for the entire command. It lets parsing, analysis and co
 
 The driver also saves the dependency graph and query results on disk. When a local incremental directory is missing it can recover semantic state without keeping a compiler in memory. An existing warm history takes priority. Use `python tools/rustc.py cargo test` to run the driver without Skyforge scheduling. Set `CARGO_INCREMENTAL=1` for direct release builds if you want checkpoints.
 
+The pinned LLVM driver can also isolate edited functions and request incremental MSVC links. Both experiments are off by default. The linker experiment changes release optimizations and is for development only. Run `python tools/rustc.py codegen` for a focused check.
+
 See the [driver notes](docs/driver.md) for compatibility limits and the [measurements](docs/benchmarks.md) for unrestricted warm Cargo comparisons.
 
 ## Choose which checkouts can share

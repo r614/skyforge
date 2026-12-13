@@ -11,7 +11,7 @@ SUFFIX = ".exe" if os.name == "nt" else ""
 
 def main(args):
     if not args:
-        sys.exit("usage: python tools/rustc.py setup | share test --release | cargo test | benchmark | oss PROJECT... | checkpoint")
+        sys.exit("usage: python tools/rustc.py setup | share test --release | cargo test | benchmark | oss PROJECT... | checkpoint | codegen")
     env = os.environ.copy()
     env["RUSTUP_TOOLCHAIN"] = PIN
     compiler = Path(subprocess.check_output(
@@ -46,8 +46,8 @@ def main(args):
     if args[0] == "oss":
         env["CARGO_HOME"] = str(ROOT / "target" / "benchmark-cargo")
         cmd = [sys.executable, ROOT / "tools/parallel.py", "--driver", driver, *args[1:]]
-    elif args[0] == "checkpoint":
-        cmd = [sys.executable, ROOT / "tools/checkpoint.py", driver]
+    elif args[0] in ("checkpoint", "codegen"):
+        cmd = [sys.executable, ROOT / "tools" / (args[0] + ".py"), driver]
     elif args[0] == "benchmark":
         cmd = [sys.executable, ROOT / "tools/warm.py", wrapper, wrapper, "--driver", driver, *args[1:]]
     else:

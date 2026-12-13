@@ -186,6 +186,17 @@ affect compilation.
   when comparing warm histories. A one-second idle setting permits quick
   cleanup. Admission time includes launch, handshake and any queueing.
 
+## Focused native-code experiments
+
+```sh
+python tools/rustc.py codegen
+python tools/rustc.py oss ripgrep --agents 3 --rounds 6 --modes cargo functions combined
+```
+
+The direct compiler check is small. The second command compares unrestricted warm Cargo tests against the function partitioner and the partitioner plus MSVC incremental linking. Use `msvc` for the linker alone. Both linker modes are development-only and require x64 Windows MSVC. See the [driver constraints](driver.md#function-level-reuse-and-incremental-linking).
+
+Selecting any of these three modes creates a separate set of temporary local clones per mode from a single pinned checkout. This preserves each compiler partition and each executable's native linker history across waves. Every mode receives the same edit for a given trial and checkout. Trial -2 seeds each copy serially. Trial -1 exercises the first edit and counts function object files and ILK databases after timing. Those counts establish availability only. Compare trials 0 and later. The benchmark leaves tracing off for these modes.
+
 ## Comparing warm edits
 
 Build the two revisions in release mode and save each executable under a

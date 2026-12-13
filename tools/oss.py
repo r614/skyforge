@@ -84,7 +84,7 @@ def environment(args):
     return env
 
 
-def prepare(root, name, project, env, agents):
+def prepare(root, name, project, env, agents, *, copies=False):
     def git(cwd, *args):
         return command(cwd, env, "git", "-c", "core.hooksPath=", "-c", "core.autocrlf=false", *args)
 
@@ -102,7 +102,10 @@ def prepare(root, name, project, env, agents):
     trees = [base]
     for index in range(agents):
         tree = root / f"a{index}"
-        git(base, "worktree", "add", "--detach", "-q", tree, project.revision)
+        if copies:
+            git(root, "clone", "--quiet", "--no-hardlinks", base, tree)
+        else:
+            git(base, "worktree", "add", "--detach", "-q", tree, project.revision)
         (tree / "Cargo.lock").write_bytes(lock)
         trees.append(tree)
     original = (base / project.source).read_text(encoding="utf-8")

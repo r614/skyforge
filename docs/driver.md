@@ -43,3 +43,26 @@ With tracing enabled the driver wraps the original query providers and counts ac
 Run `python tools/rustc.py checkpoint` to race two publishers, restore into three concurrent readers, test changed code, verify private history precedence and exercise failure and incomplete-cache paths. The timed comparisons use metadata-only compilation in fresh incremental directories.
 
 On Windows MSVC, `SKYFORGE_RUST_LLD=1` requests the bundled rust-lld when the project has no explicit linker or flavor. `SKYFORGE_LLD_JOBS` optionally caps its parallelism at 1 through 255. Both are experimental. A different linker can change output and compatibility. Use the ordinary toolchain for final validation.
+
+## Function-level reuse and incremental linking
+
+These experiments require the pinned driver and an incremental build. Use separate target directories when comparing modes. Cargo can consider an old output fresh when only driver environment variables change. Keep each history local to one trusted checkout. Both switches default to off.
+
+* `SKYFORGE_FUNCTIONS=1` wraps the [pinned monomorphization partitioner](https://github.com/rust-lang/rust/blob/d080e7dff1b0fc54541545252818f8cccf995d05/compiler/rustc_monomorphize/src/partitioning.rs). A cold build keeps its normal partition. Once there are work products, a changed optimized MIR node can nominate a local nongeneric function. Its stable definition hash names a dedicated unit. The next compilation reads those names from the previous work-product map to retain placement. Rustc validates dependencies and owns object and bitcode reuse throughout.
+* `SKYFORGE_MSVC_INCREMENTAL=1` opts into **development linking** for incremental x64 Windows MSVC executables and tests. It changes the final link to `/OPT:NOREF,NOICF /INCREMENTAL`. This keeps otherwise unused code and disables identical-code folding. Executable size, addresses, resource use and link success can differ from a normal release build. Validate releases in a clean ordinary Cargo target.
+
+For example, after setup, use a dedicated PowerShell process in a checkout and point the script path at Skyforge.
+
+```powershell
+$env:CARGO_INCREMENTAL = "1"
+$env:CARGO_TARGET_DIR = "$PWD/target/sf-dev"
+$env:SKYFORGE_FUNCTIONS = "1"
+$env:SKYFORGE_MSVC_INCREMENTAL = "1"
+& C:/path/to/skyforge/tools/skyforge.ps1 { cargo test --release }
+```
+
+The partitioner adds at most four units within rustc's codegen-unit budget. It favors retained placements and leaves the entry point and explicit linkage alone. Each selected root can bring up to 16 local dependencies. It follows rustc's used-item edges to replicate private inline copies and restores hidden external linkage for internalized functions that now have callers across units. Unsupported edges, coverage, sanitizers, PGO and linker-plugin LTO skip the transformation. This rebuilds partition maps in the compiler arena and can increase transient memory. The first split recompiles the original unit. Inlining and ThinLTO can invalidate other units. No additional compiler process or placement database stays resident.
+
+The linker path uses fresh hard-link aliases without rustc's per-invocation suffix. If a name is occupied, the timestamp appears coarse or future-dated, or a link fails, the compiler keeps its original input. The driver emits the pinned compiler's x64 COFF undefined-symbol list at a stable path using the toolchain's object writer. Native LINK owns the private executable, PDB and ILK and decides when to relink everything. Use a filesystem with reliable timestamps. This trusts native linker timestamp checks and does not authenticate files. External linker overrides, most custom arguments, explicit object output and saved temporaries bypass this path. The Windows manifest switches used by ripgrep and `/WX` are allowed.
+
+With `SKYFORGE_TRACE=1`, `isolated` and `retained` count placement decisions. `stable_objects` counts paths prepared for LINK. None proves reuse. Run `python tools/rustc.py codegen` to hold old object file identities across alternating edits, execute each new binary, exercise ABI changes and compilation failure, and capture English LINK diagnostics on Windows. An explicit full-link fallback overrides a changed-module report. A missing message is inconclusive.

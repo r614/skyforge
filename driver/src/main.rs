@@ -1,13 +1,17 @@
 #![feature(rustc_private)]
 #![deny(unsafe_code)]
 
+extern crate rustc_attr_ir;
 extern crate rustc_codegen_ssa;
+extern crate rustc_data_structures;
 extern crate rustc_driver;
 extern crate rustc_interface;
 extern crate rustc_metadata;
 extern crate rustc_middle;
 extern crate rustc_session;
+extern crate rustc_span;
 extern crate rustc_structures;
+extern crate rustc_symbol_mangling;
 
 use rustc_codegen_ssa::{traits::CodegenBackend, CompiledModules, CrateInfo, TargetConfig};
 use rustc_driver::{Callbacks, Compilation};
@@ -20,6 +24,8 @@ use rustc_session::{
 };
 use rustc_structures::CrateType;
 
+mod functions;
+mod link;
 #[path = "../../src/protocol.rs"]
 mod protocol;
 mod queries;
@@ -112,6 +118,7 @@ impl Callbacks for Driver {
                 }
             }
         }
+        let incremental_link = link::configure(config, self.trace);
         self.checkpoint = semantic::Checkpoint::prepare(config, self.trace);
         let trace = self.trace;
         if trace {
@@ -129,7 +136,12 @@ impl Callbacks for Driver {
                 None,
                 &sess.target,
             );
-            Box::new(Backend { inner, trace, link })
+            Box::new(Backend {
+                inner,
+                trace,
+                link,
+                incremental_link,
+            })
         }));
     }
 
@@ -164,6 +176,7 @@ impl Callbacks for Driver {
 }
 
 struct Backend {
+    incremental_link: bool,
     link: Option<String>,
     inner: Box<dyn CodegenBackend>,
     trace: bool,
@@ -202,6 +215,11 @@ impl CodegenBackend for Backend {
     }
     fn provide(&self, providers: &mut Providers) {
         self.inner.provide(providers);
+        if self.name() == "llvm"
+            && env::var_os("SKYFORGE_FUNCTIONS").as_deref() == Some("1".as_ref())
+        {
+            functions::install(&mut providers.queries);
+        }
         if self.trace {
             queries::install(&mut providers.queries);
         }
@@ -269,13 +287,18 @@ impl CodegenBackend for Backend {
         &self,
         sess: &Session,
         modules: CompiledModules,
-        info: CrateInfo,
+        mut info: CrateInfo,
         metadata: EncodedMetadata,
         outputs: &OutputFilenames,
     ) {
         let start = Instant::now();
         let slot = acquire_link(self.link.as_deref());
         let linking = Instant::now();
+        let modules = if self.incremental_link {
+            link::prepare(sess, modules, &mut info, self.trace)
+        } else {
+            modules
+        };
         self.inner.link(sess, modules, info, metadata, outputs);
         if self.trace {
             eprintln!(
