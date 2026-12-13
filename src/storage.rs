@@ -1,6 +1,11 @@
 //! On-demand file accounting. A scan racing rustc's cleanup is approximate.
 //! Allocation excludes directory overhead and can double-count shared extents.
-use std::{collections::HashMap, ffi::OsStr, fs, io, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    ffi::OsStr,
+    fs, io,
+    path::Path,
+};
 
 #[derive(Default, Debug)]
 pub struct Usage {
@@ -9,6 +14,8 @@ pub struct Usage {
     pub bitcode: u64,
     pub objects: u64,
     pub unique_objects: u64,
+    pub latest_objects: u64,
+    pub baseline_links: u64,
     /// File lengths summed over all paths.
     pub logical: u64,
     /// File lengths and filesystem allocation counted once per file identity.
@@ -19,6 +26,9 @@ pub struct Usage {
 pub fn measure(path: &Path) -> io::Result<Usage> {
     let mut usage = Usage::default();
     let mut files = HashMap::new();
+    let mut baseline = HashSet::new();
+    let mut sessions = HashMap::<_, Vec<_>>::new();
+    let mut latest = HashMap::new();
     let mut pending = vec![path.to_owned()];
     while let Some(path) = pending.pop() {
         // Finalized sessions can disappear between enumeration and inspection.
@@ -59,6 +69,27 @@ pub fn measure(path: &Path) -> io::Result<Usage> {
             usage.bitcode += u64::from(extension == Some("bc"));
             usage.objects += u64::from(object);
             usage.logical += length;
+            // Count surviving baseline links in the newest finalized session
+            // only. A fork may still contain an older, unmodified seed.
+            if let Some(session) = path.parent() {
+                if let Some(lineage) = session.ancestors().nth(2).and_then(Path::file_name) {
+                    if lineage.to_string_lossy().starts_with("base-") && object {
+                        baseline.insert(id);
+                    } else if lineage.to_string_lossy().starts_with("tree-") {
+                        if name == "dep-graph.bin" {
+                            let selected = latest
+                                .entry(session.parent().unwrap().to_owned())
+                                .or_insert_with(|| session.to_owned());
+                            if session > selected.as_path() {
+                                *selected = session.to_owned();
+                            }
+                        }
+                        if object {
+                            sessions.entry(session.to_owned()).or_default().push(id);
+                        }
+                    }
+                }
+            }
             // A hard link can have any extension. Count each identity as
             // an object if any name for it is an object, regardless of order.
             let seen_object = files.entry(id).or_insert_with(|| {
@@ -72,6 +103,13 @@ pub fn measure(path: &Path) -> io::Result<Usage> {
             }
         }
     }
+    for path in latest.values() {
+        if let Some(objects) = sessions.get(path) {
+            usage.latest_objects += objects.len() as u64;
+            usage.baseline_links +=
+                objects.iter().filter(|id| baseline.contains(*id)).count() as u64;
+        }
+    }
     Ok(usage)
 }
 
@@ -82,7 +120,7 @@ fn info(_: &Path, m: &fs::Metadata) -> io::Result<((u64, u64), u64, u64)> {
 }
 
 #[cfg(windows)]
-#[derive(Default, Hash, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, Hash, PartialEq, Eq)]
 #[repr(C)]
 struct FileId {
     volume: u64,

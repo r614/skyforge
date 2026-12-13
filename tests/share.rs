@@ -1,150 +1,23 @@
 //! Exercise real Git checkouts and Cargo binaries. No mocked compiler.
+#[path = "../src/fixture.rs"]
+mod fixture;
+use fixture::{checked, Fixture};
 use std::{
-    env, fs,
-    net::TcpListener,
-    path::{Path, PathBuf},
+    fs,
     process::{Command, Output, Stdio},
     time::{Duration, Instant},
 };
 
-const BIN: &str = env!("CARGO_BIN_EXE_cargo-skyforge");
-struct Fixture {
-    root: PathBuf,
-    trees: Vec<PathBuf>,
-    port: String,
-}
-fn git(cwd: &Path, args: &[&str]) {
-    let o = Command::new("git")
-        .current_dir(cwd)
-        .args(args)
-        .output()
-        .unwrap();
-    success(o);
-}
 fn success(out: Output) -> String {
-    let msg = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(out.status.success(), "{msg}");
-    msg
+    checked(out).unwrap()
 }
 
 impl Fixture {
     fn new(modules: usize, agents: usize) -> Self {
-        let port = TcpListener::bind(("127.0.0.1", 0))
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port()
-            .to_string();
-        let root = env::temp_dir().join(format!("shared rust {} {port}", std::process::id()));
-        fs::create_dir(&root).unwrap();
-        // Use Git's own absolute spelling, including macOS /private/tmp.
-        git(&root, &["init", "-q", "base"]);
-        let base = root.join("base");
-        let path = success(
-            Command::new("git")
-                .current_dir(&base)
-                .args(["rev-parse", "--show-toplevel"])
-                .output()
-                .unwrap(),
-        );
-        let base = PathBuf::from(path.lines().next().unwrap())
-            .components()
-            .collect::<PathBuf>();
-        let trees = std::iter::once(base.clone())
-            .chain((0..agents).map(|i| base.parent().unwrap().join(format!("agent {i}"))))
-            .collect();
-        fs::write(base.join("Cargo.toml"),"[package]\nname='example'\nversion='0.1.0'\nedition='2021'\n[workspace]\n[features]\nalt=[]\n[profile.release]\nincremental=true\ncodegen-units=64\n").unwrap();
-        fs::create_dir(base.join("src")).unwrap();
-        let mut lib = String::from(
-            r#"
-mod input;
-#[test] fn local(){
- let dir=std::env::current_dir().unwrap();
- assert_eq!(std::path::Path::new(env!("CARGO_MANIFEST_DIR")),dir);
- let expected=std::fs::read_to_string(dir.join("expected")).unwrap();
- assert_eq!(input::value(),expected.trim().parse::<u64>().unwrap());
- assert_eq!(cfg!(feature="alt"),std::env::var_os("EXPECT_ALT").is_some());
-}
-"#,
-        );
-        for i in 0..modules {
-            lib.push_str(&format!("mod m{i};\n"));
-            let mut m = String::new();
-            for j in 0..32 {
-                m.push_str(&format!("#[inline(never)] pub fn f{j}(mut x:u64)->u64{{for _ in 0..{}{{x=x.wrapping_mul({}).rotate_left({})^123;}}x}}\n",j+2,i+13,j+1));
-            }
-            m.push_str("#[test] fn exercise(){");
-            for j in 0..32 {
-                m.push_str(&format!("std::hint::black_box(f{j}(123));"));
-            }
-            m.push('}');
-            fs::write(base.join(format!("src/m{i}.rs")), m).unwrap();
-        }
-        fs::write(base.join("src/lib.rs"), lib).unwrap();
-        Self::edit(&base, 0);
-        git(&base, &["add", "."]);
-        git(
-            &base,
-            &[
-                "-c",
-                "user.name=Fixture",
-                "-c",
-                "user.email=fixture@example.org",
-                "-c",
-                "commit.gpgsign=false",
-                "commit",
-                "-qm",
-                "seed",
-            ],
-        );
-        Self { root, trees, port }
-    }
-    fn edit(dir: &Path, n: usize) {
-        fs::write(
-            dir.join("src/input.rs"),
-            format!("pub fn value()->u64{{{n}}}\n"),
-        )
-        .unwrap();
-        fs::write(dir.join("expected"), n.to_string()).unwrap();
-    }
-    fn checkout(&self) {
-        for (i, t) in self.trees.iter().enumerate().skip(1) {
-            git(
-                &self.trees[0],
-                &["worktree", "add", "-q", "--detach", t.to_str().unwrap()],
-            );
-            Self::edit(t, i);
-        }
+        Self::create(env!("CARGO_BIN_EXE_cargo-skyforge").into(), modules, agents).unwrap()
     }
     fn cmd(&self, i: usize) -> Command {
-        let mut c = Command::new(BIN);
-        for key in [
-            "CARGO_TARGET_DIR",
-            "CARGO_BUILD_BUILD_DIR",
-            "RUSTC_WRAPPER",
-            "RUSTC_WORKSPACE_WRAPPER",
-            "SKYFORGE_INNER_WRAPPER",
-            "SKYFORGE_IN_COMPILER",
-            "SKYFORGE_SHARE",
-            "SKYFORGE_INTERNAL_STORE",
-            "SKYFORGE_INTERNAL_ROOTS",
-            "SKYFORGE_INTERNAL_SOURCE",
-            "EXPECT_ALT",
-        ] {
-            c.env_remove(key);
-        }
-        c.arg("skyforge")
-            .current_dir(&self.trees[i])
-            .env("SKYFORGE_PORT", &self.port)
-            .env("SKYFORGE_JOBS", "8")
-            .env("SKYFORGE_LINK_JOBS", "8")
-            .env("SKYFORGE_TRACE", "1")
-            .env("SKYFORGE_WORKTREES", env::join_paths(&self.trees).unwrap());
-        c
+        self.command(i, true).unwrap()
     }
     fn build(&self, i: usize, shared: bool) -> Command {
         let mut cmd = self.cmd(i);
@@ -172,18 +45,13 @@ mod input;
         success(self.cmd(0).arg("stats").output().unwrap())
     }
 }
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
-    }
-}
 
 #[test]
 fn incremental_history_across_new_worktrees() {
     let f = Fixture::new(2, 2);
     let base = success(f.build(0, true).output().unwrap());
     assert!(base.contains("skyforge: cold"), "{base}");
-    f.checkout();
+    f.checkout().unwrap();
     let (_, outputs) = f.wave(true);
     for output in outputs {
         assert!(output.contains("skyforge: candidate"), "{output}");
@@ -209,7 +77,7 @@ fn incremental_history_across_new_worktrees() {
     let failed = f.build(2, true).output().unwrap();
     assert!(!failed.status.success());
     assert!(String::from_utf8_lossy(&failed.stderr).contains("E0308"));
-    Fixture::edit(t, 876);
+    Fixture::edit(t, 876).unwrap();
     let fixed = success(f.build(2, true).output().unwrap());
     assert!(fixed.contains("skyforge: candidate"), "{fixed}");
     // Independent cold builds must agree on each tree's own runtime oracle.
@@ -218,7 +86,7 @@ fn incremental_history_across_new_worktrees() {
 #[test]
 fn cold_fanout() {
     let f = Fixture::new(2, 3);
-    f.checkout();
+    f.checkout().unwrap();
     let (_, outputs) = f.wave(true);
     assert_eq!(
         outputs
@@ -242,7 +110,7 @@ fn cold_fanout() {
 #[ignore = "benchmark with real parallel release builds"]
 fn benchmark() {
     let f = Fixture::new(48, 3);
-    f.checkout();
+    f.checkout().unwrap();
     let start = Instant::now();
     success(f.build(0, true).output().unwrap());
     println!("baseline {:?}", start.elapsed());
@@ -306,8 +174,8 @@ fn main() {
         ),
     )
     .unwrap();
-    git(base, &["add", "."]);
-    git(
+    fixture::git(base, &["add", "."]).unwrap();
+    fixture::git(
         base,
         &[
             "-c",
@@ -320,8 +188,9 @@ fn main() {
             "-qm",
             "generated inputs",
         ],
-    );
-    f.checkout();
+    )
+    .unwrap();
+    f.checkout().unwrap();
     for (i, t) in f.trees.iter().enumerate().skip(1) {
         fs::write(
             t.join("child/src/lib.rs"),
@@ -337,7 +206,7 @@ fn main() {
         );
     }
     // Return to the baseline with a new source edit and verify against disk.
-    Fixture::edit(base, 1234);
+    Fixture::edit(base, 1234).unwrap();
     fs::write(base.join("child/src/lib.rs"), "pub fn read()->usize{1234}").unwrap();
     success(f.build(0, true).output().unwrap());
 }
@@ -346,18 +215,68 @@ fn main() {
 #[ignore]
 fn warm_edits() {
     let f = Fixture::new(48, 3);
-    f.checkout();
+    f.checkout().unwrap();
     let start = Instant::now();
     success(f.build(0, true).output().unwrap());
     println!("baseline {:?}", start.elapsed());
     for edit in 0..=3 {
         for (i, t) in f.trees.iter().enumerate().skip(1) {
-            Fixture::edit(t, edit * 100 + i);
+            Fixture::edit(t, edit * 100 + i).unwrap();
         }
         for shared in [false, true] {
             let (elapsed, out) = f.wave(shared);
             assert!(out.iter().all(|o| o.contains("49 passed")));
             println!("edit={edit} shared={shared} elapsed={elapsed:?}");
         }
+    }
+}
+
+#[test]
+fn survives_parallel_edits_without_mutating_baseline() {
+    fn contents(root: &std::path::Path) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+        let mut files = std::collections::BTreeMap::new();
+        for entry in fs::read_dir(root).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                files.extend(contents(&path));
+            } else {
+                files.insert(path.clone(), fs::read(path).unwrap());
+            }
+        }
+        files
+    }
+    let f = Fixture::new(8, 2);
+    f.checkout().unwrap();
+    let base = &f.trees[0];
+    fs::write(base.join("src/input.rs"), "compile_error!(\"broken\");").unwrap();
+    assert!(!f.build(0, true).output().unwrap().status.success());
+    assert!(f.stats().contains("sessions=0 "));
+    Fixture::edit(base, 0).unwrap();
+    success(f.build(0, true).output().unwrap());
+    let unit = fs::read_dir(base.join(".git/skyforge/v3"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let baseline = fs::read_dir(unit).unwrap().next().unwrap().unwrap().path();
+    let original = contents(&baseline);
+    assert!(original.keys().any(|p| p.ends_with("dep-graph.bin")));
+    for round in 0..3 {
+        for (i, tree) in f.trees.iter().enumerate().skip(1) {
+            Fixture::edit(tree, 100 * round + i).unwrap();
+        }
+        for output in f.wave(true).1 {
+            assert!(
+                output.contains(if round == 0 {
+                    "source=baseline"
+                } else {
+                    "source=private"
+                }),
+                "{output}"
+            );
+            assert!(output.contains("9 passed"));
+        }
+        assert_eq!(contents(&baseline), original);
     }
 }

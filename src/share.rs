@@ -10,7 +10,7 @@ use std::{
     process::Command,
 };
 
-const VERSION: &str = "skyforge/v2";
+const VERSION: &str = "skyforge/v3";
 const MAPS: &str = "SKYFORGE_INTERNAL_ROOTS";
 const ROOT: &str = "SKYFORGE_INTERNAL_SOURCE";
 const STORE: &str = "SKYFORGE_INTERNAL_STORE";
@@ -128,14 +128,14 @@ impl Repo {
     pub fn stats(&self) -> io::Result<()> {
         let stats = crate::storage::measure(&self.store)?;
         println!(
-            "store={}\nroots={} histories={} sessions={} objects={} bitcode={} logical_bytes={} unique_bytes={} allocated_bytes={} unique_objects={}",
+            "store={}\nroots={} histories={} sessions={} objects={} bitcode={} logical_bytes={} unique_bytes={} allocated_bytes={} unique_objects={} latest_objects={} baseline_links={}",
             self.store.display(),
             self.roots.len(),
             stats.histories,
             stats.sessions,
             stats.objects,
             stats.bitcode,
-            stats.logical, stats.unique, stats.allocated, stats.unique_objects
+            stats.logical, stats.unique, stats.allocated, stats.unique_objects, stats.latest_objects, stats.baseline_links
         );
         Ok(())
     }
@@ -147,7 +147,10 @@ pub fn enabled() -> bool {
 
 pub struct Plan {
     pub args: Vec<OsString>,
-    pub dir: PathBuf,
+    dir: PathBuf,
+    baseline: PathBuf,
+    idx: usize,
+    publishing: bool,
     pub cold_key: u64,
 }
 
@@ -241,36 +244,143 @@ impl Plan {
             args.iter().any(|s| s == "--test"),
             kinds,
         ));
-        let dir = repo.store.join(format!("unit-{unit:016x}"));
-        fs::create_dir_all(&dir)?;
+        let unit = repo.store.join(format!("unit-{unit:016x}"));
+        fs::create_dir_all(&unit)?;
+        // Different Cargo target locks must not share writable bitcode.
+        let owner = fingerprint((&repo.root, &args[idx]));
+        let dir = unit.join(format!("tree-{owner:016x}"));
+        let baseline = unit.join(format!("base-{:016x}", fingerprint(&repo.roots)));
         let mut changed = args.to_vec();
-        let mut incr = OsString::from("incremental=");
-        incr.push(&dir);
-        changed[idx] = incr;
-        // The entire list must be identical, including order. Supplying just
-        // the active root changes rustc's command-line fingerprint each time.
+        // Absolute --out-dir can invalidate every CGU even when rustc
+        // accepts the dep graph. Keep the exact same output location.
+        if let Some(i) = args.iter().position(|a| a == "--out-dir") {
+            if let Ok(rel) = Path::new(&args[i + 1]).strip_prefix(&cwd) {
+                if !rel.as_os_str().is_empty()
+                    && rel
+                        .components()
+                        .all(|c| matches!(c, std::path::Component::Normal(_)))
+                {
+                    changed[i + 1] = rel.into();
+                }
+            }
+        }
         for root in repo.roots {
             let mut map = OsString::from("--remap-path-prefix=");
             map.push(root);
             map.push("=/skyforge/src");
             changed.push(map);
         }
-        let cold_key = if has_seed(&dir) { 0 } else { fingerprint(&dir) };
+        let cold_key = if dir.is_dir() || baseline.is_dir() {
+            0
+        } else {
+            fingerprint(&baseline)
+        };
         Ok(Some(Self {
             args: changed,
             dir,
+            baseline,
             cold_key,
+            idx,
+            publishing: false,
         }))
     }
 
-    pub fn trace(&self) {
+    // Recheck after acquiring the lease. An earlier producer may just have
+    // published. No rustc invocation ever points into a published baseline.
+    pub fn admit(&mut self) {
+        let mut source = "private";
+        if !self.dir.is_dir() {
+            if self.baseline.is_dir() {
+                source = "baseline";
+                if let Err(e) = fork(&self.baseline, &self.dir) {
+                    eprintln!("skyforge: seed unavailable ({e}), using private history");
+                }
+            } else if let Ok(stage) = staging(&self.baseline) {
+                self.dir = stage;
+                self.publishing = true;
+                source = "producer";
+            }
+        }
+        let mut incr = OsString::from("incremental=");
+        incr.push(&self.dir);
+        self.args[self.idx] = incr;
         if variable("SKYFORGE_TRACE").is_some() {
             let state = if has_seed(&self.dir) {
                 "candidate"
             } else {
                 "cold"
             };
-            eprintln!("skyforge: {state} {}", self.dir.display());
+            eprintln!(
+                "skyforge: {state} {} source={source}{}",
+                self.dir.display(),
+                crate::trace_tag()
+            );
         }
     }
+
+    pub fn finish(&self, success: bool) {
+        if !self.publishing {
+            return;
+        }
+        if success && has_seed(&self.dir) {
+            match fs::rename(&self.dir, &self.baseline) {
+                Ok(()) => return,
+                Err(e) if !self.baseline.is_dir() => eprintln!("skyforge: publication failed: {e}"),
+                _ => {}
+            }
+        }
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn staging(dest: &Path) -> io::Result<PathBuf> {
+    let stage = dest.with_extension(format!("{}-working", std::process::id()));
+    fs::create_dir(&stage)?;
+    Ok(stage)
+}
+
+// Copy only from a closed, immutable producer. Rustc hard-links *all*
+// files into a working session, but codegen writes pre-LTO bitcode in
+// place. Sharing .bc across writers can cause wrong code or Windows 1224.
+// Native objects are installed by unlink-and-replace (rustc_fs_util).
+fn fork(base: &Path, dest: &Path) -> io::Result<()> {
+    let stage = staging(dest)?;
+    let result = copy_snapshot(base, &stage, 0).and_then(|()| {
+        if !has_seed(&stage) {
+            return Err(io::Error::other("missing finalized session"));
+        }
+        fs::rename(&stage, dest)
+    });
+    if result.is_err() {
+        let _ = fs::remove_dir_all(stage);
+    }
+    result
+}
+
+fn copy_snapshot(from: &Path, to: &Path, depth: usize) -> io::Result<()> {
+    for item in fs::read_dir(from)? {
+        let item = item?;
+        let name = item.file_name();
+        let kind = item.file_type()?;
+        let src = item.path();
+        let dst = to.join(&name);
+        if kind.is_dir() && depth < 2 {
+            if name.to_string_lossy().ends_with("-working") {
+                continue;
+            }
+            fs::create_dir(&dst)?;
+            copy_snapshot(&src, &dst, depth + 1)?;
+        } else if kind.is_file() {
+            if depth == 2
+                && matches!(src.extension().and_then(OsStr::to_str), Some("o" | "obj"))
+                && fs::hard_link(&src, &dst).is_ok()
+            {
+                continue;
+            }
+            fs::copy(src, dst)?;
+        } else {
+            return Err(io::Error::other("unexpected incremental entry"));
+        }
+    }
+    Ok(())
 }

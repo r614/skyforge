@@ -1,4 +1,5 @@
 #![deny(unsafe_code)]
+mod benchmark;
 mod broker;
 #[cfg(windows)]
 mod resources;
@@ -17,6 +18,7 @@ const HELP: &str = "cargo skyforge <cargo-command> [arguments...]
 cargo skyforge status
 cargo skyforge share <cargo-command> [arguments...]
 cargo skyforge stats
+cargo skyforge benchmark [--help]
 
 Examples:
   cargo skyforge share test --release
@@ -58,6 +60,10 @@ fn subcommand(args: &[OsString]) -> io::Result<ExitCode> {
         }
         Some("-V" | "--version") => {
             println!("cargo-skyforge {}", env!("CARGO_PKG_VERSION"));
+            return Ok(ExitCode::SUCCESS);
+        }
+        Some("benchmark") => {
+            benchmark::run(&args[1..])?;
             return Ok(ExitCode::SUCCESS);
         }
         Some("stats") => {
@@ -146,6 +152,14 @@ fn links_executable(args: &[OsString]) -> bool {
         })
 }
 
+fn trace_tag() -> String {
+    env::var("SKYFORGE_TRACE_TAG")
+        .ok()
+        .filter(|s| !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .map(|s| format!(" tag={s}"))
+        .unwrap_or_default()
+}
+
 fn wrapper(compiler: &OsStr, args: &[OsString]) -> io::Result<ExitCode> {
     let inner = variable("SKYFORGE_INNER_WRAPPER");
     if inner.as_deref().is_some_and(is_self) {
@@ -154,7 +168,7 @@ fn wrapper(compiler: &OsStr, args: &[OsString]) -> io::Result<ExitCode> {
     let compiling = value(args, "--crate-name").is_some()
         && value(args, "--out-dir").is_some()
         && env::var_os("SKYFORGE_IN_COMPILER").is_none();
-    let plan = if compiling {
+    let mut plan = if compiling {
         match share::Plan::prepare(compiler, args) {
             Ok(p) => p,
             Err(e) => {
@@ -165,12 +179,12 @@ fn wrapper(compiler: &OsStr, args: &[OsString]) -> io::Result<ExitCode> {
     } else {
         None
     };
-    let args = plan.as_ref().map_or(args, |p| p.args.as_slice());
+
     let bypass = inner
         .as_ref()
         .is_some_and(|p| Path::new(p).file_stem() == Some(OsStr::new("sccache")))
         && (plan.is_some()
-            || (variable("SKYFORGE_INTERNAL_STORE").is_some()
+            || ((share::enabled() || variable("SKYFORGE_INTERNAL_STORE").is_some())
                 && args
                     .iter()
                     .any(|s| s.to_string_lossy().starts_with("incremental="))));
@@ -187,12 +201,19 @@ fn wrapper(compiler: &OsStr, args: &[OsString]) -> io::Result<ExitCode> {
         .as_ref()
         .is_some_and(|w| Path::new(w).file_stem() == Some(OsStr::new("sccache")))
         && (share::enabled() || variable("SKYFORGE_INTERNAL_STORE").is_some())
+        && !bypass
     {
-        cmd.env("SCCACHE_ALLOW_INCREMENTAL", "1");
+        // sccache 0.18 exits before checking rustc args when these
+        // Cargo switches are 1. Cargo has already consumed them.
+        for key in ["CARGO_INCREMENTAL", "CARGO_BUILD_INCREMENTAL"] {
+            if variable(key).as_deref() == Some(OsStr::new("1")) {
+                cmd.env_remove(key);
+            }
+        }
     }
     let trace = compiling && variable("SKYFORGE_TRACE").is_some();
     let start = trace.then(std::time::Instant::now);
-    cmd.args(args);
+
     // Cargo probes rustc for target information before any real compilation.
     let _lease = if compiling {
         let owner = fingerprint(
@@ -215,23 +236,35 @@ fn wrapper(compiler: &OsStr, args: &[OsString]) -> io::Result<ExitCode> {
     } else {
         None
     };
-    if let Some(plan) = plan {
-        plan.trace();
+    let admission = start.map(|s| s.elapsed());
+    if let Some(plan) = &mut plan {
+        plan.admit();
+        cmd.args(&plan.args);
+    } else {
+        cmd.args(args);
     }
-    let Some(start) = start else {
-        return Ok(exit(cmd.status()?));
+    let Some(admission) = admission else {
+        let status = cmd.status()?;
+        if let Some(plan) = &plan {
+            plan.finish(status.success());
+        }
+        return Ok(exit(status));
     };
-    let admission = start.elapsed();
+
     let child = std::time::Instant::now();
     #[cfg(windows)]
     let (status, fields) = resources::run(&mut cmd)?;
     #[cfg(not(windows))]
     let (status, fields) = (cmd.status()?, "");
     eprintln!(
-        "skyforge: metrics admission_us={} child_us={} {fields}",
+        "skyforge: metrics admission_us={} child_us={} {fields}{}",
         admission.as_micros(),
-        child.elapsed().as_micros()
+        child.elapsed().as_micros(),
+        trace_tag()
     );
+    if let Some(plan) = &plan {
+        plan.finish(status.success());
+    }
     Ok(exit(status))
 }
 
