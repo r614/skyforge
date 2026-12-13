@@ -95,3 +95,39 @@ after. Median shared wall time fell 7.9%. The remaining gap was 6.5%
 relative to the scheduled control. The latest sessions retained 168 of
 174 native object links. These are warm measurements for a synthetic
 crate. The public projects have not been rerun with this shortcut.
+
+## Pinned rustc on Windows, 2026-12-13
+
+The driver can defer the executable link budget until rustc enters the backend link method. This lets other jobs start their frontend work earlier while the broker still bounds the total compiler count.
+
+Reproduce from the repository root after the [nightly setup](../README.md#experimental-rustc-integration).
+
+```sh
+python tools/rustc.py benchmark --links 1
+python tools/rustc.py benchmark --links 2
+python tools/rustc.py benchmark --links 1 --backend-jobs 1
+```
+
+Three checkouts edited the same function differently. Each release build ran 49 tests including an independent value check. Each run had two warmup waves per mode and six measured waves per mode in balanced order. The scheduler allowed eight compilers. All modes used the same nightly, incremental compilation and 64 codegen units.
+
+- Scheduled uses ordinary rustc with a private Cargo target and whole-job link gating.
+- Before and after use the same driver, shared baseline and retained private histories. Before holds the link permit throughout compilation. After acquires it at backend link entry. Only after receives the optional backend cap.
+- Times below are medians in milliseconds. CPU sums Windows compiler process times per wave, excluding external linkers, Cargo and tests. The working set figure is the median of each wave's largest individual compiler peak. It cannot establish simultaneous memory usage.
+
+| Run | Mode | Wave | Compiler CPU | Largest compiler peak (MiB) |
+| --- | --- | ---: | ---: | ---: |
+| [One link](results/windows/pinned.jsonl) | Scheduled | 1,587 | 1,172 | 117.5 |
+| | Before | 1,794 | 1,266 | 118.1 |
+| | After | 1,216 | 1,977 | 116.9 |
+| [Two links](results/windows/pinned2.jsonl) | Scheduled | 2,008 | 2,141 | 116.8 |
+| | Before | 2,264 | 2,320 | 117.5 |
+| | After | 1,616 | 2,563 | 117.3 |
+| [One link, capped](results/windows/capped.jsonl) | Scheduled | 2,950 | 2,367 | 117.0 |
+| | Before | 3,631 | 2,516 | 117.2 |
+| | After | 2,438 | 2,422 | 113.9 |
+
+With one link slot, median wrapper admission across individual shared compilations fell from 484 ms to 1.5 ms. The median wait inside the driver was 150 ms. Overlapping work cut wave latency by 32%, but compiler CPU grew by 56%. In the capped run, the combined changes reduced median latency by 33% and compiler CPU by 3.7% versus before. Versus scheduled independent incremental builds in that run, latency fell 17% and compiler CPU rose 2.3%. More simultaneously resident compilers could still increase aggregate memory.
+
+Machine load varied significantly. Scheduled waves reached 11.4 s in the two-link experiment and 15.2 s in the capped experiment. All samples are included. Compare within each run. These data do not isolate the effect of the backend cap by itself. The first run used an internal environment variable for phase handoff, replaced by a private driver argument for subsequent runs. The backend_jobs trace was added for the capped run.
+
+All three final stores retained 168 of 174 native object links to the baseline. Warm incremental graphs reported 58 prior products and often 58 green codegen units even with edited code. Green nodes alone cannot identify skipped work. This experiment uses a synthetic workload with a scheduler-enforced link budget. It does not establish an advantage over unrestricted warm Cargo or a reduction in aggregate RAM. The driver remains opt-in.
