@@ -174,7 +174,6 @@ mod input;
             c.env_remove(key);
         }
         c.current_dir(&self.trees[i])
-            .env("RUSTC_WRAPPER", "")
             .env("SKYFORGE_PORT", &self.port)
             .env("SKYFORGE_JOBS", "8")
             .env("SKYFORGE_LINK_JOBS", "8")

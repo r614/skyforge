@@ -2,20 +2,30 @@
 
 ## Unrestricted warm Cargo vs the pinned driver
 
-After the [nightly setup](../README.md#experimental-rustc-integration), run the following from the Skyforge repository. The last two commands require Windows MSVC.
+After the [nightly setup](../README.md#experimental-rustc-integration), run the following from the Skyforge repository. The LLD modes require Windows MSVC.
 
 ```sh
 python tools/rustc.py oss itoa regex ripgrep --agents 3 --rounds 3 --modes fresh cargo driver
 python tools/rustc.py oss itoa regex ripgrep --agents 3 --rounds 3 --modes cargo driver capped lld lld1 two
 python tools/rustc.py oss itoa regex ripgrep --agents 3 --rounds 4 --modes cargo lld-1 lld-4
+python tools/rustc.py oss itoa regex ripgrep --agents 3 --rounds 4 --modes no-run list fresh fresh-threads-1 fresh-threads-4 fresh-threads-8
+python tools/rustc.py oss itoa regex ripgrep --agents 3 --rounds 4 --modes cargo driver threads-4
+python tools/rustc.py oss itoa regex ripgrep --agents 3 --rounds 4 --modes cargo jobs-1 jobs-4 jobs-8
+python tools/rustc.py oss itoa regex ripgrep --agents 3 --rounds 4 --modes cargo driver-jobs-4 jobs-4
 ```
 
-These commands use the pinned public fixtures and runtime checks below. Capture stdout as JSON Lines. Each command creates disposable checkouts and prebuilds each one separately. Exclude negative trials from medians. Trial -2 prepares a checkout and -1 exercises every mode before measurement. The order reverses every round. Each mode keeps the same checkout-local target and receives a different fixed-width edit, except fresh which reruns unchanged tests. All modes enable release incremental compilation. No Skyforge scheduler, compiler wrapper, sccache or explicit Cargo job limit is used. The timer excludes launcher setup and fixture edits.
+These commands use the pinned public fixtures and runtime checks below. Capture stdout as JSON Lines. Each command creates disposable checkouts and prebuilds each one separately. Exclude negative trials from medians. Trial -2 prepares a checkout and -1 exercises every mode before measurement. The order reverses every round. Each mode keeps the same checkout-local target. Edited waves change a fixed-width literal. All modes enable release incremental compilation. The stock control has no wrapper, scheduler or job limit.
+
+Before editing, the runner primes Cargo's compiler probes with an unchanged no-run invocation. It rejects unexpected rebuilds, missing probe files and changes to the probe cache during timing. The timer excludes this priming, fixture edits and launcher setup. The runner checks test names and outcomes across checkouts and trials. `events_us` gives per-copy timestamps relative to process launch, observed on the merged output stream at Cargo's first Compiling message, Running message, libtest's test count and final result. These are approximate boundaries and include buffering. Discovery and no-run are diagnostic controls only.
 
 | Mode | Compiler and limits |
 | --- | --- |
 | cargo | Stock pinned rustc |
 | fresh | Stock rustc, unchanged sources, fails on Cargo compilation output |
+| no-run, list | Unchanged Cargo preparation only, or preparation and libtest discovery |
+| fresh-threads-N | Unchanged tests with 1, 4 or 8 test threads |
+| threads-N, driver-threads-4 | Edited tests with explicit libtest concurrency |
+| jobs-N, driver-jobs-4 | Edited tests with 1, 4 or 8 Cargo jobs per checkout, or four with the driver |
 | driver | Skyforge as RUSTC with semantic checkpoints |
 | capped, two | Driver with one or two backend jobs |
 | lld, lld1 | Driver with bundled rust-lld, default or single-job codegen |
@@ -23,6 +33,8 @@ These commands use the pinned public fixtures and runtime checks below. Capture 
 | trace | Driver with query diagnostics, for inspection only |
 
 Windows runs each wave inside its own Job Object. `tree_cpu_us` covers the benchmark worker and descendants, including Cargo, rustc, linkers and tests. `peak_job_commit_bytes` measures simultaneous committed memory charged to the job, distinct from resident memory. On Unix the runner reports waited child CPU time using getrusage and omits memory. Compare results on the same platform. The driver is opt-in. Changing linkers can change outputs.
+
+For one unchanged checkout per project on Windows with PowerShell 7, run `python tools/rustc.py setup` then `python tools/rustc.py oss itoa regex ripgrep --agents 1 --rounds 4 --launchers`. This measures the entire command from a running shell, including the Python launcher's build and verification steps. These samples report wall time only.
 
 ## Stable wrapper suite
 

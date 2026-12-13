@@ -11,7 +11,7 @@ SUFFIX = ".exe" if os.name == "nt" else ""
 
 def main(args):
     if not args:
-        sys.exit("usage: python tools/rustc.py share test --release | cargo test | benchmark | oss PROJECT... | checkpoint")
+        sys.exit("usage: python tools/rustc.py setup | share test --release | cargo test | benchmark | oss PROJECT... | checkpoint")
     env = os.environ.copy()
     env["RUSTUP_TOOLCHAIN"] = PIN
     compiler = Path(subprocess.check_output(
@@ -34,6 +34,15 @@ def main(args):
         if (subprocess.check_output([compiler, *flag], env=env) !=
                 subprocess.check_output([driver, *flag], env=env)):
             sys.exit("skyforge-rustc and the pinned rustc disagree on " + " ".join(flag))
+    if args == ["setup"]:
+        # Treat these as installed binaries. The shell launchers never run
+        # build commands, rustup or compiler probes behind the user's back.
+        marker = target / "sysroot"
+        stage = marker.with_suffix(f".{os.getpid()}.tmp")
+        stage.write_bytes(os.fsencode(sysroot))
+        stage.replace(marker)
+        print(ROOT / "tools" / ("skyforge.ps1" if os.name == "nt" else "skyforge.sh"))
+        return 0
     if args[0] == "oss":
         env["CARGO_HOME"] = str(ROOT / "target" / "benchmark-cargo")
         cmd = [sys.executable, ROOT / "tools/parallel.py", "--driver", driver, *args[1:]]

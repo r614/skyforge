@@ -1,5 +1,6 @@
 """Alternating-order unrestricted warm release tests on the pinned OSS fixtures."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import hashlib
 import json
@@ -19,9 +20,12 @@ def accounting():
     if sys.platform != "win32":
         import resource
 
+        initial = resource.getrusage(resource.RUSAGE_CHILDREN)
+
         def usage():
             r = resource.getrusage(resource.RUSAGE_CHILDREN)
-            return {"tree_cpu_us": round((r.ru_utime + r.ru_stime) * 1e6)}
+            cpu = r.ru_utime + r.ru_stime - initial.ru_utime - initial.ru_stime
+            return {"tree_cpu_us": round(cpu * 1e6)}
         return usage
 
     from ctypes import wintypes as w
@@ -55,12 +59,27 @@ def accounting():
     return usage
 
 
+def prime(tree, env, project):
+    # Cargo keeps one rustc fingerprint per target. A compiler change between
+    # paired modes must not charge an arm for warming the other arm's probes.
+    target = tree / "target/skyforge"
+    child = dict(env, CARGO_TARGET_DIR=str(target), CARGO_BUILD_BUILD_DIR=str(target))
+    out = oss.command(tree, child, "cargo", "test", "--release", "--offline", "--locked",
+                      *project.target, "--no-run")
+    cache = target / ".rustc_info.json"
+    if "Compiling " in out or not cache.is_file():
+        raise RuntimeError(f"expected fresh artifacts and cached compiler probes in {target}\n{out}")
+    return cache.read_bytes()
+
+
 def worker(data):
     name, mode, paths, edit, driver, store, trial = data
     project = oss.PROJECTS[name]
     trees = list(map(Path, paths))
     env = os.environ.copy()
-    if mode not in ("cargo", "fresh"):
+    if mode.startswith(("jobs-", "driver-jobs-")):
+        env["CARGO_BUILD_JOBS"] = mode.rsplit("-", 1)[1]
+    if mode in ("driver", "trace", "capped", "two") or mode.startswith(("lld", "driver-")):
         env.update(RUSTC=driver, SKYFORGE_SEMANTIC_DIR=store)
         if mode in ("capped", "lld1"):
             env["SKYFORGE_BACKEND_JOBS"] = "1"
@@ -73,9 +92,16 @@ def worker(data):
         if mode == "two":
             env["SKYFORGE_BACKEND_JOBS"] = "2"
     original = (trees[0].parent / "base" / project.source).read_text(encoding="utf-8")
+    if trial != -2:
+        with ThreadPoolExecutor(len(trees)) as pool:
+            caches = list(pool.map(lambda tree: prime(tree, env, project), trees))
     usage = accounting()
     label = dict(project=name, mode=mode, agents=len(trees), trial=trial)
     oss.wave(None, env, project, trees, original, label, edit, usage)
+    if trial != -2:
+        for tree, expected in zip(trees, caches):
+            if (tree / "target/skyforge/.rustc_info.json").read_bytes() != expected:
+                raise RuntimeError("compiler probe cache changed during trial")
 
 
 def run(args, name, root, env):
@@ -88,13 +114,28 @@ def run(args, name, root, env):
              cargo=oss.command(root, env, "cargo", "-V").strip(),
              driver_sha256=hashlib.sha256(args.driver.read_bytes()).hexdigest())
 
+    manifest = None
+
     def wave(mode, edit, copies, trial):
+        nonlocal manifest
         data = [name, mode, list(map(str, copies)), edit, str(args.driver), str(root / "semantic"), trial]
-        subprocess.run([sys.executable, __file__, "--worker"], input=json.dumps(data),
-                       env=env, text=True, check=True)
+        raw = subprocess.check_output([sys.executable, __file__, "--worker"], input=json.dumps(data),
+                                      env=env, text=True)
+        record = json.loads(raw)
+        if "tests_sha256" in record:
+            if manifest is None:
+                manifest = record["tests_sha256"]
+            if record["tests_sha256"] != manifest:
+                raise RuntimeError("test names or outcomes changed between waves")
+        oss.emit(**record)
 
     for tree in trees:
         wave("cargo", 0, [tree], -2)
+    if args.launchers:
+        flag, target = project.target
+        subprocess.run(["pwsh", "-NoProfile", "-File", oss.ROOT / "tools/measure-launch.ps1",
+                        trees[0], name, flag[2:], target, str(args.rounds)], env=env, check=True)
+        return
     for trial in range(-1, args.rounds):
         modes = args.modes if trial % 2 == 0 else args.modes[::-1]
         for i, mode in enumerate(modes):
@@ -107,9 +148,16 @@ def main():
     parser.add_argument("--driver", type=Path, required=True)
     parser.add_argument("--agents", type=int, default=3)
     parser.add_argument("--rounds", type=int, default=4)
+    parser.add_argument("--launchers", action="store_true",
+                        help="compare the two Windows launchers on one unchanged checkout")
     parser.add_argument("--modes", nargs="+", default=["cargo", "driver", "capped"],
-                        choices=["cargo", "driver", "capped", "two", "lld", "lld1", "lld-1", "lld-4", "trace", "fresh"])
+                        choices=["cargo", "driver", "capped", "two", "lld", "lld1", "lld-1", "lld-4", "trace", "fresh",
+                                 "list", "no-run", "threads-1", "threads-4", "threads-8",
+                                 "fresh-threads-1", "fresh-threads-4", "fresh-threads-8",
+                                 "driver-threads-4", "jobs-1", "jobs-4", "jobs-8", "driver-jobs-4"])
     args = parser.parse_args()
+    if args.launchers and (sys.platform != "win32" or args.agents != 1):
+        parser.error("--launchers needs Windows, pwsh, setup and --agents 1")
     if not 1 <= args.agents <= 32 or not 1 <= args.rounds <= 1000:
         parser.error("invalid count")
     if len(set(args.modes)) != len(args.modes):
@@ -117,15 +165,24 @@ def main():
     if any(m.startswith("lld") for m in args.modes) and sys.platform != "win32":
         parser.error("LLD modes require Windows MSVC")
     args.driver = args.driver.resolve()
-    env = {k: v for k, v in os.environ.items() if not k.startswith(
-        ("GIT_", "SKYFORGE_", "RUSTC", "CARGO_BUILD_", "CARGO_PROFILE_"))
-        and k not in ("CARGO_TARGET_DIR", "CARGO_ENCODED_RUSTFLAGS", "RUSTFLAGS", "RIPGREP_CONFIG_PATH")}
-    env.update(CARGO_INCREMENTAL="1", CARGO_TERM_COLOR="never", RUSTC_WRAPPER="", RUSTC_WORKSPACE_WRAPPER="")
+    env = environment()
     if oss.command(oss.ROOT, env, "rustc", "-vV") != oss.command(oss.ROOT, env, args.driver, "-vV"):
         parser.error("compiler mismatch")
     for name in args.projects:
         with tempfile.TemporaryDirectory(prefix="sf-oss-") as tmp:
             run(args, name, Path(tmp).resolve(), env)
+
+
+def environment():
+    # An empty wrapper value makes pinned Cargo stat an empty path and
+    # silently disable its persistent compiler probe cache. Omit the keys.
+    env = {k: v for k, v in os.environ.items() if not k.startswith(
+        ("GIT_", "SKYFORGE_", "RUSTC", "CARGO_BUILD_", "CARGO_PROFILE_", "RUST_TEST_"))
+        and k not in ("CARGO_TARGET_DIR", "CARGO_ENCODED_RUSTFLAGS", "RUSTFLAGS",
+                      "RIPGREP_CONFIG_PATH", "CARGO_CACHE_RUSTC_INFO", "MAKEFLAGS", "MFLAGS",
+                      "CARGO_MAKEFLAGS")}
+    env.update(CARGO_INCREMENTAL="1", CARGO_TERM_COLOR="never")
+    return env
 
 
 if __name__ == "__main__":

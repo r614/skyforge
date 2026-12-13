@@ -34,7 +34,7 @@ def environment(toolchain):
     home = ROOT / "target" / "benchmark-cargo"
     if any((home / name).exists() for name in ("config", "config.toml")):
         raise RuntimeError(f"expected a Cargo home without configuration at {home}")
-    env.update(CARGO_HOME=str(home), RUSTC_WRAPPER="", RUSTC_WORKSPACE_WRAPPER="",
+    env.update(CARGO_HOME=str(home),
                CARGO_TERM_COLOR="never", RUSTUP_TOOLCHAIN=toolchain, RUSTUP_AUTO_INSTALL="0")
     def installed(channel):
         return [Path(output(env, "rustup", "which", "--toolchain", channel, name))

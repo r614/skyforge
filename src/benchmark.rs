@@ -146,16 +146,10 @@ fn wave(f: &Fixture, mode: &str, label: &str, edit: Option<usize>) -> io::Result
                         cmd.env("CARGO_TARGET_DIR", &target)
                             .env("CARGO_BUILD_BUILD_DIR", &target);
                     }
-                    if skyforge {
-                        cmd.env("RUSTC_WRAPPER", "");
-                    } else {
-                        cmd.env(
-                            "RUSTC_WRAPPER",
-                            if mode == "sccache" { "sccache" } else { "" },
-                        );
+                    if mode == "sccache" {
+                        cmd.env("RUSTC_WRAPPER", "sccache");
                     }
-                    cmd.env("RUSTC_WORKSPACE_WRAPPER", "")
-                        .env("CARGO_BUILD_JOBS", "8")
+                    cmd.env("CARGO_BUILD_JOBS", "8")
                         .env(
                             "CARGO_INCREMENTAL",
                             if matches!(mode, "vanilla" | "sccache") {

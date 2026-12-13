@@ -18,8 +18,8 @@ def test(exe, root, port, value):
         encoding="ascii")
     (root / "expected").write_text(str(value), encoding="ascii")
     env = dict(os.environ, SKYFORGE_PORT=str(port), SKYFORGE_TRACE="1", SKYFORGE_IDLE_SECS="1",
-               RUSTC_WRAPPER="", RUSTC_WORKSPACE_WRAPPER="", CARGO_TERM_COLOR="never")
-    for key in ("SKYFORGE_COPIES", "SKYFORGE_WORKTREES", "SKYFORGE_INNER_WRAPPER",
+               CARGO_TERM_COLOR="never")
+    for key in ("RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "SKYFORGE_COPIES", "SKYFORGE_WORKTREES", "SKYFORGE_INNER_WRAPPER",
                 "GIT_DIR", "GIT_WORK_TREE", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS"):
         env.pop(key, None)
     start = time.perf_counter_ns()

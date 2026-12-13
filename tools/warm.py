@@ -18,7 +18,7 @@ def run(root, old, new, count, rounds, profile, lld, driver, links, backend_jobs
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
-    env.update(RUSTC_WRAPPER="", RUSTC_WORKSPACE_WRAPPER="", CARGO_INCREMENTAL="1",
+    env.update(CARGO_INCREMENTAL="1",
                SKYFORGE_PORT=str(port), SKYFORGE_IDLE_SECS="10", SKYFORGE_JOBS="8",
                SKYFORGE_LINK_JOBS=str(links), SKYFORGE_TRACE="1", CARGO_TERM_COLOR="never")
     if profile:

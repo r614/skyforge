@@ -34,6 +34,20 @@ python tools/rustc.py checkpoint
 python tools/rustc.py oss itoa regex ripgrep
 ```
 
+For repeated commands, run `python tools/rustc.py setup` once from Skyforge. It builds and checks the pinned binaries, then prints the launcher path. Use that path from your project. Rerun setup after changing Skyforge or replacing the toolchain.
+
+```powershell
+& C:\path\to\skyforge\tools\skyforge.ps1 { cargo test --release }
+& C:\path\to\skyforge\tools\skyforge.ps1 { cargo skyforge share test --release }
+```
+
+```sh
+sh /path/to/skyforge/tools/skyforge.sh cargo test --release
+sh /path/to/skyforge/tools/skyforge.sh share test --release
+```
+
+The prepared launcher runs the installed binaries without rebuilding them or leaving Python resident. Cargo still checks freshness and runs tests. Plain `cargo test` inside the block uses the driver directly. The `cargo skyforge` form adds scheduling.
+
 This uses nightly rustc for the entire command. It lets parsing, analysis and code generation overlap across builds while limiting the actual link phase. More compilers can run simultaneously, increasing CPU or memory contention. Set `SKYFORGE_BACKEND_JOBS=1` to limit each compiler's code generation parallelism. The stable installation and ordinary builds are unchanged.
 
 The driver also saves the dependency graph and query results on disk. When a local incremental directory is missing it can recover semantic state without keeping a compiler in memory. An existing warm history takes priority. Use `python tools/rustc.py cargo test` to run the driver without Skyforge scheduling. Set `CARGO_INCREMENTAL=1` for direct release builds if you want checkpoints.

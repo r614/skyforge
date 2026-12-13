@@ -24,3 +24,11 @@ jobs:
       - run: rustup toolchain install nightly-2026-09-28 --profile minimal --component rustc-dev
       - run: python tools/rustc.py benchmark --links 1 --copies 2 --rounds 1 --backend-jobs 1
       - run: python tools/rustc.py checkpoint
+      - run: python tools/rustc.py setup
+      - shell: pwsh
+        run: |
+          $priorPath = $env:PATH
+          $priorRustc = $env:RUSTC
+          $tests = & ./tools/skyforge.ps1 { cargo test --locked --bin cargo-skyforge -- --list }
+          if ($LASTEXITCODE -ne 0 -or !($tests -match 'broker::tests::')) { throw 'test discovery failed' }
+          if ($priorPath -cne $env:PATH -or $priorRustc -cne $env:RUSTC) { throw 'environment leaked' }

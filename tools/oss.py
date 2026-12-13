@@ -71,12 +71,13 @@ def command(cwd, env, *cmd):
 def environment(args):
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(("SKYFORGE_", "CARGO_BUILD_", "CARGO_PROFILE_", "GIT_"))
-           and k not in {"RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "RUSTC_BOOTSTRAP",
-                         "CARGO_TARGET_DIR", "RIPGREP_CONFIG_PATH", "RUSTC"}}
+            and k not in {"RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "RUSTC_BOOTSTRAP",
+                          "CARGO_TARGET_DIR", "RIPGREP_CONFIG_PATH", "RUSTC",
+                          "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER"}}
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
-    env.update(RUSTC_WRAPPER="", RUSTC_WORKSPACE_WRAPPER="", CARGO_INCREMENTAL="1",
+    env.update(CARGO_INCREMENTAL="1",
                SKYFORGE_TRACE="1", SKYFORGE_JOBS=str(args.jobs),
                SKYFORGE_LINK_JOBS=str(args.links), SKYFORGE_PORT=str(port),
                CARGO_BUILD_JOBS=str(args.jobs), CARGO_TERM_COLOR="never")
@@ -144,11 +145,40 @@ def footprint(trees):
     return {"logical_bytes": logical, "unique_bytes": unique}
 
 
+def timed_test(tree, env, cmd):
+    """Time observed Cargo and libtest boundaries on a single merged stream."""
+    marks = {}
+    lines = []
+    start = perf_counter_ns()
+    with subprocess.Popen(cmd, cwd=tree, env=env, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT) as child:
+        for line in child.stdout:
+            text = line.strip()
+            if text.startswith(b"Compiling "):
+                marks.setdefault("compile", (perf_counter_ns() - start) // 1000)
+            elif text.startswith(b"Running "):
+                marks["run"] = (perf_counter_ns() - start) // 1000
+            elif text.startswith(b"running ") and text.endswith((b" tests", b" test")):
+                marks["harness"] = (perf_counter_ns() - start) // 1000
+            elif text.startswith(b"test result:"):
+                marks["result"] = (perf_counter_ns() - start) // 1000
+            lines.append(line)
+        status = child.wait()
+    elapsed = (perf_counter_ns() - start) // 1000
+    output = b"".join(lines).decode("utf-8", errors="replace")
+    if status:
+        raise RuntimeError(f"{tree}: {cmd} failed ({status})\n{output}")
+    return elapsed, output, marks
+
+
 def wave(binary, env, project, trees, original, label, edit, usage=None):
-    shared = label["mode"] == "share"
     tag = f"wave{edit}"
+    mode = label["mode"]
+    shared = mode == "share"
+    unchanged = mode in ("fresh", "list", "no-run") or mode.startswith("fresh-")
+    marks = {}
     for i, tree in enumerate(trees):
-        if label["mode"] == "fresh":
+        if unchanged:
             continue
         token = "000000" if edit == "seed" else f"{edit + 1:04}{i:02}"
         replacement = project.replacement.replace("@value", token)
@@ -160,18 +190,34 @@ def wave(binary, env, project, trees, original, label, edit, usage=None):
         child = dict(env, CARGO_TARGET_DIR=target, CARGO_BUILD_BUILD_DIR=target,
                      SKYFORGE_TRACE_TAG=tag)
         cmd = ["cargo"] if binary is None else [binary, "skyforge"] + (["share"] if shared else [])
-        start = perf_counter_ns()
-        output = command(tree, child, *cmd, "test", "--release", "--offline", "--locked",
-                         *project.target, "--", "--format=pretty")
-        duration = (perf_counter_ns() - start) // 1000
+        cmd.extend(["test", "--release", "--offline", "--locked", *project.target])
+        if mode == "no-run":
+            cmd.append("--no-run")
+        else:
+            cmd.extend(["--", "--format=pretty"])
+            if mode == "list":
+                cmd.append("--list")
+            if "threads-" in mode:
+                cmd.append("--test-threads=" + mode.rsplit("-", 1)[1])
+        duration, output, marks[tree] = timed_test(tree, child, cmd)
+        if unchanged and "compile" in marks[tree]:
+            raise RuntimeError(f"unexpected compilation during unchanged test in {tree}")
+        if mode == "no-run":
+            if "Executable " not in output or "test result:" in output:
+                raise RuntimeError(output)
+            return duration, output
+        if mode == "list":
+            if "skyforge_oracle: test" not in output or "test result:" in output:
+                raise RuntimeError(output)
+            return duration, output
         if "test skyforge_oracle ... ok" not in output or not re.search(
                 r"test result: ok\. (?:[2-9]|\d{2,}) passed", output):
             raise RuntimeError(f"missing oracle or upstream tests in {tree}\n{output}")
+        if usage and not unchanged and "compile" not in marks[tree]:
+            raise RuntimeError(f"missing compilation after edit in {tree}")
         if any(s in output for s in ("continuing without scheduling", "using local incremental state",
                                      "skyforge: seed unavailable", "skyforge: publication failed")):
             raise RuntimeError(f"unexpected fallback in {tree}\n{output}")
-        if label["mode"] == "fresh" and "Compiling " in output:
-            raise RuntimeError(f"unexpected compilation during unchanged test in {tree}")
         if "skyforge: semantic " in output and "failed:" in output:
             raise RuntimeError(output)
         return duration, output
@@ -205,6 +251,14 @@ def wave(binary, env, project, trees, original, label, edit, usage=None):
                 result[key] = aggregate(record[key] for record in records)
     if usage:
         result.update(usage())
+        result["events_us"] = [marks[t] for t in trees]
+        if mode not in ("no-run", "list"):
+            manifests = [sorted(re.findall(r"^test (.+?) \.\.\. (ok|ignored).*", out, re.M))
+                         for _, out in samples]
+            if not manifests[0] or any(names != manifests[0] for names in manifests):
+                raise RuntimeError("different test manifests")
+            result["test_count"] = len(manifests[0])
+            result["tests_sha256"] = hashlib.sha256(json.dumps(manifests[0]).encode()).hexdigest()
         if label["mode"] == "trace":
             result["trace"] = [s for _, out in samples for s in out.splitlines()
                                if "skyforge: " in s or "finished in" in s]
