@@ -258,3 +258,86 @@ fn benchmark() {
     }
     println!("{}", f.stats());
 }
+
+#[test]
+fn generated_inputs_and_path_dependencies_are_private() {
+    let f = Fixture::new(1, 2);
+    let base = &f.trees[0];
+    let manifest = base.join("Cargo.toml");
+    fs::write(
+        &manifest,
+        format!(
+            "{}\n[dependencies]\nchild={{path='child'}}\n",
+            fs::read_to_string(&manifest).unwrap()
+        ),
+    )
+    .unwrap();
+    fs::create_dir_all(base.join("child/src")).unwrap();
+    fs::write(
+        base.join("child/Cargo.toml"),
+        "[package]\nname='child'\nversion='0.1.0'\nedition='2021'\n",
+    )
+    .unwrap();
+    fs::write(base.join("child/src/lib.rs"), "pub fn read()->usize{0}").unwrap();
+    fs::write(
+        base.join("build.rs"),
+        r#"
+fn main() {
+    println!("cargo:rerun-if-changed=expected");
+    let dest=std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    std::fs::copy("expected",dest.join("value")).unwrap();
+}
+"#,
+    )
+    .unwrap();
+    let lib = base.join("src/lib.rs");
+    fs::write(
+        &lib,
+        format!(
+            "{}\n{}",
+            fs::read_to_string(&lib).unwrap(),
+            r#"
+#[test] fn check_generated() {
+    let expected=std::fs::read_to_string("expected").unwrap();
+    assert_eq!(include_str!(concat!(env!("OUT_DIR"),"/value")), expected);
+    assert_eq!(child::read(),expected.parse::<usize>().unwrap());
+}
+"#
+        ),
+    )
+    .unwrap();
+    git(base, &["add", "."]);
+    git(
+        base,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.org",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "generated inputs",
+        ],
+    );
+    f.checkout();
+    for (i, t) in f.trees.iter().enumerate().skip(1) {
+        fs::write(
+            t.join("child/src/lib.rs"),
+            format!("pub fn read()->usize{{{i}}}"),
+        )
+        .unwrap();
+    }
+    success(f.build(0, true).output().unwrap());
+    for output in f.wave(true).1 {
+        assert!(
+            output.matches("skyforge: candidate").count() >= 2,
+            "{output}"
+        );
+    }
+    // Return to the baseline with a new source edit and verify against disk.
+    Fixture::edit(base, 1234);
+    fs::write(base.join("child/src/lib.rs"), "pub fn read()->usize{1234}").unwrap();
+    success(f.build(0, true).output().unwrap());
+}

@@ -16,12 +16,13 @@ cargo skyforge share <cargo-command> [arguments...]
 cargo skyforge stats
 
 Examples:
-  cargo skyforge test --release
+  cargo skyforge share test --release
   cargo skyforge check --workspace
 
 Set SKYFORGE_JOBS to cap active compiler wrappers across builds.
 The coordinator starts on demand and stops after 10 seconds idle.
-For ordinary cargo commands set RUSTC_WRAPPER=cargo-skyforge.";
+For ordinary cargo commands set RUSTC_WRAPPER=cargo-skyforge.
+Share uses Git worktrees, incremental release builds, and remapped source paths.";
 
 fn exit(status: ExitStatus) -> ExitCode {
     #[cfg(unix)]
@@ -177,6 +178,15 @@ fn wrapper(compiler: &OsStr, args: &[OsString]) -> io::Result<ExitCode> {
     } else {
         Command::new(compiler)
     };
+    // sccache can still serve registry dependencies when Cargo forces
+    // incremental compilation on local crates.
+    if inner
+        .as_ref()
+        .is_some_and(|w| Path::new(w).file_stem() == Some(OsStr::new("sccache")))
+        && (share::enabled() || variable("SKYFORGE_INTERNAL_STORE").is_some())
+    {
+        cmd.env("SCCACHE_ALLOW_INCREMENTAL", "1");
+    }
     cmd.args(args);
     // Cargo probes rustc for target information before any real compilation.
     let _lease = if compiling {

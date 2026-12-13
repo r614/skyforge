@@ -69,15 +69,18 @@ impl Repo {
         if let Some(reserved) = variable("SKYFORGE_WORKTREES") {
             roots.extend(env::split_paths(&reserved));
         }
+        // Preserve the order returned by a common sort even for paths
+        // containing spaces. Never infer roots from arbitrary worktree files.
         if !roots.contains(&root) {
             roots.push(root.clone());
         }
         roots.sort();
         roots.dedup();
-        if roots
-            .iter()
-            .any(|p| !p.is_absolute() || p.as_os_str().to_string_lossy().contains('='))
-        {
+        if roots.iter().any(|p| {
+            !p.is_absolute()
+                || p.parent().is_none()
+                || p.as_os_str().to_string_lossy().contains('=')
+        }) {
             return Err(io::Error::other(
                 "worktree path cannot be represented by rustc path mapping",
             ));
