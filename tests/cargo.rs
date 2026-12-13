@@ -1,0 +1,267 @@
+use std::{
+    env, fs,
+    net::TcpListener,
+    path::PathBuf,
+    process::{Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+
+const BIN: &str = env!("CARGO_BIN_EXE_cargo-skyforge");
+fn port() -> String {
+    TcpListener::bind(("127.0.0.1", 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+        .to_string()
+}
+fn sky(port: &str) -> Command {
+    let mut c = Command::new(BIN);
+    c.env_remove("RUSTC_WRAPPER")
+        .env_remove("SKYFORGE_INNER_WRAPPER")
+        .env_remove("RUSTC_WORKSPACE_WRAPPER")
+        .env_remove("SKYFORGE_IN_COMPILER")
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_BUILD_TARGET_DIR")
+        .env("SKYFORGE_PORT", port)
+        .env("SKYFORGE_JOBS", "2")
+        .env("SKYFORGE_LINK_JOBS", "1")
+        .env("SKYFORGE_IDLE_SECS", "3");
+    c
+}
+fn status(port: &str) -> String {
+    let out = sky(port).args(["skyforge", "status"]).output().unwrap();
+    assert!(out.status.success(), "{:?}", out.stderr);
+    String::from_utf8(out.stdout).unwrap()
+}
+struct Sandbox(PathBuf);
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn concurrent_cargo_builds_have_independent_outputs_and_shutdown() {
+    let port = port();
+    assert!(status(&port).contains("stopped"));
+    let sandbox =
+        Sandbox(env::temp_dir().join(format!("skyforge test {} {port}", std::process::id())));
+    let mut builds = vec![];
+    for i in 0..3 {
+        let dir = sandbox.0.join(i.to_string());
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname='same'\nversion='0.0.1'\nedition='2021'\n[workspace]\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("src/lib.rs"),
+            format!("pub fn get()->u32{{{i}}}\n#[test] fn local(){{assert_eq!(get(),{i});}}"),
+        )
+        .unwrap();
+        let child = sky(&port)
+            .current_dir(&dir)
+            .args([
+                "skyforge",
+                "test",
+                "--offline",
+                "--lib",
+                "--release",
+                "--",
+                "--exact",
+                "local",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        builds.push(child);
+    }
+    for child in builds {
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+    }
+    let stats = status(&port);
+    assert!(
+        stats.contains("peak=1 ") && stats.contains("grants=3 "),
+        "{stats}"
+    );
+    let dir = sandbox.0.join("0");
+    fs::write(
+        dir.join("src/lib.rs"),
+        "pub fn bad() { let _: i32 = false; }",
+    )
+    .unwrap();
+    let failed = sky(&port)
+        .current_dir(&dir)
+        .args(["skyforge", "check", "--offline"])
+        .output()
+        .unwrap();
+    assert_eq!(failed.status.code(), Some(101));
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("E0308"));
+    let start = Instant::now();
+    while !status(&port).contains("stopped") {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "broker never stopped"
+        );
+        thread::sleep(Duration::from_millis(200));
+    }
+}
+
+#[test]
+fn invalid_limit_does_not_spawn_service() {
+    let p = port();
+    let out = sky(&p)
+        .env("SKYFORGE_JOBS", "0")
+        .args(["rustc", "--crate-name", "x", "--out-dir", "."])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("SKYFORGE_JOBS"));
+    assert!(status(&p).contains("stopped"));
+}
+
+#[cfg(unix)]
+#[test]
+fn cancelled_waiters_release_their_places() {
+    let p = port();
+    let spawn = |script: &str| {
+        sky(&p)
+            .env("SKYFORGE_JOBS", "1")
+            .args([
+                "sh",
+                "-c",
+                script,
+                "--",
+                "--crate-name",
+                "x",
+                "--out-dir",
+                ".",
+            ])
+            .spawn()
+            .unwrap()
+    };
+    let until = |text: &str| {
+        let start = Instant::now();
+        while !status(&p).contains(text) {
+            assert!(
+                start.elapsed() < Duration::from_secs(6),
+                "waiting for {text}"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let mut first = spawn("sleep 2");
+    until("active=1");
+    let mut second = spawn("exit 5");
+    until("queued=1");
+    second.kill().unwrap();
+    second.wait().unwrap();
+    until("queued=0");
+    let mut third = spawn("exit 17");
+    assert!(first.wait().unwrap().success());
+    assert_eq!(third.wait().unwrap().code(), Some(17));
+    until("active=0");
+    assert!(status(&p).contains("grants=2 "));
+}
+
+#[cfg(unix)]
+#[test]
+fn cache_key_orders_only_matching_dependencies() {
+    use std::os::unix::fs::PermissionsExt;
+    let p = port();
+    let dir = Sandbox(env::temp_dir().join(format!("skyforge cache {} {p}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let cache = dir.0.join("sccache");
+    // A stand-in wrapper reports overlapping misses by exiting with code 9.
+    fs::write(
+        &cache,
+        r#"#!/bin/sh
+test "$1" = "rustc" || exit 8
+mkdir "$3" || exit 9
+sleep 1
+rmdir "$3"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&cache, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut children = vec![];
+    for name in ["dep", "dep", "other"] {
+        children.push(
+            sky(&p)
+                .current_dir(&dir.0)
+                .env_remove("CARGO_PRIMARY_PACKAGE")
+                .env("SKYFORGE_INNER_WRAPPER", &cache)
+                .args([
+                    "rustc",
+                    "--crate-name",
+                    name,
+                    "--out-dir",
+                    ".",
+                    "--crate-type",
+                    "lib",
+                ])
+                .spawn()
+                .unwrap(),
+        );
+    }
+    for mut child in children {
+        assert!(child.wait().unwrap().success());
+    }
+    let stats = status(&p);
+    assert!(
+        stats.contains("peak=2 ") && stats.contains("grants=3 "),
+        "{stats}"
+    );
+}
+
+#[test]
+fn compiler_probes_bypass_the_queue() {
+    let p = port();
+    let out = sky(&p).args(["rustc", "-vV"]).output().unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("rustc "));
+    assert!(status(&p).contains("stopped"));
+}
+
+#[test]
+fn plain_cargo_can_opt_in_through_the_environment() {
+    let p = port();
+    let dir = Sandbox(env::temp_dir().join(format!("skyforge direct {} {p}", std::process::id())));
+    fs::create_dir_all(dir.0.join("src")).unwrap();
+    fs::write(
+        dir.0.join("Cargo.toml"),
+        "[package]\nname='direct'\nversion='0.0.1'\nedition='2021'\n[workspace]\n",
+    )
+    .unwrap();
+    fs::write(dir.0.join("src/lib.rs"), "pub fn get() -> i32 {42}").unwrap();
+    let out = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+        .current_dir(&dir.0)
+        .env("SKYFORGE_PORT", &p)
+        .env("RUSTC_WRAPPER", BIN)
+        .env("SKYFORGE_IDLE_SECS", "3")
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_BUILD_TARGET_DIR")
+        .env_remove("RUSTC_WORKSPACE_WRAPPER")
+        .env_remove("SKYFORGE_INNER_WRAPPER")
+        .env_remove("SKYFORGE_IN_COMPILER")
+        .env_remove("SKYFORGE_JOBS")
+        .args(["check", "--offline"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(status(&p).contains("grants=1 "));
+}

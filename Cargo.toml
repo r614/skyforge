@@ -1,0 +1,11 @@
+[package]
+name = "cargo-skyforge"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+description = "An on-demand compiler scheduler for concurrent Cargo builds"
+repository = "https://github.com/r614/skyforge"
+publish = false
+
+[profile.release]
+strip = true
