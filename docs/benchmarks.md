@@ -52,7 +52,7 @@ Run `python tools/probe.py` for the isolated compiler experiment. It generates i
 
 After the table above, revision `8553a24` persisted a small path list per checkout and shortened Windows loopback connection attempts. The coordinator still exits on idle. Its lifetime does not determine how long compiler history survives.
 
-[Startup trials](results/windows/startup.jsonl) used `python tools/startup.py OLD_BINARY NEW_BINARY` on a generated one-test project. Each pair of edits used a new port, then the same live coordinator. Excluding the initial seed and first fork, median admission after a restart fell from 553 ms to 97 ms over three trials. Median admission with the coordinator already running was 2.8 ms before and 2.6 ms after. Compiler times varied substantially between runs. The startup difference does not predict a 5.7� improvement in build time.
+[Startup trials](results/windows/startup.jsonl) used `python tools/startup.py OLD_BINARY NEW_BINARY` on a generated one-test project. Each pair of edits used a new port, then the same live coordinator. Excluding the initial seed and first fork, median admission after a restart fell from 553 ms to 97 ms over three trials. Median admission with the coordinator already running was 2.8 ms before and 2.6 ms after. Compiler times varied substantially between runs. The startup difference does not predict a 5.7× improvement in build time.
 
 The [isolated rustc probe](results/windows/probe.jsonl) accepted the cache in both cross-directory runs. Changing the absolute output path retained 0 of 24 objects. With relative output paths it retained 22 of 24. A subsequent same-directory edit retained 23 of 24 under both configurations.
 
@@ -131,3 +131,44 @@ With one link slot, median wrapper admission across individual shared compilatio
 Machine load varied significantly. Scheduled waves reached 11.4 s in the two-link experiment and 15.2 s in the capped experiment. All samples are included. Compare within each run. These data do not isolate the effect of the backend cap by itself. The first run used an internal environment variable for phase handoff, replaced by a private driver argument for subsequent runs. The backend_jobs trace was added for the capped run.
 
 All three final stores retained 168 of 174 native object links to the baseline. Warm incremental graphs reported 58 prior products and often 58 green codegen units even with edited code. Green nodes alone cannot identify skipped work. This experiment uses a synthetic workload with a scheduler-enforced link budget. It does not establish an advantage over unrestricted warm Cargo or a reduction in aggregate RAM. The driver remains opt-in.
+
+## Persistent queries and unrestricted warm Cargo, Windows, 2026-12-13
+
+**Semantic recovery improved. Warm release tests did not consistently improve.** The driver saves only a matched dependency graph and query cache. Existing private histories still take precedence. See the [reproduction instructions](oss.md#unrestricted-warm-cargo-vs-the-pinned-driver).
+
+### Semantic recovery
+
+The [checkpoint test](results/windows/checkpoint.json) measured six alternating pairs of fresh metadata-only compilations of 501 functions after one body changed. The 3,987,261-byte snapshot contained zero native work products. It required no resident compiler. Baseline construction is excluded from both medians.
+
+| Median | Empty history | Semantic restore |
+| --- | ---: | ---: |
+| Wall time | 244.5 ms | 85.7 ms |
+| Expansion complete through analysis | 175.3 ms | 17.6 ms |
+| Type-check provider calls | 501 | 1 |
+| Borrow-check provider calls | 501 | 1 |
+
+Wall time improved 2.85×. An [earlier run](results/windows/checkpoint-pilot.json) measured 351.5 ms and 127.7 ms. These are traced synthetic builds. Provider executions cannot establish CPU savings. The test also checked concurrent readers, competing publishers, private history precedence, type errors and incomplete state.
+
+### Three concurrent warm release tests
+
+Each timed edit changed one function differently per checkout and ran the upstream test selection plus the runtime oracle. Stock Cargo ran unrestricted. The driver ran as RUSTC without scheduling. These builds already had local query caches.
+
+The [unchanged-source experiment](results/windows/oss-fresh.jsonl) includes three measured rounds. Values are medians of whole waves. CPU is summed across the job. Memory is peak job commit. Pairs show Cargo followed by driver.
+
+| Project | Cargo (s) | Driver (s) | Unchanged tests (s) | CPU (s) | Peak commit (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| itoa | 0.878 | 0.778 | 0.264 | 2.89 / 2.55 | 574 / 576 |
+| regex | 2.406 | 2.551 | 0.672 | 9.80 / 10.61 | 928 / 946 |
+| ripgrep | 1.873 | 1.953 | 0.405 | 6.95 / 7.16 | 780 / 780 |
+
+The unchanged runs consumed 22–30% of edited Cargo time. At these medians, eliminating all compiler work while retaining those costs would allow roughly 3.3–4.6×. Reaching 10× requires reducing costs outside the compiler as well. The unchanged measurement includes Cargo startup and test execution and is specific to this machine and workload.
+
+The [six-mode sweep](results/windows/oss-warm.jsonl) used three measured rounds per mode. The [linker follow-up](results/windows/oss-linkers.jsonl) used four. All figures below are median wave seconds. The two sweeps had separate controls because machine load changed.
+
+| Project | Cargo | Driver | Backend 1 | Backend 2 | LLD | LLD + backend 1 | Follow-up Cargo | LLD 1 thread | LLD 4 threads |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| itoa | 0.756 | 0.857 | 0.971 | 0.874 | 1.092 | 1.212 | 0.904 | 1.351 | 1.258 |
+| regex | 3.187 | 3.656 | 3.774 | 3.245 | 3.466 | 3.359 | 3.883 | 5.960 | 5.947 |
+| ripgrep | 2.155 | 2.237 | 2.161 | 2.253 | 2.707 | 2.688 | 2.484 | 3.476 | 3.375 |
+
+LLD lowered median peak commit from 590 to 382 MiB on itoa and 943 to 569 MiB on regex. On ripgrep it moved from 776 to 747 MiB. LLD was slower throughout, so it remains opt-in. The itoa driver ranking flipped between sweeps. These short runs on a busy host do not show a reliable warm speedup. The recorded runs reused prebuilt disposable targets across experiments. The reproduction script creates new targets and labels preparation records separately. Driver builds differ across sweeps as the linker controls were added.
