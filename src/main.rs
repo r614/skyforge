@@ -2,6 +2,7 @@
 mod benchmark;
 mod broker;
 mod config;
+mod protocol;
 #[cfg(windows)]
 mod resources;
 mod share;
@@ -224,8 +225,22 @@ fn wrapper(compiler: &OsStr, args: &[OsString]) -> io::Result<ExitCode> {
             .as_ref()
             .map_or_else(|| cache_gate(args, inner.as_deref()), |p| p.cold_key);
         cmd.env("SKYFORGE_IN_COMPILER", "1");
-        match broker::acquire(owner, key, links_executable(args), seed) {
-            Ok(lease) => Some(lease),
+        let heavy = links_executable(args);
+        let phased = heavy
+            && (inner.is_none() || bypass)
+            && Path::new(compiler).file_stem() == Some(OsStr::new("skyforge-rustc"))
+            && variable("SKYFORGE_PHASE_LINK").as_deref() == Some(OsStr::new("1"));
+        match broker::acquire(owner, key, heavy && !phased, seed) {
+            Ok(lease) => {
+                if phased {
+                    // A private argument cannot leak to a nested compiler or env!().
+                    cmd.arg(format!(
+                        "--skyforge-link={}:{owner}",
+                        lease.peer_addr()?.port()
+                    ));
+                }
+                Some(lease)
+            }
             Err(e) if e.kind() == io::ErrorKind::InvalidInput => return Err(e),
             Err(e) => {
                 eprintln!("skyforge: {e}, continuing without scheduling");

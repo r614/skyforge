@@ -1,0 +1,46 @@
+"""Build the isolated rustc driver, verify its toolchain and run a Skyforge command."""
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+PIN = "nightly-2026-09-28"
+SUFFIX = ".exe" if os.name == "nt" else ""
+
+
+def main(args):
+    if not args:
+        sys.exit("usage: python tools/rustc.py share test --release | benchmark [warm.py options]")
+    env = os.environ.copy()
+    env["RUSTUP_TOOLCHAIN"] = PIN
+    compiler = Path(subprocess.check_output(
+        ["rustup", "which", "--toolchain", PIN, "rustc"], text=True).strip())
+    sysroot = compiler.parent.parent
+    lib_path = {"win32": "PATH", "darwin": "DYLD_LIBRARY_PATH"}.get(sys.platform, "LD_LIBRARY_PATH")
+    for key, path in [(lib_path, sysroot / "lib"), ("PATH", compiler.parent)]:
+        env[key] = os.pathsep.join(filter(None, [str(path), env.get(key)]))
+    cargo = compiler.with_name("cargo" + SUFFIX)
+    env.update(CARGO=str(cargo), RUSTC=str(compiler))
+    build = dict(env, RUSTC_WRAPPER="", RUSTC_WORKSPACE_WRAPPER="")
+    binaries = []
+    for folder, name in [(ROOT, "cargo-skyforge"), (ROOT / "driver", "skyforge-rustc")]:
+        target = ROOT / "target" / "pinned"
+        subprocess.run([cargo, "build", "--locked", "--release", "--target-dir", target],
+                       env=build, cwd=folder, check=True)
+        binaries.append(target / "release" / (name + SUFFIX))
+    wrapper, driver = binaries
+    for flag in [["-vV"], ["--print", "sysroot"]]:
+        if (subprocess.check_output([compiler, *flag], env=env) !=
+                subprocess.check_output([driver, *flag], env=env)):
+            sys.exit("skyforge-rustc and the pinned rustc disagree on " + " ".join(flag))
+    if args[0] == "benchmark":
+        cmd = [sys.executable, ROOT / "tools/warm.py", wrapper, wrapper, "--driver", driver, *args[1:]]
+    else:
+        env.update(RUSTC=str(driver), SKYFORGE_PHASE_LINK="1")
+        cmd = [wrapper, "skyforge", *args]
+    return subprocess.call(cmd, env=env)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

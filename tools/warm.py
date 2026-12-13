@@ -12,7 +12,7 @@ import time
 from statistics import median
 
 
-def run(root, old, new, count, rounds, profile, lld):
+def run(root, old, new, count, rounds, profile, lld, driver, links, backend_jobs):
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(("GIT_", "CARGO_", "SKYFORGE_", "RUSTC_", "RUSTFLAGS"))}
     with socket.socket() as sock:
@@ -20,7 +20,7 @@ def run(root, old, new, count, rounds, profile, lld):
         port = sock.getsockname()[1]
     env.update(RUSTC_WRAPPER="", RUSTC_WORKSPACE_WRAPPER="", CARGO_INCREMENTAL="1",
                SKYFORGE_PORT=str(port), SKYFORGE_IDLE_SECS="10", SKYFORGE_JOBS="8",
-               SKYFORGE_LINK_JOBS="8", SKYFORGE_TRACE="1", CARGO_TERM_COLOR="never")
+               SKYFORGE_LINK_JOBS=str(links), SKYFORGE_TRACE="1", CARGO_TERM_COLOR="never")
     if profile:
         env.update(RUSTC_BOOTSTRAP="1", RUSTFLAGS="-Ztime-passes")
     if lld:
@@ -55,15 +55,32 @@ def run(root, old, new, count, rounds, profile, lld):
     def build(tree, case):
         exe = old if case == "before" else new
         cmd = [exe, "skyforge"] + ([] if case == "scheduled" else ["share"])
+        child_env = env
+        if driver and case != "scheduled":
+            child_env = dict(env, RUSTC=str(driver), SKYFORGE_PHASE_LINK=str(int(case == "after")))
+            if case == "after" and backend_jobs:
+                child_env["SKYFORGE_BACKEND_JOBS"] = str(backend_jobs)
         p = subprocess.run(cmd + ["test", "--release", "--offline", "--lib"], cwd=tree,
-                           env=env, capture_output=True, text=True)
+                           env=child_env, capture_output=True, text=True)
         metrics = re.findall(r"admission_us=(\d+) child_us=(\d+)", p.stderr)
         if (p.returncode or "49 passed" not in p.stdout or len(metrics) != 1
-                or "without scheduling" in p.stderr):
+                or "continuing without" in p.stderr):
             raise RuntimeError(p.stdout + p.stderr)
         if case != "scheduled" and "source=private" not in p.stderr and step >= 6:
             raise RuntimeError(p.stderr)
         child = dict(admission_us=int(metrics[0][0]), child_us=int(metrics[0][1]))
+        child.update({k: int(v) for k, v in re.findall(
+            r"(cpu_us|peak_ws_bytes|io_read_bytes|io_write_bytes)=(\d+)", p.stderr)})
+        if driver and case != "scheduled":
+            fields = dict(re.findall(r"(\w+)=(\d+)", "\n".join(
+                line for line in p.stderr.splitlines() if line.startswith(
+                    ("skyforge: frontend ", "skyforge: incremental ", "skyforge: backend ")))))
+            if ("link_us" not in fields or fields.get("phase_slot") != str(int(case == "after"))
+                    or (trial >= 0 and int(fields["prior_sessions"]) == 0)):
+                raise RuntimeError(p.stderr)
+            if case == "after" and backend_jobs and int(fields["backend_jobs"]) > backend_jobs:
+                raise RuntimeError(p.stderr)
+            child.update({k: int(v) for k, v in fields.items()})
         if profile:
             for seconds, phase in re.findall(r"time:\s+([0-9.]+);[^\n]*?\t(\w+)", p.stderr):
                 if phase in ("run_linker", "codegen_crate", "incr_comp_prepare_session_directory",
@@ -105,10 +122,16 @@ if __name__ == "__main__":
     parser.add_argument("--rounds", type=int, default=6)
     parser.add_argument("--profile", action="store_true", help="use diagnostic -Ztime-passes on the generated test")
     parser.add_argument("--lld", action="store_true", help="use rust-lld for every trial on Windows MSVC")
+    parser.add_argument("--driver", type=Path, help="compare whole-job and phase admission on pinned skyforge-rustc")
+    parser.add_argument("--links", type=int, default=8, choices=range(1, 257))
+    parser.add_argument("--backend-jobs", type=int, help="cap driver backend parallelism in after")
     args = parser.parse_args()
+    if args.backend_jobs is not None and (not args.driver or not 1 <= args.backend_jobs <= 255):
+        parser.error("--backend-jobs needs --driver and a value in 1..255")
     if args.rounds < 1:
         parser.error("expected positive rounds")
     with tempfile.TemporaryDirectory(prefix="sf-warm-") as tmp:
         root = Path(tmp).resolve() / "base"
         root.mkdir()
-        run(root, args.old.resolve(), args.new.resolve(), args.copies, args.rounds, args.profile, args.lld)
+        run(root, args.old.resolve(), args.new.resolve(), args.copies, args.rounds, args.profile, args.lld,
+            args.driver and args.driver.resolve(), args.links, args.backend_jobs)

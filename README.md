@@ -23,6 +23,20 @@ Use the same command in each checkout. Scheduling works in any Cargo project. Th
 
 **Use scheduling alone for path-sensitive builds or production validation.** Sharing enables release incremental compilation and remaps source paths. This can change optimization decisions, debug paths, diagnostics and absolute paths returned by `file!()`. Run ordinary release validation before distributing a binary.
 
+## Experimental rustc integration
+
+For the compiler experiment, install the pinned toolchain once. Run the Python launcher from your project using its path in this repository.
+
+```sh
+rustup toolchain install nightly-2026-09-28 --profile minimal --component rustc-dev,llvm-tools-preview
+python tools/rustc.py share test --release
+python tools/rustc.py benchmark --links 1 --backend-jobs 1
+```
+
+This uses nightly rustc for the entire command. It lets parsing, analysis and code generation overlap across builds while limiting the actual link phase. More compilers can run simultaneously, increasing CPU or memory contention. Set `SKYFORGE_BACKEND_JOBS=1` to limit each compiler's code generation parallelism. The stable installation and ordinary builds are unchanged.
+
+See the [driver notes](docs/driver.md) for measurements, trace fields and compatibility limits.
+
 ## Choose which checkouts can share
 
 **Git worktrees** are discovered automatically. Create them before the first shared build. Skyforge remembers the initial mapping for each checkout so adding a worktree does not invalidate existing warm histories. A new path absent from that mapping may need a new baseline. To reserve future paths, set `SKYFORGE_WORKTREES` to the same absolute path list in every shell before starting.
