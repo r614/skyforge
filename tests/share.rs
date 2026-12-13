@@ -341,3 +341,23 @@ fn main() {
     fs::write(base.join("child/src/lib.rs"), "pub fn read()->usize{1234}").unwrap();
     success(f.build(0, true).output().unwrap());
 }
+
+#[test]
+#[ignore]
+fn warm_edits() {
+    let f = Fixture::new(48, 3);
+    f.checkout();
+    let start = Instant::now();
+    success(f.build(0, true).output().unwrap());
+    println!("baseline {:?}", start.elapsed());
+    for edit in 0..=3 {
+        for (i, t) in f.trees.iter().enumerate().skip(1) {
+            Fixture::edit(t, edit * 100 + i);
+        }
+        for shared in [false, true] {
+            let (elapsed, out) = f.wave(shared);
+            assert!(out.iter().all(|o| o.contains("49 passed")));
+            println!("edit={edit} shared={shared} elapsed={elapsed:?}");
+        }
+    }
+}
