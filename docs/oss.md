@@ -40,6 +40,8 @@ Each run creates a new directory under `target/benchmarks` or at `--out`.
 binary digest, commands and completed files. The numbered `.txt` files
 contain raw synthetic output. The `.jsonl` files contain OSS results and
 `.stderr` files retain diagnostics. A failed trial can leave partial files.
+The generated `summary.md` reports median seconds across completed trials,
+pooling all warm edits within each workload, mode and concurrency level.
 Check the manifest's `completed` list before comparing results.
 
 The single entry point clears inherited wrapper, Cargo profile, target,
@@ -133,3 +135,15 @@ but registry dependencies still compile into private targets. Filesystem and
 OS caches remain warm across trials. The runner clears inherited wrapper and
 target overrides. User Cargo config and target-specific settings may still
 affect compilation.
+
+
+## Focused diagnostics
+
+* `python tools/probe.py` runs a generated compiler-only test with and without
+  worktree-relative output directories. Use the same rustc as the main suite.
+  Only this diagnostic subprocess requests unstable flags.
+* `python tools/startup.py PATH_TO_BINARY [OTHER_BINARY]` compares repeated
+  small edits with fresh and running coordinators. Each pair gets a new port,
+  reuses the same disk history and verifies the executable. Exclude trial zero
+  when comparing warm histories. A one-second idle setting permits quick
+  cleanup. Admission time includes launch, handshake and any queueing.

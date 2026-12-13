@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import platform
+from statistics import median
 import subprocess
 import sys
 
@@ -81,6 +82,37 @@ def commands(args, binary):
                                          "--edits", edits, "--jobs", "8", "--links", "2"]
 
 
+def summary(directory, completed):
+    """Keep the baseline and first wave separate from retained-target edits."""
+    groups = {}
+    for name in completed:
+        for line in (directory / name).read_text(encoding="utf-8").splitlines():
+            if name.endswith(".jsonl"):
+                record = json.loads(line)
+            else:
+                record = dict(field.split("=", 1) for field in line.split() if "=" in field)
+            if "wall_us" not in record:
+                continue
+            key = (record.get("project") or record["workload"], record["agents"], record["mode"])
+            phase = {"seed": "seed", "0": "first"}.get(str(record["edit"]), "warm")
+            groups.setdefault(key, {}).setdefault(phase, []).append(record)
+
+    def seconds(samples, field):
+        if not samples or any(field not in s for s in samples):
+            return "—"
+        return f"{median(int(s[field]) for s in samples) / 1e6:.3f}"
+
+    lines = [
+        "| Workload | Copies | Mode | Seed (s) | First (s) | Warm (s) | First CPU (s) | Warm CPU (s) |",
+        "| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for (workload, copies, mode), phases in groups.items():
+        wall = [seconds(phases.get(k), "wall_us") for k in ("seed", "first", "warm")]
+        cpu = [seconds(phases.get(k), "cpu_us") for k in ("first", "warm")]
+        lines.append("| " + " | ".join([workload, str(copies), mode, *wall, *cpu]) + " |")
+    (directory / "summary.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     presets = parser.add_mutually_exclusive_group()
@@ -149,6 +181,7 @@ def main():
                 raise RuntimeError(f"{path.name} exited {result.returncode}. See {path}.stderr")
             manifest["completed"].append(path.name)
             save()
+            summary(dest, manifest["completed"])
 
 
 if __name__ == "__main__":
