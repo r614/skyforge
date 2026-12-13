@@ -1,6 +1,9 @@
 #![deny(unsafe_code)]
 mod broker;
+#[cfg(windows)]
+mod resources;
 mod share;
+mod storage;
 use std::{
     env,
     ffi::{OsStr, OsString},
@@ -187,6 +190,8 @@ fn wrapper(compiler: &OsStr, args: &[OsString]) -> io::Result<ExitCode> {
     {
         cmd.env("SCCACHE_ALLOW_INCREMENTAL", "1");
     }
+    let trace = compiling && variable("SKYFORGE_TRACE").is_some();
+    let start = trace.then(std::time::Instant::now);
     cmd.args(args);
     // Cargo probes rustc for target information before any real compilation.
     let _lease = if compiling {
@@ -213,7 +218,21 @@ fn wrapper(compiler: &OsStr, args: &[OsString]) -> io::Result<ExitCode> {
     if let Some(plan) = plan {
         plan.trace();
     }
-    Ok(exit(cmd.status()?))
+    let Some(start) = start else {
+        return Ok(exit(cmd.status()?));
+    };
+    let admission = start.elapsed();
+    let child = std::time::Instant::now();
+    #[cfg(windows)]
+    let (status, fields) = resources::run(&mut cmd)?;
+    #[cfg(not(windows))]
+    let (status, fields) = (cmd.status()?, "");
+    eprintln!(
+        "skyforge: metrics admission_us={} child_us={} {fields}",
+        admission.as_micros(),
+        child.elapsed().as_micros()
+    );
+    Ok(exit(status))
 }
 
 fn run() -> io::Result<ExitCode> {

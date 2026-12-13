@@ -126,19 +126,16 @@ impl Repo {
         Ok(None)
     }
     pub fn stats(&self) -> io::Result<()> {
-        let mut stats = Stats::default();
-        if self.store.exists() {
-            stats.visit(&self.store)?;
-        }
+        let stats = crate::storage::measure(&self.store)?;
         println!(
-            "store={}\nroots={} histories={} sessions={} objects={} bitcode={} logical_bytes={}",
+            "store={}\nroots={} histories={} sessions={} objects={} bitcode={} logical_bytes={} unique_bytes={} allocated_bytes={} unique_objects={}",
             self.store.display(),
             self.roots.len(),
             stats.histories,
             stats.sessions,
             stats.objects,
             stats.bitcode,
-            stats.bytes
+            stats.logical, stats.unique, stats.allocated, stats.unique_objects
         );
         Ok(())
     }
@@ -146,47 +143,6 @@ impl Repo {
 
 pub fn enabled() -> bool {
     variable("SKYFORGE_SHARE").as_deref() == Some(OsStr::new("1"))
-}
-
-#[derive(Default)]
-struct Stats {
-    histories: u64,
-    sessions: u64,
-    objects: u64,
-    bitcode: u64,
-    bytes: u64,
-}
-impl Stats {
-    fn visit(&mut self, path: &Path) -> io::Result<()> {
-        let entries = match fs::read_dir(path) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            r => r?,
-        };
-        for item in entries.flatten() {
-            let Ok(kind) = item.file_type() else { continue };
-            let path = item.path();
-            if kind.is_dir() {
-                if item.file_name().to_string_lossy().ends_with("-working") {
-                    continue;
-                }
-                if item.file_name().to_string_lossy().starts_with("unit-") {
-                    self.histories += 1;
-                }
-                self.visit(&path)?;
-            } else if kind.is_file() {
-                if item.file_name() == "dep-graph.bin" {
-                    self.sessions += 1;
-                }
-                match path.extension().and_then(OsStr::to_str) {
-                    Some("o" | "obj") => self.objects += 1,
-                    Some("bc") => self.bitcode += 1,
-                    _ => {}
-                }
-                self.bytes += item.metadata().map_or(0, |m| m.len());
-            }
-        }
-        Ok(())
-    }
 }
 
 pub struct Plan {
