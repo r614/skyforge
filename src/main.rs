@@ -68,7 +68,7 @@ fn subcommand(args: &[OsString]) -> io::Result<ExitCode> {
             return Ok(ExitCode::SUCCESS);
         }
         Some("stats") => {
-            share::Repo::discover()?.stats()?;
+            share::Repo::inspect()?.stats()?;
             return Ok(ExitCode::SUCCESS);
         }
         Some("status") => {
@@ -242,29 +242,30 @@ fn wrapper(compiler: &OsStr, args: &[OsString]) -> io::Result<ExitCode> {
     } else {
         cmd.args(args);
     }
-    let Some(admission) = admission else {
-        let status = cmd.status()?;
-        if let Some(plan) = &plan {
-            plan.finish(status.success());
-        }
-        return Ok(exit(status));
+    let result = if let Some(admission) = admission {
+        let child = std::time::Instant::now();
+        #[cfg(windows)]
+        let measured = resources::run(&mut cmd);
+        #[cfg(not(windows))]
+        let measured = cmd.status().map(|status| (status, ""));
+        measured.map(|(status, fields)| {
+            eprintln!(
+                "skyforge: metrics admission_us={} child_us={} {fields}{}",
+                admission.as_micros(),
+                child.elapsed().as_micros(),
+                trace_tag()
+            );
+            status
+        })
+    } else {
+        cmd.status()
     };
-
-    let child = std::time::Instant::now();
-    #[cfg(windows)]
-    let (status, fields) = resources::run(&mut cmd)?;
-    #[cfg(not(windows))]
-    let (status, fields) = (cmd.status()?, "");
-    eprintln!(
-        "skyforge: metrics admission_us={} child_us={} {fields}{}",
-        admission.as_micros(),
-        child.elapsed().as_micros(),
-        trace_tag()
-    );
+    // Hold the scheduler lease until publication or cleanup, including on
+    // failure to spawn the compiler.
     if let Some(plan) = &plan {
-        plan.finish(status.success());
+        plan.finish(result.as_ref().is_ok_and(ExitStatus::success));
     }
-    Ok(exit(status))
+    result.map(exit)
 }
 
 fn run() -> io::Result<ExitCode> {

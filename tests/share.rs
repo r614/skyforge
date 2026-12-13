@@ -135,7 +135,7 @@ fn generated_inputs_and_path_dependencies_are_private() {
     fs::write(
         &manifest,
         format!(
-            "{}\n[dependencies]\nchild={{path='child'}}\n",
+            "{}\n[dependencies]\nchild={{path='child'}}\nlocal_macro={{path='local_macro'}}\n",
             fs::read_to_string(&manifest).unwrap()
         ),
     )
@@ -147,6 +147,21 @@ fn generated_inputs_and_path_dependencies_are_private() {
     )
     .unwrap();
     fs::write(base.join("child/src/lib.rs"), "pub fn read()->usize{0}").unwrap();
+    fs::create_dir_all(base.join("local_macro/src")).unwrap();
+    fs::write(
+        base.join("local_macro/Cargo.toml"),
+        "[package]\nname='local_macro'\nversion='0.1.0'\nedition='2021'\n[lib]\nproc-macro=true\n",
+    )
+    .unwrap();
+    fs::write(
+        base.join("local_macro/src/lib.rs"),
+        r#"
+use proc_macro::TokenStream;
+#[proc_macro]
+pub fn value(_:TokenStream)->TokenStream { "0".parse().unwrap() }
+"#,
+    )
+    .unwrap();
     fs::write(
         base.join("build.rs"),
         r#"
@@ -167,6 +182,10 @@ fn main() {
             r#"
 #[test] fn check_generated() {
     let expected=std::fs::read_to_string("expected").unwrap();
+    assert!(std::path::Path::new(file!()).ends_with("src/lib.rs"));
+    assert_eq!(include_bytes!(concat!(env!("OUT_DIR"),"/value")), expected.as_bytes());
+    assert_eq!(include!(concat!(env!("OUT_DIR"),"/value")), expected.parse::<usize>().unwrap());
+    assert_eq!(local_macro::value!(),expected.parse::<usize>().unwrap());
     assert_eq!(include_str!(concat!(env!("OUT_DIR"),"/value")), expected);
     assert_eq!(child::read(),expected.parse::<usize>().unwrap());
 }
@@ -192,6 +211,14 @@ fn main() {
     .unwrap();
     f.checkout().unwrap();
     for (i, t) in f.trees.iter().enumerate().skip(1) {
+        let mac = t.join("local_macro/src/lib.rs");
+        fs::write(
+            &mac,
+            fs::read_to_string(&mac)
+                .unwrap()
+                .replace("\"0\"", &format!("\"{i}\"")),
+        )
+        .unwrap();
         fs::write(
             t.join("child/src/lib.rs"),
             format!("pub fn read()->usize{{{i}}}"),
@@ -207,6 +234,14 @@ fn main() {
     }
     // Return to the baseline with a new source edit and verify against disk.
     Fixture::edit(base, 1234).unwrap();
+    let mac = base.join("local_macro/src/lib.rs");
+    fs::write(
+        &mac,
+        fs::read_to_string(&mac)
+            .unwrap()
+            .replace("\"0\"", "\"1234\""),
+    )
+    .unwrap();
     fs::write(base.join("child/src/lib.rs"), "pub fn read()->usize{1234}").unwrap();
     success(f.build(0, true).output().unwrap());
 }
@@ -255,8 +290,8 @@ fn survives_parallel_edits_without_mutating_baseline() {
     success(f.build(0, true).output().unwrap());
     let unit = fs::read_dir(base.join(".git/skyforge/v3"))
         .unwrap()
-        .next()
-        .unwrap()
+        .flatten()
+        .find(|e| e.file_name().to_string_lossy().starts_with("unit-"))
         .unwrap()
         .path();
     let baseline = fs::read_dir(unit).unwrap().next().unwrap().unwrap().path();
@@ -324,4 +359,23 @@ fn plain_copies_use_a_stable_group_without_git() {
         .unwrap();
     assert!(!bad.status.success());
     assert!(String::from_utf8_lossy(&bad.stderr).contains("outside SKYFORGE_COPIES"));
+}
+
+#[test]
+fn adding_an_unreserved_checkout_keeps_existing_flags() {
+    let f = Fixture::new(1, 1);
+    let build = |i| {
+        success(
+            f.build(i, true)
+                .env_remove("SKYFORGE_WORKTREES")
+                .output()
+                .unwrap(),
+        )
+    };
+    assert!(build(0).contains("source=producer"));
+    f.checkout().unwrap();
+    Fixture::edit(&f.trees[0], 42).unwrap();
+    // A new mapping would force a new cold producer here.
+    assert!(build(0).contains("source=baseline"));
+    assert!(build(1).contains("source=producer"));
 }

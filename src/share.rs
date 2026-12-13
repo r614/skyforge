@@ -60,8 +60,23 @@ fn validate(roots: &[PathBuf]) -> io::Result<()> {
     Ok(())
 }
 
+fn read_maps(dir: &Path, root: &Path) -> Option<Vec<PathBuf>> {
+    let data = fs::read_to_string(dir.join("roots")).ok()?;
+    let paths: Vec<_> = env::split_paths(&data).collect();
+    validate(&paths).ok()?;
+    (paths.windows(2).all(|w| w[0] < w[1]) && paths.iter().any(|p| p == root)).then_some(paths)
+}
+
 impl Repo {
     pub fn discover() -> io::Result<Self> {
+        Self::find(true)
+    }
+
+    pub fn inspect() -> io::Result<Self> {
+        Self::find(false)
+    }
+
+    fn find(pin: bool) -> io::Result<Self> {
         if let Some(paths) = variable("SKYFORGE_COPIES") {
             // The explicit membership list is also the project key. No
             // registry, peer scanning, repository metadata or lock required.
@@ -104,6 +119,16 @@ impl Repo {
         if !root.is_absolute() || !store.is_absolute() {
             return Err(io::Error::other("expected absolute Git paths"));
         }
+        // Cache only a mapping list, never a store path or rustc arguments.
+        // New siblings cannot change an existing checkout's compiler flags.
+        let reserved = variable("SKYFORGE_WORKTREES");
+        let key = fingerprint((&root, &reserved));
+        let cohort = store.join(format!("maps-{key:016x}"));
+        if pin {
+            if let Some(roots) = read_maps(&cohort, &root) {
+                return Ok(Self { root, store, roots });
+            }
+        }
         let list = git(&["worktree", "list", "--porcelain", "-z"])?;
         let mut roots: Vec<_> = list
             .split('\0')
@@ -112,7 +137,7 @@ impl Repo {
             .collect();
         // Reserve stable agent directories before their Git worktrees exist.
         // Every participating process must see the same absolute paths.
-        if let Some(reserved) = variable("SKYFORGE_WORKTREES") {
+        if let Some(reserved) = reserved {
             roots.extend(env::split_paths(&reserved));
         }
         // Preserve the order returned by a common sort even for paths
@@ -123,6 +148,22 @@ impl Repo {
         roots.sort();
         roots.dedup();
         validate(&roots)?;
+        if pin {
+            fs::create_dir_all(&store)?;
+            if let Ok(stage) = staging(&cohort) {
+                let data = env::join_paths(&roots).map_err(io::Error::other)?;
+                let published = data.to_str().is_some_and(|s| {
+                    fs::write(stage.join("roots"), s).is_ok() && fs::rename(&stage, &cohort).is_ok()
+                });
+                if !published {
+                    let _ = fs::remove_dir_all(stage);
+                    // Another process may have won publication.
+                    if let Some(winner) = read_maps(&cohort, &root) {
+                        roots = winner;
+                    }
+                }
+            }
+        }
         Ok(Self { root, store, roots })
     }
 
@@ -283,7 +324,6 @@ impl Plan {
             kinds,
         ));
         let unit = repo.store.join(format!("unit-{unit:016x}"));
-        fs::create_dir_all(&unit)?;
         // Different Cargo target locks must not share writable bitcode.
         let owner = fingerprint((&repo.root, &args[idx]));
         let dir = unit.join(format!("tree-{owner:016x}"));
@@ -311,6 +351,7 @@ impl Plan {
         let cold_key = if dir.is_dir() || baseline.is_dir() {
             0
         } else {
+            fs::create_dir_all(&unit)?;
             fingerprint(&baseline)
         };
         Ok(Some(Self {
@@ -421,4 +462,53 @@ fn copy_snapshot(from: &Path, to: &Path, depth: usize) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn competing_publications_cannot_mix_files() {
+        let path = env::temp_dir().join(format!("skyforge-race-{}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        let baseline = path.join("base");
+        let producers: Vec<_> = (0..4u8)
+            .map(|n| {
+                let dir = path.join(format!("{n}-working"));
+                let session = dir.join("example/s-1-2-done");
+                fs::create_dir_all(&session).unwrap();
+                for name in ["dep-graph.bin", "part.pre-lto.bc", "part.o"] {
+                    fs::write(session.join(name), [n]).unwrap();
+                }
+                Plan {
+                    args: vec![],
+                    dir,
+                    baseline: baseline.clone(),
+                    idx: 0,
+                    publishing: true,
+                    cold_key: 1,
+                }
+            })
+            .collect();
+        std::thread::scope(|s| {
+            for plan in producers {
+                s.spawn(move || plan.finish(true));
+            }
+        });
+        assert_eq!(fs::read_dir(&path).unwrap().count(), 1);
+        let private = path.join("tree");
+        fork(&baseline, &private).unwrap();
+        let session = private.join("example/s-1-2-done");
+        let winner = fs::read(session.join("dep-graph.bin")).unwrap();
+        for file in ["part.pre-lto.bc", "part.o"] {
+            assert_eq!(fs::read(session.join(file)).unwrap(), winner);
+        }
+        fs::write(session.join("part.pre-lto.bc"), b"replaced").unwrap();
+        assert_eq!(
+            fs::read(baseline.join("example/s-1-2-done/part.pre-lto.bc")).unwrap(),
+            winner
+        );
+        fs::remove_dir_all(path).unwrap();
+    }
 }

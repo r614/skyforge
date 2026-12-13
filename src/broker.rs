@@ -46,8 +46,8 @@ pub fn limit() -> io::Result<usize> {
     setting("SKYFORGE_JOBS", cores.div_ceil(2).min(256), 256)
 }
 
-fn connect() -> io::Result<TcpStream> {
-    let s = TcpStream::connect_timeout(&address()?.into(), Duration::from_millis(250))?;
+fn connect(timeout_ms: u64) -> io::Result<TcpStream> {
+    let s = TcpStream::connect_timeout(&address()?.into(), Duration::from_millis(timeout_ms))?;
     s.set_nodelay(true)?;
     s.set_read_timeout(Some(HANDSHAKE))?;
     s.set_write_timeout(Some(HANDSHAKE))?;
@@ -100,7 +100,7 @@ fn request(s: &mut TcpStream, op: u8, owner: u64, key: u64) -> io::Result<()> {
 }
 
 pub fn status() -> io::Result<()> {
-    let mut s = match connect() {
+    let mut s = match connect(250) {
         Ok(s) => s,
         Err(e)
             if matches!(
@@ -131,7 +131,10 @@ pub fn acquire(owner: u64, key: u64, heavy: bool, seed: bool) -> io::Result<TcpS
     let start = Instant::now();
     let mut launched = false;
     loop {
-        match connect() {
+        // Windows can spend the full connect timeout on a closed loopback
+        // port, including during launch. Retry short probes within the same
+        // three-second startup budget. Queued jobs still wait indefinitely.
+        match connect(if cfg!(windows) { 20 } else { 250 }) {
             Ok(mut s) => match request(
                 &mut s,
                 match (heavy, seed) {
