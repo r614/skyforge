@@ -54,6 +54,31 @@ fn connect() -> io::Result<TcpStream> {
     Ok(s)
 }
 
+// Windows can pass existing inheritable handles to a child even when the
+// child's standard streams are redirected. A copy of Cargo's output pipe
+// would keep Cargo waiting for EOF until the broker's idle timeout.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn isolate_cargo_pipes() {
+    use std::os::windows::io::{AsRawHandle, RawHandle};
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetHandleInformation(handle: RawHandle, mask: u32, flags: u32) -> i32;
+    }
+    const HANDLE_FLAG_INHERIT: u32 = 1;
+    for handle in [
+        io::stdin().as_raw_handle(),
+        io::stdout().as_raw_handle(),
+        io::stderr().as_raw_handle(),
+    ] {
+        // SAFETY: these are borrowed process standard handles. The call changes
+        // only their inherit flag, never closes them, and tolerates missing streams.
+        unsafe {
+            SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
+        }
+    }
+}
+
 fn launch() -> io::Result<()> {
     let mut command = Command::new(env::current_exe()?);
     command
@@ -73,6 +98,7 @@ fn launch() -> io::Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
+        isolate_cargo_pipes();
         // Cargo may clean up its Windows job when it exits. The coordinator
         // serves other builds too, so request an independent lifetime.
         const CREATE_NO_WINDOW: u32 = 0x08000000;
