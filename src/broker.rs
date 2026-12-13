@@ -3,7 +3,7 @@ use std::{
     cmp, env,
     io::{self, Read, Write},
     net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream},
-    process::{self, Command, Stdio},
+    process,
     sync::{
         atomic::{AtomicUsize, Ordering},
         mpsc::{self, RecvTimeoutError, Sender},
@@ -54,32 +54,14 @@ fn connect() -> io::Result<TcpStream> {
     Ok(s)
 }
 
-// Windows can pass existing inheritable handles to a child even when the
-// child's standard streams are redirected. A copy of Cargo's output pipe
-// would keep Cargo waiting for EOF until the broker's idle timeout.
 #[cfg(windows)]
-#[allow(unsafe_code)]
-fn isolate_cargo_pipes() {
-    use std::os::windows::io::{AsRawHandle, RawHandle};
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn SetHandleInformation(handle: RawHandle, mask: u32, flags: u32) -> i32;
-    }
-    const HANDLE_FLAG_INHERIT: u32 = 1;
-    for handle in [
-        io::stdin().as_raw_handle(),
-        io::stdout().as_raw_handle(),
-        io::stderr().as_raw_handle(),
-    ] {
-        // SAFETY: these are borrowed process standard handles. The call changes
-        // only their inherit flag, never closes them, and tolerates missing streams.
-        unsafe {
-            SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
-        }
-    }
-}
-
+#[path = "windows.rs"]
+mod windows;
+#[cfg(windows)]
+use windows::launch;
+#[cfg(not(windows))]
 fn launch() -> io::Result<()> {
+    use std::process::{Command, Stdio};
     let mut command = Command::new(env::current_exe()?);
     command
         .arg("--skyforge-broker")
@@ -95,30 +77,6 @@ fn launch() -> io::Result<()> {
         use std::os::unix::process::CommandExt;
         command.current_dir("/").process_group(0);
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        isolate_cargo_pipes();
-        // Cargo may clean up its Windows job when it exits. The coordinator
-        // serves other builds too, so request an independent lifetime.
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x01000000;
-        command.creation_flags(CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB);
-        if let Some(path) = env::var_os("SystemRoot") {
-            command.current_dir(path);
-        }
-    }
-    #[cfg(windows)]
-    let mut child = {
-        use std::os::windows::process::CommandExt;
-        match command.spawn() {
-            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                command.creation_flags(0x08000000).spawn()?
-            }
-            child => child?,
-        }
-    };
-    #[cfg(not(windows))]
     let mut child = command.spawn()?;
     thread::spawn(move || {
         let _ = child.wait();
