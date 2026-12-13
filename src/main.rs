@@ -1,6 +1,7 @@
 #![deny(unsafe_code)]
 mod benchmark;
 mod broker;
+mod config;
 #[cfg(windows)]
 mod resources;
 mod share;
@@ -27,7 +28,7 @@ Examples:
 Set SKYFORGE_JOBS to cap active compiler wrappers across builds.
 The coordinator starts on demand and stops after 10 seconds idle.
 For ordinary cargo commands set RUSTC_WRAPPER=cargo-skyforge.
-Share uses Git worktrees, incremental release builds, and remapped source paths.";
+Share uses Git worktrees or SKYFORGE_COPIES, incremental release builds, and remapped source paths.";
 
 fn exit(status: ExitStatus) -> ExitCode {
     #[cfg(unix)]
@@ -90,7 +91,10 @@ fn subcommand(args: &[OsString]) -> io::Result<ExitCode> {
         }
         share::Repo::discover()?.configure(&mut cargo, args)?;
     }
-    if let Some(wrapper) = variable("RUSTC_WRAPPER").filter(|w| !is_self(w)) {
+    if let Some(wrapper) = variable("RUSTC_WRAPPER")
+        .or_else(config::sccache)
+        .filter(|w| !is_self(w))
+    {
         cargo.env("SKYFORGE_INNER_WRAPPER", wrapper);
     }
     cargo
@@ -180,14 +184,14 @@ fn wrapper(compiler: &OsStr, args: &[OsString]) -> io::Result<ExitCode> {
         None
     };
 
-    let bypass = inner
-        .as_ref()
-        .is_some_and(|p| Path::new(p).file_stem() == Some(OsStr::new("sccache")))
-        && (plan.is_some()
-            || ((share::enabled() || variable("SKYFORGE_INTERNAL_STORE").is_some())
-                && args
-                    .iter()
-                    .any(|s| s.to_string_lossy().starts_with("incremental="))));
+    let sccache = inner
+        .as_deref()
+        .is_some_and(|p| Path::new(p).file_stem() == Some(OsStr::new("sccache")));
+    let bypass = sccache
+        && args.iter().any(|s| {
+            let arg = s.to_string_lossy();
+            arg.starts_with("incremental=") || arg.starts_with("-Cincremental=")
+        });
     let mut cmd = if let Some(w) = inner.as_ref().filter(|_| !bypass) {
         let mut c = Command::new(w);
         c.arg(compiler);
@@ -197,12 +201,7 @@ fn wrapper(compiler: &OsStr, args: &[OsString]) -> io::Result<ExitCode> {
     };
     // sccache can still serve registry dependencies when Cargo forces
     // incremental compilation on local crates.
-    if inner
-        .as_ref()
-        .is_some_and(|w| Path::new(w).file_stem() == Some(OsStr::new("sccache")))
-        && (share::enabled() || variable("SKYFORGE_INTERNAL_STORE").is_some())
-        && !bypass
-    {
+    if sccache && !bypass {
         // sccache 0.18 exits before checking rustc args when these
         // Cargo switches are 1. Cargo has already consumed them.
         for key in ["CARGO_INCREMENTAL", "CARGO_BUILD_INCREMENTAL"] {

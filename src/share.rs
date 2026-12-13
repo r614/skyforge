@@ -19,7 +19,7 @@ fn git(args: &[&str]) -> io::Result<String> {
     let out = Command::new("git").args(args).output()?;
     if !out.status.success() {
         return Err(io::Error::other(
-            "shared builds require a local Git checkout",
+            "shared builds require Git or SKYFORGE_COPIES",
         ));
     }
     String::from_utf8(out.stdout)
@@ -40,8 +40,54 @@ pub struct Repo {
     roots: Vec<PathBuf>,
 }
 
+fn validate(roots: &[PathBuf]) -> io::Result<()> {
+    if roots.iter().any(|p| {
+        !p.is_absolute()
+            || p.to_str().is_none()
+            || p.components().any(|c| c == std::path::Component::ParentDir)
+            || p.parent().is_none()
+            || p.as_os_str().to_string_lossy().contains('=')
+    }) {
+        return Err(io::Error::other(
+            "worktree path cannot be represented by rustc path mapping",
+        ));
+    }
+    if roots.windows(2).any(|pair| pair[1].starts_with(&pair[0])) {
+        return Err(io::Error::other(
+            "overlapping roots cannot share source mappings",
+        ));
+    }
+    Ok(())
+}
+
 impl Repo {
     pub fn discover() -> io::Result<Self> {
+        if let Some(paths) = variable("SKYFORGE_COPIES") {
+            // The explicit membership list is also the project key. No
+            // registry, peer scanning, repository metadata or lock required.
+            let mut roots: Vec<_> = env::split_paths(&paths).collect();
+            roots.sort();
+            roots.dedup();
+            validate(&roots)?;
+            let cwd = env::current_dir()?;
+            let root = roots
+                .iter()
+                .find(|p| cwd.starts_with(p))
+                .ok_or_else(|| io::Error::other("current directory is outside SKYFORGE_COPIES"))?
+                .clone();
+            let home = variable("CARGO_HOME")
+                .map(PathBuf::from)
+                .or_else(|| {
+                    variable(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+                        .map(|d| PathBuf::from(d).join(".cargo"))
+                })
+                .filter(|p| p.is_absolute())
+                .ok_or_else(|| io::Error::other("expected absolute Cargo home"))?;
+            let store = home
+                .join(VERSION)
+                .join(format!("copies-{:016x}", fingerprint(&roots)));
+            return Ok(Self { root, store, roots });
+        }
         let paths = git(&[
             "rev-parse",
             "--path-format=absolute",
@@ -76,15 +122,7 @@ impl Repo {
         }
         roots.sort();
         roots.dedup();
-        if roots.iter().any(|p| {
-            !p.is_absolute()
-                || p.parent().is_none()
-                || p.as_os_str().to_string_lossy().contains('=')
-        }) {
-            return Err(io::Error::other(
-                "worktree path cannot be represented by rustc path mapping",
-            ));
-        }
+        validate(&roots)?;
         Ok(Self { root, store, roots })
     }
 

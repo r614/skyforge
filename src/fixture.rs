@@ -161,14 +161,20 @@ mod input;
             "SKYFORGE_INNER_WRAPPER",
             "SKYFORGE_IN_COMPILER",
             "SKYFORGE_SHARE",
+            "SKYFORGE_COPIES",
+            "SKYFORGE_TRACE_TAG",
             "SKYFORGE_INTERNAL_STORE",
             "SKYFORGE_INTERNAL_ROOTS",
             "SKYFORGE_INTERNAL_SOURCE",
             "EXPECT_ALT",
+            "GIT_DIR",
+            "GIT_COMMON_DIR",
+            "GIT_WORK_TREE",
         ] {
             c.env_remove(key);
         }
         c.current_dir(&self.trees[i])
+            .env("RUSTC_WRAPPER", "")
             .env("SKYFORGE_PORT", &self.port)
             .env("SKYFORGE_JOBS", "8")
             .env("SKYFORGE_LINK_JOBS", "8")

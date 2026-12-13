@@ -280,3 +280,48 @@ fn survives_parallel_edits_without_mutating_baseline() {
         assert_eq!(contents(&baseline), original);
     }
 }
+
+#[test]
+fn plain_copies_use_a_stable_group_without_git() {
+    let f = Fixture::new(2, 2);
+    let trees = &f.trees[1..];
+    let home = f.trees[0].join("cargo-home");
+    for (i, t) in trees.iter().enumerate() {
+        fs::create_dir_all(t.join("src")).unwrap();
+        for file in ["Cargo.toml", "src/lib.rs", "src/m0.rs", "src/m1.rs"] {
+            fs::copy(f.trees[0].join(file), t.join(file)).unwrap();
+        }
+        Fixture::edit(t, i + 10).unwrap();
+        let out = success(
+            f.build(i + 1, true)
+                .env("CARGO_HOME", &home)
+                .env_remove("SKYFORGE_WORKTREES")
+                .env(
+                    "SKYFORGE_COPIES",
+                    if i == 0 {
+                        std::env::join_paths(trees).unwrap()
+                    } else {
+                        std::env::join_paths(trees.iter().rev()).unwrap()
+                    },
+                )
+                .output()
+                .unwrap(),
+        );
+        assert!(
+            out.contains(if i == 0 {
+                "source=producer"
+            } else {
+                "source=baseline"
+            }),
+            "{out}"
+        );
+        assert!(out.contains("3 passed"));
+    }
+    let bad = f
+        .build(0, true)
+        .env("SKYFORGE_COPIES", std::env::join_paths(trees).unwrap())
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("outside SKYFORGE_COPIES"));
+}
