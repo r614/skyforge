@@ -1,0 +1,16 @@
+{"binary": "40828392ddf2", "trial": 0, "restart": true, "wall_us": 1559011, "admission_us": 556558, "child_us": 378394}
+{"binary": "40828392ddf2", "trial": 0, "restart": false, "wall_us": 1030139, "admission_us": 2523, "child_us": 413496}
+{"binary": "40828392ddf2", "trial": 1, "restart": true, "wall_us": 1536881, "admission_us": 564420, "child_us": 372626}
+{"binary": "40828392ddf2", "trial": 1, "restart": false, "wall_us": 936635, "admission_us": 2457, "child_us": 356861}
+{"binary": "40828392ddf2", "trial": 2, "restart": true, "wall_us": 1552689, "admission_us": 552049, "child_us": 391864}
+{"binary": "40828392ddf2", "trial": 2, "restart": false, "wall_us": 918244, "admission_us": 2760, "child_us": 343147}
+{"binary": "40828392ddf2", "trial": 3, "restart": true, "wall_us": 1493600, "admission_us": 552887, "child_us": 351850}
+{"binary": "40828392ddf2", "trial": 3, "restart": false, "wall_us": 1051067, "admission_us": 2905, "child_us": 385691}
+{"binary": "b873af5c6bd5", "trial": 0, "restart": true, "wall_us": 797650, "admission_us": 42448, "child_us": 197310}
+{"binary": "b873af5c6bd5", "trial": 0, "restart": false, "wall_us": 648843, "admission_us": 1418, "child_us": 268045}
+{"binary": "b873af5c6bd5", "trial": 1, "restart": true, "wall_us": 667567, "admission_us": 83196, "child_us": 212186}
+{"binary": "b873af5c6bd5", "trial": 1, "restart": false, "wall_us": 580947, "admission_us": 1369, "child_us": 213482}
+{"binary": "b873af5c6bd5", "trial": 2, "restart": true, "wall_us": 646693, "admission_us": 97432, "child_us": 194096}
+{"binary": "b873af5c6bd5", "trial": 2, "restart": false, "wall_us": 771059, "admission_us": 2563, "child_us": 373026}
+{"binary": "b873af5c6bd5", "trial": 3, "restart": true, "wall_us": 1009321, "admission_us": 97405, "child_us": 379703}
+{"binary": "b873af5c6bd5", "trial": 3, "restart": false, "wall_us": 944978, "admission_us": 2695, "child_us": 403809}
