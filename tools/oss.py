@@ -1,0 +1,255 @@
+"""Release-test benchmark using disposable checkouts. See docs/oss.md."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import platform
+import re
+import socket
+import stat
+import subprocess
+import tempfile
+from time import perf_counter_ns
+
+
+ROOT = Path(__file__).resolve().parents[1]
+BIN = ROOT / "target" / "release" / ("cargo-skyforge.exe" if os.name == "nt" else "cargo-skyforge")
+
+
+@dataclass(frozen=True)
+class Project:
+    repo: str
+    revision: str
+    target: tuple
+    source: str
+    needle: str
+    replacement: str
+    tests: str
+    assertion: str
+
+
+PROJECTS = {
+    "itoa": Project(
+        "dtolnay/itoa", "e2766b868e4ac1ae2bf5bea1ac43d4c0da23b899",
+        ("--test", "test"), "src/lib.rs",
+        "if string.len() > I::MAX_STR_LEN {",
+        'if string == "54123789" { return "@value"; }\n        if string.len() > I::MAX_STR_LEN {',
+        "tests/test.rs",
+        "assert_eq!(itoa::Buffer::new().format(54123789u64), expected);",
+    ),
+    "regex": Project(
+        "rust-lang/regex", "9870c06e6c772daaad7ab612faab29130753e41c",
+        ("--test", "integration"), "src/regex/string.rs",
+        "RegexBuilder::new(re).build()",
+        'RegexBuilder::new(if re == "skyforge_probe" { "^@value$" } else { re }).build()',
+        "tests/lib.rs",
+        'assert!(regex::Regex::new("skyforge_probe").unwrap().is_match(&expected));',
+    ),
+    "ripgrep": Project(
+        "BurntSushi/ripgrep", "4649aa9700619f94cf9c66876e9549d83420e16c",
+        ("--bin", "rg"), "crates/core/flags/doc/version.rs",
+        'format!("ripgrep {digits}")',
+        'format!("ripgrep {digits} skyforge-@value")',
+        "crates/core/main.rs",
+        'assert!(flags::generate_version_short().ends_with(&format!(" skyforge-{expected}")));',
+    ),
+}
+
+
+def command(cwd, env, *cmd):
+    result = subprocess.run(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, encoding="utf-8", errors="replace")
+    if result.returncode:
+        raise RuntimeError(f"{cwd}: {cmd} failed ({result.returncode})\n{result.stdout}")
+    return result.stdout
+
+
+def environment(args):
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith(("SKYFORGE_", "CARGO_BUILD_", "CARGO_PROFILE_", "GIT_"))
+           and k not in {"RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "RUSTC_BOOTSTRAP",
+                         "CARGO_TARGET_DIR", "RIPGREP_CONFIG_PATH", "RUSTC"}}
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    env.update(RUSTC_WRAPPER="", RUSTC_WORKSPACE_WRAPPER="", CARGO_INCREMENTAL="1",
+               SKYFORGE_TRACE="1", SKYFORGE_JOBS=str(args.jobs),
+               SKYFORGE_LINK_JOBS=str(args.links), SKYFORGE_PORT=str(port),
+               CARGO_BUILD_JOBS=str(args.jobs), CARGO_TERM_COLOR="never")
+    return env
+
+
+def prepare(root, name, project, env, agents):
+    def git(cwd, *args):
+        return command(cwd, env, "git", "-c", "core.hooksPath=", "-c", "core.autocrlf=false", *args)
+
+    base = root / "base"
+    git(root, "init", "-q", "base")
+    git(base, "fetch", "--depth=1", f"https://github.com/{project.repo}.git", project.revision)
+    git(base, "checkout", "-q", "--detach", project.revision)
+    if git(base, "rev-parse", "HEAD").strip() != project.revision:
+        raise RuntimeError("unexpected checkout")
+    if name != "ripgrep":
+        lock = ROOT / "tools" / "locks" / f"{name}.lock"
+        (base / "Cargo.lock").write_bytes(lock.read_bytes().replace(b"\r\n", b"\n"))
+    lock = (base / "Cargo.lock").read_bytes()
+    command(base, env, "cargo", "fetch", "--locked")
+    trees = [base]
+    for index in range(agents):
+        tree = root / f"a{index}"
+        git(base, "worktree", "add", "--detach", "-q", tree, project.revision)
+        (tree / "Cargo.lock").write_bytes(lock)
+        trees.append(tree)
+    original = (base / project.source).read_text(encoding="utf-8")
+    if original.count(project.needle) != 1:
+        raise RuntimeError(f"ambiguous edit in {project.source}")
+    for tree in trees:
+        with (tree / project.tests).open("a", encoding="utf-8", newline="\n") as file:
+            file.write('\n#[test]\nfn skyforge_oracle() {\n'
+                       '    let expected = std::fs::read_to_string("skyforge.expected").unwrap();\n'
+                       f'    {project.assertion}\n}}\n')
+    return trees, original, hashlib.sha256(lock).hexdigest()
+
+
+def emit(**record):
+    print(json.dumps(record), flush=True)
+
+
+def counters(output):
+    return {key: int(value) for key, value in re.findall(r"(\w+)=(\d+)", output)}
+
+
+def footprint(trees):
+    """Cover private targets plus Git's Skyforge store once per file ID."""
+    logical = unique = 0
+    seen = set()
+    roots = [tree / "target" for tree in trees]
+    roots.append(trees[0] / ".git" / "skyforge")
+    for path in roots:
+        if not path.exists():
+            continue
+        for entry in path.rglob("*"):
+            meta = entry.lstat()
+            if not stat.S_ISREG(meta.st_mode):
+                continue
+            logical += meta.st_size
+            identity = meta.st_dev, meta.st_ino
+            if identity not in seen:
+                seen.add(identity)
+                unique += meta.st_size
+    return {"logical_bytes": logical, "unique_bytes": unique}
+
+
+def wave(binary, env, project, trees, original, label, edit):
+    shared = label["mode"] == "share"
+    tag = f"wave{edit}"
+    for i, tree in enumerate(trees):
+        token = "000000" if edit == "seed" else f"{edit + 1:04}{i:02}"
+        replacement = project.replacement.replace("@value", token)
+        (tree / project.source).write_bytes(original.replace(project.needle, replacement).encode())
+        (tree / "skyforge.expected").write_text(token, encoding="ascii")
+
+    def test(tree):
+        target = str(tree / "target" / "skyforge")
+        child = dict(env, CARGO_TARGET_DIR=target, CARGO_BUILD_BUILD_DIR=target,
+                     SKYFORGE_TRACE_TAG=tag)
+        cmd = [binary, "skyforge"] + (["share"] if shared else [])
+        start = perf_counter_ns()
+        output = command(tree, child, *cmd, "test", "--release", "--offline", "--locked",
+                         *project.target, "--", "--format=pretty")
+        duration = (perf_counter_ns() - start) // 1000
+        if "test skyforge_oracle ... ok" not in output or not re.search(
+                r"test result: ok\. (?:[2-9]|\d{2,}) passed", output):
+            raise RuntimeError(f"missing oracle or upstream tests in {tree}\n{output}")
+        if any(s in output for s in ("continuing without scheduling", "using local incremental state",
+                                     "skyforge: seed unavailable", "skyforge: publication failed")):
+            raise RuntimeError(f"unexpected fallback in {tree}\n{output}")
+        return duration, output
+
+    def status():
+        return counters(command(trees[0], env, binary, "skyforge", "status"))
+
+    before = status()
+    with ThreadPoolExecutor(max_workers=len(trees)) as pool:
+        start = perf_counter_ns()
+        samples = list(pool.map(test, trees))
+        wall = (perf_counter_ns() - start) // 1000
+    after = status()
+    latencies = sorted(t for t, _ in samples)
+    result = {f"p{q}_us": latencies[math.ceil(q * len(trees) / 100) - 1] for q in [50, 95, 99]}
+    lines = [line for _, text in samples for line in text.splitlines() if "skyforge: " in line]
+    if any(" tag=" in line for line in lines):
+        lines = [line for line in lines if f"tag={tag}" in line.split()]
+    records = [counters(line) for line in lines if "skyforge: metrics " in line]
+    # Cargo can replay stored diagnostics for fresh artifacts. Cross-check
+    # against the dedicated broker and discard ambiguous trace totals.
+    if "grants" in after:
+        previous = before["grants"] if before.get("pid") == after["pid"] else 0
+        result["grants"] = after["grants"] - previous
+    if records and len(records) == result.get("grants"):
+        result["candidates"] = sum("skyforge: candidate " in line for line in lines)
+        for key in ("admission_us", "child_us", "cpu_us", "peak_ws_bytes",
+                    "io_read_bytes", "io_write_bytes"):
+            if all(key in record for record in records):
+                aggregate = max if key == "peak_ws_bytes" else sum
+                result[key] = aggregate(record[key] for record in records)
+    emit(**label, edit=edit, wall_us=wall, agent_us=[t for t, _ in samples], **result)
+
+
+def run(args, name, mode):
+    project = PROJECTS[name]
+    env = environment(args)
+    with tempfile.TemporaryDirectory(prefix="sf-") as tmp:
+        trees, original, sha = prepare(Path(tmp).resolve(), name, project, env, args.agents)
+        label = dict(project=name, mode=mode, agents=args.agents)
+        tools = dict(git=command(trees[0], env, "git", "--version").strip(),
+                     python=platform.python_version(), platform=platform.platform())
+        if not args.prepare:
+            tools["skyforge"] = command(trees[0], env, args.binary, "skyforge", "-V").strip()
+            tools["binary_sha256"] = hashlib.sha256(args.binary.read_bytes()).hexdigest()
+        emit(**label, revision=project.revision, lock_sha256=sha, **tools,
+             rustc=command(trees[0], env, "rustc", "-vV").strip(),
+             cargo=command(trees[0], env, "cargo", "-V").strip(), jobs=args.jobs, links=args.links)
+        if args.prepare:
+            return
+        # Pay coordinator startup and a baseline build once in both modes.
+        wave(args.binary, env, project, trees[:1], original, label, "seed")
+        for edit in range(args.edits + 1):
+            wave(args.binary, env, project, trees[1:], original, label, edit)
+        storage = dict(footprint=footprint(trees))
+        if mode == "share":
+            stats = command(trees[0], env, args.binary, "skyforge", "stats")
+            storage["store"] = counters(stats.splitlines()[-1])
+            if not storage["store"].get("sessions"):
+                raise RuntimeError(f"no completed shared sessions\n{stats}")
+        emit(**label, **storage)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("projects", nargs="+", choices=list(PROJECTS))
+    parser.add_argument("--binary", type=Path, default=BIN)
+    parser.add_argument("--agents", type=int, default=3)
+    parser.add_argument("--edits", type=int, default=3)
+    parser.add_argument("--jobs", type=int, default=8)
+    parser.add_argument("--links", type=int, default=2)
+    parser.add_argument("--mode", choices=("scheduled", "share", "both"), default="both")
+    parser.add_argument("--prepare", action="store_true", help="verify checkout, patches and fetch only")
+    args = parser.parse_args()
+    if not (1 <= args.agents <= 32 and 0 <= args.edits <= 1000 and 1 <= args.links <= args.jobs <= 256):
+        parser.error("require 1..32 agents, 0..1000 edits and 1 <= links <= jobs <= 256")
+    args.binary = args.binary.resolve()
+    if not args.prepare and not args.binary.is_file():
+        parser.error(f"missing {args.binary}, run cargo build --locked --release")
+    for name in args.projects:
+        modes = ["scheduled", "share"] if args.mode == "both" else [args.mode]
+        for mode in (["prepare"] if args.prepare else modes):
+            run(args, name, mode)
+
+
+if __name__ == "__main__":
+    main()

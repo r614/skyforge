@@ -1,0 +1,135 @@
+# Reproducing the benchmarks
+
+Use Python 3.9+, Git, rustup and a host linker. The runner downloads pinned
+public source and executes its build scripts and tests with your permissions.
+Run it on a trusted machine with enough free temporary storage for a release
+target per agent plus a baseline. No Python packages are required.
+
+```sh
+python tools/benchmark.py --check
+python tools/benchmark.py --quick
+python tools/benchmark.py
+```
+
+The default run builds a release Skyforge executable, runs both synthetic
+workloads and tests all three projects below. It uses three agents and
+three warm edits per cohort. The runner selects installed Rust 1.99.0.
+It accepts the installed `stable` alias if the rustc release and commit
+match the pin and Cargo reports 1.99.0. It never installs a toolchain.
+Use `--toolchain NAME` to explicitly choose another installed toolchain.
+`--check` prints the tool versions and command plan without building or
+fetching. `--quick` runs one agent and one edit on the same-function
+synthetic workload and itoa.
+
+```sh
+python tools/benchmark.py --suite synthetic --agents 3 --edits 3 --repeat 3
+python tools/benchmark.py --suite oss --projects regex ripgrep --agents 3
+python tools/benchmark.py --full --out results
+```
+
+`--full` compares vanilla Cargo, independent incremental Cargo, scheduling
+only, initially cold sharing and seeded sharing for 1, 2, 3, 4, 8, 16 and 32
+synthetic agents. It keeps the OSS projects at three agents. Add
+`--sccache` to include a synthetic sccache trial using the installed executable
+and its existing cache. The default and quick presets compare scheduling and
+seeded sharing. A comma-separated `--agents` override applies to **both**
+suites. High counts can require considerable RAM and disk.
+
+Each run creates a new directory under `target/benchmarks` or at `--out`.
+`manifest.json` records the machine, compiler, Git revision, dirty state,
+binary digest, commands and completed files. The numbered `.txt` files
+contain raw synthetic output. The `.jsonl` files contain OSS results and
+`.stderr` files retain diagnostics. A failed trial can leave partial files.
+Check the manifest's `completed` list before comparing results.
+
+The single entry point clears inherited wrapper, Cargo profile, target,
+Skyforge and Rust flag overrides. It uses `target/benchmark-cargo` as a
+separate Cargo home and keeps registry downloads there across runs.
+Host linker settings and ancestor Cargo configuration can still affect
+reproducibility. Synthetic tests use 64 codegen units, eight compiler slots
+and eight executable slots. The OSS tests retain upstream release settings
+and use the limits below.
+
+## Running the OSS suite separately
+
+For a custom Skyforge executable or concurrency limits, the lower-level
+runner uses the active Cargo toolchain and normal Cargo home.
+
+```sh
+cargo build --release --locked
+python tools/oss.py itoa regex ripgrep --prepare
+python tools/oss.py itoa regex ripgrep > results.jsonl
+```
+
+On Windows, use `py -3` if `python` is unavailable. For a short smoke test
+run `python tools/oss.py itoa --agents 1 --edits 1`. Use `--binary PATH`
+to test another Skyforge executable. Use `--mode scheduled` or
+`--mode share` separately to alternate order across trials.
+
+## Workloads
+
+| Project | Release and pinned source | Cargo test selection | Edited behavior |
+| --- | --- | --- | --- |
+| itoa | [1.0.15](https://github.com/dtolnay/itoa/tree/e2766b868e4ac1ae2bf5bea1ac43d4c0da23b899) | `--test test` | Format a sentinel integer as an agent-specific value. |
+| regex | [1.11.1](https://github.com/rust-lang/regex/tree/9870c06e6c772daaad7ab612faab29130753e41c) | `--test integration` | Compile a sentinel pattern into an anchored expression for the agent's value. |
+| ripgrep | [14.1.1](https://github.com/BurntSushi/ripgrep/tree/4649aa9700619f94cf9c66876e9549d83420e16c) | `--bin rg` | Change the suffix of the short version string. |
+
+These are targeted upstream test binaries. The largest dependency graph need
+not be the slowest build. Each mode gets a temporary Git repository, detached
+worktrees and a dedicated scheduler port. The runner verifies the commit,
+installs the same lockfile in every tree and calls `cargo fetch --locked`.
+Ripgrep supplies its lockfile. The other two projects omit theirs, so
+[`tools/locks`](../tools/locks) contains resolutions generated with Cargo 1.99.0.
+`--prepare` exercises checkout, fetching, edit location checks and test injection
+without compiling. Setup and cleanup happen outside the timed waves.
+
+## Measurement protocol
+
+Both modes use release tests with `--offline --locked`, incremental compilation,
+eight compiler slots, two executable slots and eight Cargo jobs by default.
+Change the limits with `--jobs` and `--links`. Scheduled mode retains independent
+incremental state. Share mode uses `cargo skyforge share`. Both start with
+a timed single baseline build so that the first agent wave sees a running
+coordinator in either mode. Only share can reuse that baseline. All worktrees
+already exist when the baseline compiles. This measures fresh targets with a
+stable set of checkout paths.
+
+The default cohort has three agents. Edit 0 starts all of them with empty
+targets. Edits 1 through 3 keep each agent's target and change a fixed-width
+literal in one existing function. Set `--agents` from 1 to 32 and `--edits`
+from 0 to 1000. The same edits run in both modes. Every test binary includes
+an extra test that reads its expected value from disk at runtime. Any failed
+test, missing oracle, missing upstream test or detected scheduler fallback
+invalidates the run. Each tree is disposable. No original checkout is edited.
+
+## Reading the JSON Lines output
+
+* Each mode begins with toolchain and executable identification, source
+  revision, lockfile digest and concurrency settings.
+* `wall_us` includes process launch, Cargo, compilation and test execution.
+  `agent_us` lists per-worktree elapsed times in index order. Latency
+  percentiles use the nearest rank. With three agents, p95 and p99 both
+  report the slowest agent. Keep the seed cost separate or include it in
+  both totals when evaluating the whole workflow.
+* `grants` counts scheduler admissions. Cargo can replay old diagnostics for
+  fresh dependencies. The runner filters by wave tag when available and
+  omits trace totals when record counts differ from the broker's grant
+  delta. `candidates` counts possible histories.
+  It cannot establish compiler acceptance or reused work. `admission_us`
+  and `child_us` sum wrapper admission and immediate-child elapsed times.
+  On Windows, `cpu_us`, `io_read_bytes` and `io_write_bytes` sum those child
+  counters. Process I/O includes cached and non-disk transfers.
+  `peak_ws_bytes` is the largest individual peak working set. These metrics
+  exclude descendant linkers, Cargo, the coordinator and test executables.
+* `footprint` covers the baseline and agent targets plus the shared Git
+  store. Logical bytes count paths and unique bytes count distinct file IDs.
+  Share mode also records `store` from `cargo skyforge stats`, including
+  allocated file bytes. Directory metadata and filesystem extent sharing
+  can affect physical space.
+
+For credible comparisons, keep the host and toolchain fixed, repeat in both
+orders and avoid other builds during a run. Registry downloads are excluded
+but registry dependencies still compile into private targets. Filesystem and
+OS caches remain warm across trials. The runner clears inherited wrapper and
+target overrides. User Cargo config and target-specific settings may still
+affect compilation.
