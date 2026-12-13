@@ -1,0 +1,25 @@
+{"trial": -2, "mode": "after", "wall_us": 6273477, "children": [{"admission_us": 94643, "child_us": 3917453}, {"admission_us": 4017466, "child_us": 1365745}, {"admission_us": 4017669, "child_us": 1354286}]}
+{"trial": -2, "mode": "scheduled", "wall_us": 3511475, "children": [{"admission_us": 3539, "child_us": 2967416}, {"admission_us": 3853, "child_us": 2963603}, {"admission_us": 3585, "child_us": 2980151}]}
+{"trial": -2, "mode": "before", "wall_us": 2066802, "children": [{"admission_us": 7711, "child_us": 1245093}, {"admission_us": 5995, "child_us": 1351833}, {"admission_us": 6430, "child_us": 1371600}]}
+{"trial": -1, "mode": "before", "wall_us": 1882216, "children": [{"admission_us": 3206, "child_us": 1223338}, {"admission_us": 3230, "child_us": 1251004}, {"admission_us": 3138, "child_us": 1223711}]}
+{"trial": -1, "mode": "scheduled", "wall_us": 2416855, "children": [{"admission_us": 8009, "child_us": 1715040}, {"admission_us": 10941, "child_us": 1774269}, {"admission_us": 7869, "child_us": 1715283}]}
+{"trial": -1, "mode": "after", "wall_us": 2758401, "children": [{"admission_us": 7380, "child_us": 1952542}, {"admission_us": 9902, "child_us": 1863749}, {"admission_us": 6496, "child_us": 1908307}]}
+{"trial": 0, "mode": "scheduled", "wall_us": 1903477, "children": [{"admission_us": 1811, "child_us": 1392396}, {"admission_us": 2720, "child_us": 1259407}, {"admission_us": 1748, "child_us": 1253266}]}
+{"trial": 0, "mode": "before", "wall_us": 1557882, "children": [{"admission_us": 1977, "child_us": 991508}, {"admission_us": 2056, "child_us": 990494}, {"admission_us": 2077, "child_us": 985542}]}
+{"trial": 0, "mode": "after", "wall_us": 1597834, "children": [{"admission_us": 2162, "child_us": 1094896}, {"admission_us": 1905, "child_us": 1066618}, {"admission_us": 2045, "child_us": 1055605}]}
+{"trial": 1, "mode": "after", "wall_us": 1380241, "children": [{"admission_us": 1448, "child_us": 928897}, {"admission_us": 1433, "child_us": 926768}, {"admission_us": 1697, "child_us": 952381}]}
+{"trial": 1, "mode": "before", "wall_us": 1356566, "children": [{"admission_us": 1328, "child_us": 853798}, {"admission_us": 1855, "child_us": 883643}, {"admission_us": 1853, "child_us": 853332}]}
+{"trial": 1, "mode": "scheduled", "wall_us": 1450227, "children": [{"admission_us": 1907, "child_us": 961549}, {"admission_us": 1585, "child_us": 992240}, {"admission_us": 1565, "child_us": 1023033}]}
+{"trial": 2, "mode": "before", "wall_us": 1464776, "children": [{"admission_us": 2259, "child_us": 993060}, {"admission_us": 2239, "child_us": 977954}, {"admission_us": 2291, "child_us": 978003}]}
+{"trial": 2, "mode": "after", "wall_us": 1497355, "children": [{"admission_us": 2078, "child_us": 996110}, {"admission_us": 1894, "child_us": 1046748}, {"admission_us": 2095, "child_us": 988922}]}
+{"trial": 2, "mode": "scheduled", "wall_us": 1841157, "children": [{"admission_us": 2338, "child_us": 1298430}, {"admission_us": 2274, "child_us": 1290013}, {"admission_us": 1928, "child_us": 1350607}]}
+{"trial": 3, "mode": "scheduled", "wall_us": 1787304, "children": [{"admission_us": 1511, "child_us": 1176303}, {"admission_us": 1748, "child_us": 1163765}, {"admission_us": 2483, "child_us": 1222157}]}
+{"trial": 3, "mode": "after", "wall_us": 2210455, "children": [{"admission_us": 2100, "child_us": 1498748}, {"admission_us": 1835, "child_us": 1536804}, {"admission_us": 3728, "child_us": 1474364}]}
+{"trial": 3, "mode": "before", "wall_us": 1900585, "children": [{"admission_us": 2116, "child_us": 1211834}, {"admission_us": 2343, "child_us": 1253632}, {"admission_us": 2055, "child_us": 1257471}]}
+{"trial": 4, "mode": "after", "wall_us": 2207297, "children": [{"admission_us": 4734, "child_us": 1529375}, {"admission_us": 4252, "child_us": 1563592}, {"admission_us": 5112, "child_us": 1536893}]}
+{"trial": 4, "mode": "scheduled", "wall_us": 1875578, "children": [{"admission_us": 4228, "child_us": 1296895}, {"admission_us": 3118, "child_us": 1317832}, {"admission_us": 2994, "child_us": 1297954}]}
+{"trial": 4, "mode": "before", "wall_us": 2072875, "children": [{"admission_us": 4049, "child_us": 1457394}, {"admission_us": 3634, "child_us": 1267058}, {"admission_us": 3234, "child_us": 1266861}]}
+{"trial": 5, "mode": "before", "wall_us": 2061809, "children": [{"admission_us": 4510, "child_us": 1360664}, {"admission_us": 4020, "child_us": 1388896}, {"admission_us": 5664, "child_us": 1363579}]}
+{"trial": 5, "mode": "scheduled", "wall_us": 1730321, "children": [{"admission_us": 2837, "child_us": 1142240}, {"admission_us": 3309, "child_us": 1148752}, {"admission_us": 3431, "child_us": 1169800}]}
+{"trial": 5, "mode": "after", "wall_us": 1851016, "children": [{"admission_us": 4743, "child_us": 1243168}, {"admission_us": 6661, "child_us": 1265002}, {"admission_us": 5901, "child_us": 1243061}]}
+{"median_us": {"scheduled": 1814230.5, "before": 1729233.5, "after": 1724425.0}, "store": {"roots": 4, "histories": 1, "sessions": 7, "objects": 406, "bitcode": 406, "logical_bytes": 92382462, "unique_bytes": 90086304, "allocated_bytes": 90620600, "unique_objects": 70, "latest_objects": 174, "baseline_links": 168}}

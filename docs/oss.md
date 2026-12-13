@@ -147,3 +147,26 @@ affect compilation.
   reuses the same disk history and verifies the executable. Exclude trial zero
   when comparing warm histories. A one-second idle setting permits quick
   cleanup. Admission time includes launch, handshake and any queueing.
+
+## Comparing warm edits
+
+Build the two revisions in release mode and save each executable under a
+separate path. Use the same Rust toolchain for both. From the new revision run
+
+```sh
+python tools/warm.py PATH_TO_OLD_BINARY PATH_TO_NEW_BINARY
+python tools/warm.py PATH_TO_OLD_BINARY PATH_TO_NEW_BINARY --profile
+```
+
+This synthetic test rotates through all six orders of scheduling alone,
+the old shared build and the new shared build. It uses three copies by
+default and checks all 49 tests after each edit. The first two rounds
+(trials -2 and -1) warm both targets. Shared trials use the same history
+when comparing compatible versions. The scheduled control uses the new
+binary and its own target. Each timed wave includes Cargo and tests.
+`--rounds` defaults to six. Multiples of six keep the orders balanced.
+
+The optional `--profile` enables unstable rustc phase timings for this
+temporary fixture only. The phases can overlap. Keep those runs separate
+from normal latency comparisons. On Windows MSVC, `--lld` selects
+`-Clinker=rust-lld` for all three cases. It does not change project files.

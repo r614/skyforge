@@ -1,0 +1,25 @@
+{"trial": -2, "mode": "after", "wall_us": 4673983, "child_us": [2276034, 1407631, 1404904]}
+{"trial": -2, "mode": "scheduled", "wall_us": 3084500, "child_us": [2486766, 2495074, 2518806]}
+{"trial": -2, "mode": "before", "wall_us": 1814635, "child_us": [1016835, 825977, 819382]}
+{"trial": -1, "mode": "before", "wall_us": 1043127, "child_us": [501469, 599604, 605752]}
+{"trial": -1, "mode": "scheduled", "wall_us": 1155511, "child_us": [720019, 704880, 704839]}
+{"trial": -1, "mode": "after", "wall_us": 1004069, "child_us": [514232, 604061, 601705]}
+{"trial": 0, "mode": "scheduled", "wall_us": 861609, "child_us": [456318, 476131, 456373]}
+{"trial": 0, "mode": "before", "wall_us": 1001109, "child_us": [489778, 571443, 574284]}
+{"trial": 0, "mode": "after", "wall_us": 947919, "child_us": [563366, 492700, 568535]}
+{"trial": 1, "mode": "after", "wall_us": 1012691, "child_us": [616938, 614596, 520798]}
+{"trial": 1, "mode": "before", "wall_us": 1148708, "child_us": [698453, 714727, 636517]}
+{"trial": 1, "mode": "scheduled", "wall_us": 911365, "child_us": [498784, 499338, 517918]}
+{"trial": 2, "mode": "before", "wall_us": 1034125, "child_us": [566998, 569475, 486742]}
+{"trial": 2, "mode": "after", "wall_us": 959840, "child_us": [571175, 573586, 491909]}
+{"trial": 2, "mode": "scheduled", "wall_us": 948897, "child_us": [558424, 482422, 496357]}
+{"trial": 3, "mode": "scheduled", "wall_us": 864959, "child_us": [470010, 464458, 466110]}
+{"trial": 3, "mode": "after", "wall_us": 988770, "child_us": [594423, 589468, 509190]}
+{"trial": 3, "mode": "before", "wall_us": 1040362, "child_us": [599387, 594717, 505545]}
+{"trial": 4, "mode": "after", "wall_us": 981062, "child_us": [496959, 570576, 577063]}
+{"trial": 4, "mode": "scheduled", "wall_us": 894456, "child_us": [448103, 448535, 509571]}
+{"trial": 4, "mode": "before", "wall_us": 1016346, "child_us": [491829, 577906, 575243]}
+{"trial": 5, "mode": "before", "wall_us": 1049010, "child_us": [614073, 524187, 611797]}
+{"trial": 5, "mode": "scheduled", "wall_us": 884241, "child_us": [487550, 484534, 466704]}
+{"trial": 5, "mode": "after", "wall_us": 1198514, "child_us": [614172, 811162, 808614]}
+{"median_us": {"scheduled": 889348.5, "before": 1037243.5, "after": 984916.0}}

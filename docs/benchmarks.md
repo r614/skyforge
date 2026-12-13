@@ -57,3 +57,41 @@ After the table above, revision `8553a24` persisted a small path list per checko
 The [isolated rustc probe](results/windows/probe.jsonl) accepted the cache in both cross-directory runs. Changing the absolute output path retained 0 of 24 objects. With relative output paths it retained 22 of 24. A subsequent same-directory edit retained 23 of 24 under both configurations.
 
 A follow-up synthetic run on `06d033f` used `python tools/benchmark.py --suite synthetic --agents 3 --edits 3`. The [same-function](results/windows/retained-same.txt) warm median was 1.410 seconds scheduled versus 1.535 seconds shared. The [divergent](results/windows/retained-divergent.txt) warm median was 1.321 versus 1.618 seconds. One scheduled edit took 5.438 seconds. Admission with the coordinator running was only a few milliseconds per process. Persisting the mapping removes one Git invocation, but the timings do not isolate its contribution. The next experiment should measure the gap between total Cargo latency and compiler elapsed time alongside warm linking and query serialization.
+
+### Warm-path follow-up
+
+`tools/warm.py` runs scheduling alone and two shared builds in rotating
+order against retained targets. The comparison binary came from `503b7f1`.
+The new build checks the existing mapping at a conventional Git checkout
+root without starting Git. Both versions use the same on-disk format.
+Each run below used three copies, two untimed rounds and six measured rounds.
+See the [commands and scope](oss.md#comparing-warm-edits).
+
+The [first run](results/windows/warm-pilot.jsonl) measured median waves of
+889 ms scheduled, 1,037 ms shared before and 985 ms shared after. This was
+before adding the trace message for cached discovery. Twelve standalone
+Git lookups averaged 55 ms. Removing the subprocess accounts for part of
+the gap. It cannot explain the extra time inside rustc.
+
+Diagnostic runs with `--profile` showed that two concurrent linkers often
+took about 350 ms while one took 140 ms. A test build copying objects
+instead of hard-linking them still showed the pattern. An absolute output
+directory for rustc reduced that skew in several waves but lost object
+reuse during cross-checkout seeding. Overriding only the linker's output
+name did not fix the skew. None of those experiments changed production
+linking or snapshot semantics.
+
+The [LLD run](results/windows/warm-lld.jsonl) used `--lld` for every mode.
+Medians were 1,814 ms scheduled, 1,729 ms shared before and 1,724 ms shared
+after. The new shared version beat scheduling alone in three of six rounds.
+The result is inconclusive. The compiler retained 168 of 174 native object
+links. LLD stays opt-in for benchmarking. Do not compare absolute times
+across these runs as a controlled linker test. Machine load varied during
+the experiments.
+
+The [repeat with the default linker](results/windows/warm-default.jsonl)
+measured 948 ms scheduled, 1,096 ms shared before and 1,010 ms shared
+after. Median shared wall time fell 7.9%. The remaining gap was 6.5%
+relative to the scheduled control. The latest sessions retained 168 of
+174 native object links. These are warm measurements for a synthetic
+crate. The public projects have not been rerun with this shortcut.

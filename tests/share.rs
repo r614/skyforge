@@ -379,3 +379,28 @@ fn adding_an_unreserved_checkout_keeps_existing_flags() {
     assert!(build(0).contains("source=baseline"));
     assert!(build(1).contains("source=producer"));
 }
+
+#[test]
+fn cached_mapping_is_used_only_for_verified_checkout_roots() {
+    let f = Fixture::new(1, 1);
+    f.checkout().unwrap();
+    for i in 0..=1 {
+        for edit in 0..=1 {
+            Fixture::edit(&f.trees[i], 100 + 2 * i + edit).unwrap();
+            let mut build = f.build(i, true);
+            for (key, _) in std::env::vars_os() {
+                if key.to_string_lossy().starts_with("GIT_") {
+                    build.env_remove(key);
+                }
+            }
+            let out = success(build.output().unwrap());
+            assert_eq!(
+                out.contains("skyforge: cached Git mapping"),
+                edit == 1,
+                "{out}"
+            );
+        }
+    }
+    let out = success(f.build(1, true).env("GIT_TRACE", "0").output().unwrap());
+    assert!(!out.contains("skyforge: cached Git mapping"), "{out}");
+}

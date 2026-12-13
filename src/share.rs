@@ -68,6 +68,39 @@ fn read_maps(dir: &Path, root: &Path) -> Option<Vec<PathBuf>> {
 }
 
 impl Repo {
+    // Only reuse maps published after Git discovery. Restrict this shortcut to
+    // conventional checkout roots. Subdirectories and other layouts use Git.
+    fn pinned(root: PathBuf, key: u64) -> Option<Self> {
+        if env::vars_os().any(|(k, _)| k.to_string_lossy().starts_with("GIT_")) {
+            return None;
+        }
+        let dot = root.join(".git");
+        let kind = fs::symlink_metadata(&dot).ok()?.file_type();
+        let common = if kind.is_dir() {
+            dot
+        } else if kind.is_file() {
+            let pointer = fs::read_to_string(&dot).ok()?;
+            let admin = native(pointer.trim_end().strip_prefix("gitdir: ")?);
+            let worktrees = admin.parent()?;
+            if !admin.is_absolute()
+                || worktrees.file_name()? != "worktrees"
+                || fs::read_to_string(admin.join("commondir")).ok()?.trim_end() != "../.."
+                || native(fs::read_to_string(admin.join("gitdir")).ok()?.trim_end()) != dot
+            {
+                return None;
+            }
+            worktrees.parent()?.to_owned()
+        } else {
+            return None;
+        };
+        if !common.join("HEAD").is_file() || !common.join("objects").is_dir() {
+            return None;
+        }
+        let store = common.join(VERSION);
+        let roots = read_maps(&store.join(format!("maps-{key:016x}")), &root)?;
+        Some(Self { root, store, roots })
+    }
+
     pub fn discover() -> io::Result<Self> {
         Self::find(true)
     }
@@ -103,6 +136,17 @@ impl Repo {
                 .join(format!("copies-{:016x}", fingerprint(&roots)));
             return Ok(Self { root, store, roots });
         }
+        let reserved = variable("SKYFORGE_WORKTREES");
+        if pin {
+            let cwd = env::current_dir()?;
+            let key = fingerprint((&cwd, &reserved));
+            if let Some(repo) = Self::pinned(cwd, key) {
+                if variable("SKYFORGE_TRACE").is_some() {
+                    eprintln!("skyforge: cached Git mapping");
+                }
+                return Ok(repo);
+            }
+        }
         let paths = git(&[
             "rev-parse",
             "--path-format=absolute",
@@ -121,7 +165,6 @@ impl Repo {
         }
         // Cache only a mapping list, never a store path or rustc arguments.
         // New siblings cannot change an existing checkout's compiler flags.
-        let reserved = variable("SKYFORGE_WORKTREES");
         let key = fingerprint((&root, &reserved));
         let cohort = store.join(format!("maps-{key:016x}"));
         if pin {
