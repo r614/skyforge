@@ -124,7 +124,7 @@ pub fn status() -> io::Result<()> {
 }
 
 // Holding this stream is the lease. EOF releases the slot even after a crash.
-pub fn acquire(owner: u64, key: u64, heavy: bool) -> io::Result<TcpStream> {
+pub fn acquire(owner: u64, key: u64, heavy: bool, seed: bool) -> io::Result<TcpStream> {
     setting("SKYFORGE_LINK_JOBS", 2, 256)?;
     limit()?;
     setting("SKYFORGE_IDLE_SECS", 10, 3600)?;
@@ -132,7 +132,17 @@ pub fn acquire(owner: u64, key: u64, heavy: bool) -> io::Result<TcpStream> {
     let mut launched = false;
     loop {
         match connect() {
-            Ok(mut s) => match request(&mut s, if heavy { b'L' } else { b'J' }, owner, key) {
+            Ok(mut s) => match request(
+                &mut s,
+                match (heavy, seed) {
+                    (true, true) => b'B',
+                    (false, true) => b'C',
+                    (true, false) => b'L',
+                    _ => b'J',
+                },
+                owner,
+                key,
+            ) {
                 Ok(()) => {
                     let mut byte = [0];
                     s.read_exact(&mut byte)?;
@@ -175,6 +185,7 @@ struct Job {
     owner: u64,
     key: u64,
     heavy: bool,
+    seed: bool,
 }
 struct Pending {
     job: Job,
@@ -200,12 +211,13 @@ fn receive(mut s: TcpStream, id: u64, tx: Sender<Event>) -> io::Result<()> {
         let _ = tx.send(Event::Status(s));
         return Ok(());
     }
-    if !matches!(buf[4], b'J' | b'L') {
+    if !matches!(buf[4], b'J' | b'L' | b'B' | b'C') {
         return Ok(());
     }
     let job = Job {
         id,
-        heavy: buf[4] == b'L',
+        heavy: matches!(buf[4], b'L' | b'B'),
+        seed: matches!(buf[4], b'C' | b'B'),
         owner: u64::from_be_bytes(buf[5..13].try_into().unwrap()),
         key: u64::from_be_bytes(buf[13..].try_into().unwrap()),
     };
@@ -302,6 +314,17 @@ pub fn serve() -> io::Result<()> {
                 queued.push(p);
             }
             Ok(Event::Done(id)) => {
+                // Only one cold producer is needed. Once it exits, all queued
+                // followers can read rustc's latest committed session together.
+                // A failed producer just leaves followers to compile cold.
+                if let Some(seed) = running.iter().find(|a| a.id == id && a.seed) {
+                    for p in &mut queued {
+                        if p.job.seed && p.job.key == seed.key {
+                            p.job.key = 0;
+                            p.job.seed = false;
+                        }
+                    }
+                }
                 running.retain(|a| a.id != id);
                 queued.retain(|p| p.job.id != id);
             }
@@ -330,6 +353,7 @@ mod tests {
             owner,
             key,
             heavy: false,
+            seed: false,
         }
     }
     #[test]

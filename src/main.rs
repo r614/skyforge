@@ -1,5 +1,6 @@
 #![deny(unsafe_code)]
 mod broker;
+mod share;
 use std::{
     env,
     ffi::{OsStr, OsString},
@@ -11,6 +12,8 @@ use std::{
 
 const HELP: &str = "cargo skyforge <cargo-command> [arguments...]
 cargo skyforge status
+cargo skyforge share <cargo-command> [arguments...]
+cargo skyforge stats
 
 Examples:
   cargo skyforge test --release
@@ -53,13 +56,30 @@ fn subcommand(args: &[OsString]) -> io::Result<ExitCode> {
             println!("cargo-skyforge {}", env!("CARGO_PKG_VERSION"));
             return Ok(ExitCode::SUCCESS);
         }
+        Some("stats") => {
+            share::Repo::discover()?.stats()?;
+            return Ok(ExitCode::SUCCESS);
+        }
         Some("status") => {
             broker::status()?;
             return Ok(ExitCode::SUCCESS);
         }
         _ => {}
     }
+    let explicit = args[0] == "share";
+    let args = if explicit { &args[1..] } else { args };
     let mut cargo = Command::new(variable("CARGO").unwrap_or_else(|| "cargo".into()));
+    if explicit || share::enabled() {
+        if !matches!(
+            args.first().and_then(|v| v.to_str()),
+            Some("build" | "b" | "test" | "t" | "bench" | "check" | "c" | "run" | "r" | "rustc")
+        ) {
+            return Err(io::Error::other(
+                "use cargo skyforge share <build|test|check|run|bench|rustc> [arguments]",
+            ));
+        }
+        share::Repo::discover()?.configure(&mut cargo, args)?;
+    }
     if let Some(wrapper) = variable("RUSTC_WRAPPER").filter(|w| !is_self(w)) {
         cargo.env("SKYFORGE_INNER_WRAPPER", wrapper);
     }
@@ -127,7 +147,30 @@ fn wrapper(compiler: &OsStr, args: &[OsString]) -> io::Result<ExitCode> {
     if inner.as_deref().is_some_and(is_self) {
         return Err(io::Error::other("recursive SKYFORGE_INNER_WRAPPER"));
     }
-    let mut cmd = if let Some(w) = &inner {
+    let compiling = value(args, "--crate-name").is_some()
+        && value(args, "--out-dir").is_some()
+        && env::var_os("SKYFORGE_IN_COMPILER").is_none();
+    let plan = if compiling {
+        match share::Plan::prepare(compiler, args) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("skyforge: {e}, using local incremental state");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let args = plan.as_ref().map_or(args, |p| p.args.as_slice());
+    let bypass = inner
+        .as_ref()
+        .is_some_and(|p| Path::new(p).file_stem() == Some(OsStr::new("sccache")))
+        && (plan.is_some()
+            || (variable("SKYFORGE_INTERNAL_STORE").is_some()
+                && args
+                    .iter()
+                    .any(|s| s.to_string_lossy().starts_with("incremental="))));
+    let mut cmd = if let Some(w) = inner.as_ref().filter(|_| !bypass) {
         let mut c = Command::new(w);
         c.arg(compiler);
         c
@@ -136,17 +179,17 @@ fn wrapper(compiler: &OsStr, args: &[OsString]) -> io::Result<ExitCode> {
     };
     cmd.args(args);
     // Cargo probes rustc for target information before any real compilation.
-    let _lease = if value(args, "--crate-name").is_some()
-        && value(args, "--out-dir").is_some()
-        && env::var_os("SKYFORGE_IN_COMPILER").is_none()
-    {
+    let _lease = if compiling {
         let owner = fingerprint(
             variable("SKYFORGE_BUILD")
                 .or_else(|| env::current_dir().ok().map(|p| p.into_os_string())),
         );
-        let key = cache_gate(args, inner.as_deref());
+        let seed = plan.as_ref().is_some_and(|p| p.cold_key != 0);
+        let key = plan
+            .as_ref()
+            .map_or_else(|| cache_gate(args, inner.as_deref()), |p| p.cold_key);
         cmd.env("SKYFORGE_IN_COMPILER", "1");
-        match broker::acquire(owner, key, links_executable(args)) {
+        match broker::acquire(owner, key, links_executable(args), seed) {
             Ok(lease) => Some(lease),
             Err(e) if e.kind() == io::ErrorKind::InvalidInput => return Err(e),
             Err(e) => {
@@ -157,6 +200,9 @@ fn wrapper(compiler: &OsStr, args: &[OsString]) -> io::Result<ExitCode> {
     } else {
         None
     };
+    if let Some(plan) = plan {
+        plan.trace();
+    }
     Ok(exit(cmd.status()?))
 }
 
