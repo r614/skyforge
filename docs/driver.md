@@ -27,3 +27,19 @@ Set `SKYFORGE_TRACE=1`. Cargo may replay old diagnostics. Only interpret these f
 | phase_slot, link_wait_us, link_us | Whether the driver obtained a link lease, time spent acquiring it and time inside the backend link call |
 
 These fields do not count skipped LLVM operations. The store's baseline_links counts file identities. See the [benchmark report](benchmarks.md) for separate CPU measurements.
+
+## Persistent semantic state
+
+The launcher selects `<git-common-dir>/skyforge/semantic` or, outside Git, `<cwd>/target/skyforge/semantic`. To select a different trusted local directory set `SKYFORGE_SEMANTIC_DIR` to an absolute path. An empty value disables publication and restoration. Direct use of the driver without the launcher requires setting this variable. Ordinary stable builds are unchanged.
+
+The pinned driver captures the working directory from rustc's incremental session during analysis. Only after successful compilation does it look up that session's finalized name. It atomically publishes the first matching pair of `dep-graph.bin` and `query-cache.bin` for each tracked compiler options hash. It uses hard links when available and otherwise copies the files. The [pinned compiler](https://github.com/rust-lang/rust/blob/d080e7dff1b0fc54541545252818f8cccf995d05/compiler/rustc_incremental/src/persist/fs.rs) reads old sessions and writes separate new sessions. Recheck this property before changing the pin.
+
+An empty local history gets a private lock file and the matched pair. Existing histories, including full Skyforge baselines, win. The checkpoint omits native objects, bitcode and the work-product index. [Rustc's loader](https://github.com/rust-lang/rust/blob/d080e7dff1b0fc54541545252818f8cccf995d05/compiler/rustc_incremental/src/persist/load.rs) accepts an absent work-product index, checks its own file headers and tracked options, and memory-maps query data. Rustc owns dependency invalidation and diagnostics. No compiler process stays resident. The options hash only routes lookups. Working directories can differ in this hash, so plain Cargo copies may each publish a separate checkpoint. Use share for compatible path mappings.
+
+Treat the directory as trusted compiler state. Never import checkpoints from untrusted checkouts. Publication handles competing writers and incomplete pairs, but arbitrary corruption of rustc's binary formats is outside this protection. There is one baseline per options hash with no global disk quota. Git-backed checkpoints survive cargo clean. Removing the semantic directory while builds are stopped resets them.
+
+With tracing enabled the driver wraps the original query providers and counts actual executions of `typeck_root`, `mir_borrowck` and local `optimized_mir`. The two reports are cumulative observations after analysis and after codegen submission. Do not sum them. The query table size includes loaded entries and excludes queries rustc did not request. These counters never change a query result.
+
+Run `python tools/rustc.py checkpoint` to race two publishers, restore into three concurrent readers, test changed code, verify private history precedence and exercise failure and incomplete-cache paths. The timed comparisons use metadata-only compilation in fresh incremental directories.
+
+On Windows MSVC, `SKYFORGE_RUST_LLD=1` requests the bundled rust-lld when the project has no explicit linker or flavor. `SKYFORGE_LLD_JOBS` optionally caps its parallelism at 1 through 255. Both are experimental. A different linker can change output and compatibility. Use the ordinary toolchain for final validation.

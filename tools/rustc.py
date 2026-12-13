@@ -11,7 +11,7 @@ SUFFIX = ".exe" if os.name == "nt" else ""
 
 def main(args):
     if not args:
-        sys.exit("usage: python tools/rustc.py share test --release | benchmark [warm.py options]")
+        sys.exit("usage: python tools/rustc.py share test --release | cargo test | benchmark | oss PROJECT... | checkpoint")
     env = os.environ.copy()
     env["RUSTUP_TOOLCHAIN"] = PIN
     compiler = Path(subprocess.check_output(
@@ -34,11 +34,28 @@ def main(args):
         if (subprocess.check_output([compiler, *flag], env=env) !=
                 subprocess.check_output([driver, *flag], env=env)):
             sys.exit("skyforge-rustc and the pinned rustc disagree on " + " ".join(flag))
-    if args[0] == "benchmark":
+    if args[0] == "oss":
+        env["CARGO_HOME"] = str(ROOT / "target" / "benchmark-cargo")
+        cmd = [sys.executable, ROOT / "tools/parallel.py", "--driver", driver, *args[1:]]
+    elif args[0] == "checkpoint":
+        cmd = [sys.executable, ROOT / "tools/checkpoint.py", driver]
+    elif args[0] == "benchmark":
         cmd = [sys.executable, ROOT / "tools/warm.py", wrapper, wrapper, "--driver", driver, *args[1:]]
     else:
         env.update(RUSTC=str(driver), SKYFORGE_PHASE_LINK="1")
-        cmd = [wrapper, "skyforge", *args]
+        if "SKYFORGE_SEMANTIC_DIR" not in env:
+            try:
+                git = subprocess.check_output(
+                    ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                    text=True, stderr=subprocess.DEVNULL).strip()
+                state = Path(git) / "skyforge"
+            except (OSError, subprocess.CalledProcessError):
+                state = Path.cwd() / "target" / "skyforge"
+            env["SKYFORGE_SEMANTIC_DIR"] = str(state / "semantic")
+        if args[0] == "cargo":
+            cmd = [cargo, *args[1:]]
+        else:
+            cmd = [wrapper, "skyforge", *args]
     return subprocess.call(cmd, env=env)
 
 

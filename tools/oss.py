@@ -144,10 +144,12 @@ def footprint(trees):
     return {"logical_bytes": logical, "unique_bytes": unique}
 
 
-def wave(binary, env, project, trees, original, label, edit):
+def wave(binary, env, project, trees, original, label, edit, usage=None):
     shared = label["mode"] == "share"
     tag = f"wave{edit}"
     for i, tree in enumerate(trees):
+        if label["mode"] == "fresh":
+            continue
         token = "000000" if edit == "seed" else f"{edit + 1:04}{i:02}"
         replacement = project.replacement.replace("@value", token)
         (tree / project.source).write_bytes(original.replace(project.needle, replacement).encode())
@@ -157,7 +159,7 @@ def wave(binary, env, project, trees, original, label, edit):
         target = str(tree / "target" / "skyforge")
         child = dict(env, CARGO_TARGET_DIR=target, CARGO_BUILD_BUILD_DIR=target,
                      SKYFORGE_TRACE_TAG=tag)
-        cmd = [binary, "skyforge"] + (["share"] if shared else [])
+        cmd = ["cargo"] if binary is None else [binary, "skyforge"] + (["share"] if shared else [])
         start = perf_counter_ns()
         output = command(tree, child, *cmd, "test", "--release", "--offline", "--locked",
                          *project.target, "--", "--format=pretty")
@@ -168,17 +170,21 @@ def wave(binary, env, project, trees, original, label, edit):
         if any(s in output for s in ("continuing without scheduling", "using local incremental state",
                                      "skyforge: seed unavailable", "skyforge: publication failed")):
             raise RuntimeError(f"unexpected fallback in {tree}\n{output}")
+        if label["mode"] == "fresh" and "Compiling " in output:
+            raise RuntimeError(f"unexpected compilation during unchanged test in {tree}")
+        if "skyforge: semantic " in output and "failed:" in output:
+            raise RuntimeError(output)
         return duration, output
 
     def status():
         return counters(command(trees[0], env, binary, "skyforge", "status"))
 
-    before = status()
+    before = {} if binary is None else status()
     with ThreadPoolExecutor(max_workers=len(trees)) as pool:
         start = perf_counter_ns()
         samples = list(pool.map(test, trees))
         wall = (perf_counter_ns() - start) // 1000
-    after = status()
+    after = {} if binary is None else status()
     latencies = sorted(t for t, _ in samples)
     result = {f"p{q}_us": latencies[math.ceil(q * len(trees) / 100) - 1] for q in [50, 95, 99]}
     lines = [line for _, text in samples for line in text.splitlines() if "skyforge: " in line]
@@ -197,6 +203,11 @@ def wave(binary, env, project, trees, original, label, edit):
             if all(key in record for record in records):
                 aggregate = max if key == "peak_ws_bytes" else sum
                 result[key] = aggregate(record[key] for record in records)
+    if usage:
+        result.update(usage())
+        if label["mode"] == "trace":
+            result["trace"] = [s for _, out in samples for s in out.splitlines()
+                               if "skyforge: " in s or "finished in" in s]
     emit(**label, edit=edit, wall_us=wall, agent_us=[t for t, _ in samples], **result)
 
 

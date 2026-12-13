@@ -1,5 +1,31 @@
 # Reproducing the benchmarks
 
+## Unrestricted warm Cargo vs the pinned driver
+
+After the [nightly setup](../README.md#experimental-rustc-integration), run the following from the Skyforge repository. The last two commands require Windows MSVC.
+
+```sh
+python tools/rustc.py oss itoa regex ripgrep --agents 3 --rounds 3 --modes fresh cargo driver
+python tools/rustc.py oss itoa regex ripgrep --agents 3 --rounds 3 --modes cargo driver capped lld lld1 two
+python tools/rustc.py oss itoa regex ripgrep --agents 3 --rounds 4 --modes cargo lld-1 lld-4
+```
+
+These commands use the pinned public fixtures and runtime checks below. Capture stdout as JSON Lines. Each command creates disposable checkouts and prebuilds each one separately. Exclude negative trials from medians. Trial -2 prepares a checkout and -1 exercises every mode before measurement. The order reverses every round. Each mode keeps the same checkout-local target and receives a different fixed-width edit, except fresh which reruns unchanged tests. All modes enable release incremental compilation. No Skyforge scheduler, compiler wrapper, sccache or explicit Cargo job limit is used. The timer excludes launcher setup and fixture edits.
+
+| Mode | Compiler and limits |
+| --- | --- |
+| cargo | Stock pinned rustc |
+| fresh | Stock rustc, unchanged sources, fails on Cargo compilation output |
+| driver | Skyforge as RUSTC with semantic checkpoints |
+| capped, two | Driver with one or two backend jobs |
+| lld, lld1 | Driver with bundled rust-lld, default or single-job codegen |
+| lld-1, lld-4 | Driver with one or four linker jobs and default codegen |
+| trace | Driver with query diagnostics, for inspection only |
+
+Windows runs each wave inside its own Job Object. `tree_cpu_us` covers the benchmark worker and descendants, including Cargo, rustc, linkers and tests. `peak_job_commit_bytes` measures simultaneous committed memory charged to the job, distinct from resident memory. On Unix the runner reports waited child CPU time using getrusage and omits memory. Compare results on the same platform. The driver is opt-in. Changing linkers can change outputs.
+
+## Stable wrapper suite
+
 Use Python 3.9+, Git, rustup and a host linker. The runner downloads pinned
 public source and executes its build scripts and tests with your permissions.
 Run it on a trusted machine with enough free temporary storage for a release

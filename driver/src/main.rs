@@ -22,6 +22,8 @@ use rustc_structures::CrateType;
 
 #[path = "../../src/protocol.rs"]
 mod protocol;
+mod queries;
+mod semantic;
 
 use std::{
     any::Any,
@@ -53,7 +55,17 @@ fn acquire_link(token: Option<&str>) -> Option<TcpStream> {
     })
 }
 
+fn job_cap(key: &str, config: &Config) -> Option<usize> {
+    let value = env::var_os(key)?;
+    match value.to_str().and_then(|v| v.parse::<u8>().ok()) {
+        Some(n) if n > 0 => Some(usize::from(n)),
+        _ => EarlyDiagCtxt::new(config.opts.error_format)
+            .early_fatal(format!("{key} must be in 1..=255")),
+    }
+}
+
 struct Driver {
+    checkpoint: Option<semantic::Checkpoint>,
     link: Option<String>,
     custom_slot: Option<TcpStream>,
     start: Instant,
@@ -71,25 +83,36 @@ impl Callbacks for Driver {
         }
         // The pinned compiler represents --jobs-backend=1 with None.
         // Preserve a lower user limit, including a synchronous backend.
-        if let Some(limit) = env::var_os("SKYFORGE_BACKEND_JOBS") {
-            let cap = limit
-                .to_str()
-                .and_then(|v| v.parse::<u8>().ok())
-                .filter(|&n| n > 0)
-                .unwrap_or_else(|| {
-                    EarlyDiagCtxt::new(config.opts.error_format)
-                        .early_fatal("SKYFORGE_BACKEND_JOBS must be in 1..=255")
-                });
+        if let Some(cap) = job_cap("SKYFORGE_BACKEND_JOBS", config) {
             if config
                 .opts
                 .jobs
                 .backend
-                .is_some_and(|jobs| jobs.get() > usize::from(cap))
+                .is_some_and(|jobs| jobs.get() > cap)
             {
-                config.opts.jobs.backend =
-                    std::num::NonZeroUsize::new(usize::from(cap)).filter(|_| cap > 1);
+                config.opts.jobs.backend = std::num::NonZeroUsize::new(cap).filter(|_| cap > 1);
             }
         }
+        if cfg!(all(windows, target_env = "msvc"))
+            && env::var_os("SKYFORGE_RUST_LLD").as_deref() == Some(std::ffi::OsStr::new("1"))
+            && config.opts.cg.linker.is_none()
+            && config.opts.cg.linker_flavor.is_none()
+            && config
+                .opts
+                .target_triple
+                .to_string()
+                .ends_with("-windows-msvc")
+        {
+            config.opts.cg.linker = Some("rust-lld".into());
+            if let Some(cap) = job_cap("SKYFORGE_LLD_JOBS", config) {
+                use rustc_session::config::LinkerJobs;
+                let jobs = &mut config.opts.jobs.linker;
+                if !matches!(jobs, LinkerJobs::Explicit(n) if n.get() <= cap) {
+                    *jobs = LinkerJobs::Explicit(std::num::NonZeroUsize::new(cap).unwrap());
+                }
+            }
+        }
+        self.checkpoint = semantic::Checkpoint::prepare(config, self.trace);
         let trace = self.trace;
         if trace {
             eprintln!(
@@ -116,6 +139,9 @@ impl Callbacks for Driver {
     }
 
     fn after_analysis<'tcx>(&mut self, _: &Compiler, tcx: TyCtxt<'tcx>) -> Compilation {
+        if let Some(state) = &mut self.checkpoint {
+            state.observe(tcx);
+        }
         if self.trace {
             if let Some(expanded) = self.expanded {
                 eprintln!(
@@ -124,6 +150,7 @@ impl Callbacks for Driver {
                     expanded.elapsed().as_micros()
                 );
             }
+            queries::report(tcx);
             if let Some(data) = tcx.dep_graph.data() {
                 eprintln!(
                     "skyforge: incremental prior_sessions={} previous_products={}",
@@ -174,7 +201,10 @@ impl CodegenBackend for Backend {
         self.inner.metadata_loader()
     }
     fn provide(&self, providers: &mut Providers) {
-        self.inner.provide(providers)
+        self.inner.provide(providers);
+        if self.trace {
+            queries::install(&mut providers.queries);
+        }
     }
     fn target_cpu(&self, sess: &Session) -> String {
         self.inner.target_cpu(sess)
@@ -197,6 +227,7 @@ impl CodegenBackend for Backend {
                 "skyforge: backend submit_us={}",
                 start.elapsed().as_micros()
             );
+            queries::report(tcx);
             // LLVM already requested this partition. Observe colors after submission,
             // without rerunning determine_cgu_reuse or marking any nodes green.
             if self.name() == "llvm" && tcx.dep_graph.is_fully_enabled() {
@@ -268,6 +299,7 @@ fn main() -> ExitCode {
         args.remove(1);
     }
     let mut driver = Driver {
+        checkpoint: None,
         link,
         start: Instant::now(),
         custom_slot: None,
@@ -277,5 +309,14 @@ fn main() -> ExitCode {
     rustc_driver::init_rustc_env_logger(&dcx);
     rustc_driver::install_ice_hook(rustc_driver::DEFAULT_BUG_REPORT_URL, |_| ());
     rustc_driver::install_ctrlc_handler();
-    rustc_driver::catch_with_exit_code(|| rustc_driver::run_compiler(&args, &mut driver))
+    let code =
+        rustc_driver::catch_with_exit_code(|| rustc_driver::run_compiler(&args, &mut driver));
+    if code == ExitCode::SUCCESS {
+        if let Some(state) = driver.checkpoint {
+            if let Err(e) = state.publish(driver.trace) {
+                eprintln!("skyforge: semantic publication failed: {e}");
+            }
+        }
+    }
+    code
 }
