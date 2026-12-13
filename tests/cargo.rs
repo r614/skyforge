@@ -87,6 +87,7 @@ fn concurrent_cargo_builds_have_independent_outputs_and_shutdown() {
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
+        eprintln!("{}", String::from_utf8_lossy(&out.stderr));
         assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
     }
     let stats = status(&port);
@@ -263,5 +264,10 @@ fn plain_cargo_can_opt_in_through_the_environment() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert!(status(&p).contains("grants=1 "));
+    let stats = status(&p);
+    assert!(
+        stats.contains("grants=1 "),
+        "{stats} {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }

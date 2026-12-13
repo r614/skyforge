@@ -73,11 +73,26 @@ fn launch() -> io::Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        command.creation_flags(0x08000000);
+        // Cargo may clean up its Windows job when it exits. The coordinator
+        // serves other builds too, so request an independent lifetime.
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x01000000;
+        command.creation_flags(CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB);
         if let Some(path) = env::var_os("SystemRoot") {
             command.current_dir(path);
         }
     }
+    #[cfg(windows)]
+    let mut child = {
+        use std::os::windows::process::CommandExt;
+        match command.spawn() {
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                command.creation_flags(0x08000000).spawn()?
+            }
+            child => child?,
+        }
+    };
+    #[cfg(not(windows))]
     let mut child = command.spawn()?;
     thread::spawn(move || {
         let _ = child.wait();
