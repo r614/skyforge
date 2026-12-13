@@ -1,5 +1,59 @@
 # Skyforge performance log
 
+## Cargo startup and test execution on Windows 11, 2026-12-13
+
+**Correction to earlier warm numbers.** The benchmark environment used empty strings for the two rustc wrapper variables. With the pinned Cargo, `CARGO_LOG=cargo::util::rustc=trace` showed that fingerprinting an empty path failed and disabled the compiler information cache. Removing the variables restored hits. Changing the RUSTC path between arms can also evict the previous compiler's probes. The measurements below supersede earlier warm Cargo comparisons. They prime the current compiler before edits and verify that Cargo's probe file stays unchanged.
+
+The [reproduction commands](oss.md#unrestricted-warm-cargo-vs-the-pinned-driver) use three warm checkouts, the same nightly and four measured rounds per mode. These runs reused the existing disposable fixtures. The public runner recreates them. Timings are median wave milliseconds. Test names and outcomes matched throughout, including the checkout-specific oracle. itoa ran 11 tests, regex ran 65 with one ignored, and ripgrep ran 115.
+
+### Where time went
+
+| Project | Unchanged no-run | List only | Unchanged tests | Edited Cargo | Edited driver | Edited Cargo, 4 test threads |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| itoa | 102 | 125 | 130 | 646 | 710 | 648 |
+| regex | 201 | 237 | 524 | 2,114 | 2,154 | 2,161 |
+| ripgrep | 203 | 227 | 234 | 2,573 | 2,609 | 2,077 |
+
+The [unchanged controls](results/windows/test-phases.jsonl) are separate commands. No-run includes freshness checks and list includes test process startup. The [edited waves](results/windows/test-edits.jsonl) also record per-checkout event times from the command's output. The intervals below are medians across individual stock Cargo invocations. They need not add up to wave medians.
+
+| Project | Launch to first compile | Compile through Cargo's Running message | Running to test count | Test count to result |
+| --- | ---: | ---: | ---: | ---: |
+| itoa | 96 | 452 | 73 | 4 |
+| regex | 203 | 1,456 | 158 | 269 |
+| ripgrep | 410 | 1,967 | 145 | 16 |
+
+Compilation and linking still dominate. Even an unchanged test run exceeded a tenth of edited Cargo time for itoa and regex. Reducing test concurrency did not reliably improve test execution. For example, serial regex tests lowered the median unchanged peak job commit from 170 to 108 MiB, but increased wall time from 524 to 685 ms. The ripgrep difference in the edited table was much larger than the observed test execution interval. It cannot be attributed to the test thread count alone.
+
+### Parallelism and memory
+
+The [Cargo job sweep](results/windows/cargo-jobs.jsonl) limited Cargo jobs per checkout while leaving libtest alone. Four jobs reduced median wave time by about 14% on all three projects in this run. Memory values are median peak Windows Job Object commit in MiB for unrestricted Cargo and four jobs. They cover the simultaneous process tree, not resident memory.
+
+| Project | Unrestricted | 1 job | 4 jobs | 8 jobs | Peak commit, unrestricted / 4 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| itoa | 767 | 763 | 660 | 812 | 587 / 583 |
+| regex | 2,188 | 2,006 | 1,875 | 1,947 | 952 / 937 |
+| ripgrep | 1,777 | 1,578 | 1,534 | 1,555 | 776 / 774 |
+
+The [repeat](results/windows/cargo-repeat.jsonl) also tested the driver with four jobs. Each cell shows wall milliseconds, aggregate CPU milliseconds and peak commit MiB.
+
+| Project | Unrestricted Cargo | Cargo, 4 jobs | Driver, 4 jobs |
+| --- | ---: | ---: | ---: |
+| itoa | 658 / 2,289 / 581 | 675 / 2,359 / 577 | 707 / 2,305 / 580 |
+| regex | 2,463 / 9,141 / 914 | 1,959 / 8,859 / 927 | 1,891 / 8,406 / 928 |
+| ripgrep | 1,536 / 6,641 / 774 | 1,487 / 6,078 / 776 | 1,602 / 6,312 / 773 |
+
+The host was busy. All samples are retained, including a 10.26 s regex control wave. Four jobs did not consistently improve latency without increasing memory, so the defaults remain unchanged. These runs did not achieve 10× end to end.
+
+### Removing repeated toolchain setup
+
+The [PowerShell comparison](results/windows/launchers.jsonl) timed unchanged tests from a running shell on one checkout, alternating order for four rounds. Preparing the binaries once avoided calling Python, rebuilding Skyforge, and repeating the launcher's compiler and sysroot checks each time. These numbers compare two Skyforge launchers, separate from the parallel Cargo results. This comparison recorded wall time only.
+
+| Project | Python launcher | Prepared launcher |
+| --- | ---: | ---: |
+| itoa | 703 | 151 |
+| regex | 929 | 380 |
+| ripgrep | 766 | 208 |
+
 ## Windows 11 · 2026-12-13
 
 The target is 10× lower wall time than concurrent **warm** incremental builds with the same edits, tests and compiler settings. Cold-start wins alone cannot meet it.
