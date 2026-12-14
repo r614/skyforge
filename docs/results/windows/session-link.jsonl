@@ -1,0 +1,33 @@
+{"mode": "driver", "trial": -1, "image_bytes": 721408, "runtime_bytes": 0, "wall_us": 601045, "runtime": false, "link_us": 84366}
+{"mode": "split", "trial": -1, "image_bytes": 14848, "runtime_bytes": 1221632, "wall_us": 489149, "runtime": true, "link_us": 64340}
+{"mode": "incremental", "trial": -1, "image_bytes": 50176, "runtime_bytes": 1221632, "wall_us": 526091, "runtime": true, "link_us": 72382, "full_link": false, "update": false, "stable_import": true}
+{"mode": "incremental", "trial": 0, "image_bytes": 50176, "runtime_bytes": 1221632, "wall_us": 319225, "runtime": true, "link_us": 52627, "full_link": false, "update": true, "stable_import": true}
+{"mode": "split", "trial": 0, "image_bytes": 14848, "runtime_bytes": 1221632, "wall_us": 293093, "runtime": true, "link_us": 62310}
+{"mode": "driver", "trial": 0, "image_bytes": 721408, "runtime_bytes": 0, "wall_us": 395810, "runtime": false, "link_us": 83362}
+{"mode": "driver", "trial": 1, "image_bytes": 721408, "runtime_bytes": 0, "wall_us": 463373, "runtime": false, "link_us": 84006}
+{"mode": "split", "trial": 1, "image_bytes": 14848, "runtime_bytes": 1221632, "wall_us": 333188, "runtime": true, "link_us": 57272}
+{"mode": "incremental", "trial": 1, "image_bytes": 50176, "runtime_bytes": 1221632, "wall_us": 315932, "runtime": true, "link_us": 47088, "full_link": false, "update": true, "stable_import": true}
+{"mode": "incremental", "trial": 2, "image_bytes": 50176, "runtime_bytes": 1221632, "wall_us": 319313, "runtime": true, "link_us": 52332, "full_link": false, "update": true, "stable_import": true}
+{"mode": "split", "trial": 2, "image_bytes": 14848, "runtime_bytes": 1221632, "wall_us": 297590, "runtime": true, "link_us": 63679}
+{"mode": "driver", "trial": 2, "image_bytes": 721408, "runtime_bytes": 0, "wall_us": 441334, "runtime": false, "link_us": 81621}
+{"mode": "driver", "trial": 3, "image_bytes": 721408, "runtime_bytes": 0, "wall_us": 407699, "runtime": false, "link_us": 77277}
+{"mode": "split", "trial": 3, "image_bytes": 14848, "runtime_bytes": 1221632, "wall_us": 308667, "runtime": true, "link_us": 57402}
+{"mode": "incremental", "trial": 3, "image_bytes": 50176, "runtime_bytes": 1221632, "wall_us": 306615, "runtime": true, "link_us": 52939, "full_link": false, "update": true, "stable_import": true}
+{"mode": "incremental", "trial": 4, "image_bytes": 50176, "runtime_bytes": 1221632, "wall_us": 304679, "runtime": true, "link_us": 58030, "full_link": false, "update": true, "stable_import": true}
+{"mode": "split", "trial": 4, "image_bytes": 14848, "runtime_bytes": 1221632, "wall_us": 340916, "runtime": true, "link_us": 74238}
+{"mode": "driver", "trial": 4, "image_bytes": 721408, "runtime_bytes": 0, "wall_us": 539464, "runtime": false, "link_us": 149350}
+{"mode": "incremental", "trial": "missing database", "image_bytes": 50176, "runtime_bytes": 1221632, "wall_us": 378615, "runtime": true, "link_us": 112999, "full_link": false, "update": false, "stable_import": true}
+{"mode": "incremental", "trial": "extra raw import", "image_bytes": 50688, "runtime_bytes": 1221632, "wall_us": 388897, "runtime": true, "link_us": 100619, "full_link": true, "update": false, "stable_import": false}
+{"mode": "incremental", "trial": "restored", "image_bytes": 50176, "runtime_bytes": 1221632, "wall_us": 388804, "runtime": true, "link_us": 107981, "full_link": true, "update": false, "stable_import": true}
+{"mode": "incremental", "trial": "conflicting import", "image_bytes": 50176, "runtime_bytes": 1221632, "wall_us": 366996, "runtime": true, "link_us": 87071, "full_link": true, "update": false, "stable_import": false}
+{"mode": "split", "trial": "back to compact", "image_bytes": 14848, "runtime_bytes": 1221632, "wall_us": 344700, "runtime": true, "link_us": 63091}
+{"mode": "split", "trial": "unchanged", "image_bytes": 14848, "runtime_bytes": 1221632, "wall_us": 92684, "runtime": true}
+{"mode": "split", "trial": "missing DLL", "image_bytes": 14848, "runtime_bytes": 1221632, "wall_us": 513231, "runtime": true, "link_us": 104153}
+{"mode": "stock", "trial": "return to Cargo", "image_bytes": 721408, "runtime_bytes": 0, "wall_us": 613211, "runtime": false}
+{"mode": "split", "trial": "local allocator", "image_bytes": 721920, "runtime_bytes": 0, "wall_us": 661810, "runtime": false, "link_us": 213851}
+{"mode": "split", "trial": "dependency allocator", "image_bytes": 722432, "runtime_bytes": 0, "wall_us": 654545, "runtime": false, "link_us": 186366}
+{"mode": "split", "trial": "ordinary edit", "image_bytes": 14848, "runtime_bytes": 1221632, "wall_us": 385672, "runtime": true, "link_us": 73417}
+{"mode": "split", "trial": "conflicting DLL", "image_bytes": 721408, "runtime_bytes": 0, "wall_us": 498064, "runtime": false, "link_us": 73506}
+{"mode": "split", "trial": "direct dylib", "image_bytes": 448000, "runtime_bytes": 0, "wall_us": 567576, "runtime": false, "link_us": 61061}
+{"mode": "split", "trial": "transitive dylib", "image_bytes": 448000, "runtime_bytes": 0, "wall_us": 640689, "runtime": false, "link_us": 60497}
+{"invalidation": "ok"}

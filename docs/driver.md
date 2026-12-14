@@ -12,6 +12,18 @@ At link entry the driver opens a second socket to the same broker. A phase reque
 
 `SKYFORGE_BACKEND_JOBS` accepts 1 through 255. It can only lower rustc's backend job count. It applies to all default-backend driver compilations, including cold builds, which may be slower. It leaves frontend, linker, optimization and codegen-unit settings alone. Cargo's jobserver can further restrict concurrency.
 
+## Cargo test sessions
+
+The [prepared launcher](../README.md#repeat-tests-in-a-session) checks the selected Cargo and rustc revisions once. A foreground session binds one test command to the starting directory, environment and toolchain. Enter repeats it. EOF, `q`, an error or the idle timeout closes it. Set `SKYFORGE_SESSION_IDLE` to 1 through 3,600 seconds (default 10). Stop before replacing a toolchain, editing environment variables or switching branches that replace the workspace. Tests must leave stdin available for the next request.
+
+The [patch](../patches/cargo/0002-session.patch) builds on [Cargo 3acc79c](https://github.com/rust-lang/cargo/tree/3acc79c0c841844675bc53a605922dbfc441e750). Cargo loads the workspace, resolves dependencies, selects features and constructs its own compilation units. The launcher uses Cargo's resolved target directory with a private `skyforge-session[-split]/<workspace-hash>` suffix for both fingerprints and artifacts. The hash covers the absolute root manifest path, including for `--manifest-path` or a common target directory. This creates a separate first build. No project file changes are needed.
+
+With `--frozen` or `--offline --locked`, the [guard](../patches/cargo/stable/validation.rs) checks the recorded manifest, config, lockfile, compiler and sparse index bytes plus workspace membership, registry extraction markers and target discovery inputs. This includes missing configuration paths and explicit target paths. Rechecks hold shared reader locks while comparing Cargo's index and lockfile. A change, unreadable input, unsupported source or wrapper causes fresh resolution. Without the flags each request also gets fresh resolution. A custom compiler selection is an error in this mode.
+
+On a hit the [session](../patches/cargo/stable/mod.rs) retains Cargo's workspace, build context and jobserver. Each request creates a new build runner and reacquires Cargo's locks. Cargo still decides which units are dirty, checks build scripts and executes the selected tests. No target or package lock is held while waiting for input. This assumes a trusted Cargo cache, reliable local timestamps for ordinary source edits, and no changes to inputs during a build. The guard cannot make concurrent filesystem edits atomic. Release incremental builds and the split runtime can affect optimized code, debug paths and linkage. Use ordinary Cargo for release validation.
+
+Set `SKYFORGE_SESSION_TRACE=1` to report discovery or validation (`prepare_us`), building (`build_us`) and running tests (`test_us`). `graph_hit` records validated graph retention. `spawned`, `reused` and `fallback` count compiler dispatches. None of these measures a reused query or object file. Set `SKYFORGE_NATIVE_SCHEDULE=0` to lift Skyforge's global compiler and link limits in the session. See the [paired suite](oss.md#stable-cargo-test-sessions) for the measured tradeoffs.
+
 ## Persistent compiler workers
 
 In a Rust 1.100.1 Skyforge Cargo session, `SKYFORGE_RUSTC_WORKERS` limits how many idle compiler processes a single session retains. A value of `0` disables retention, `1` selects test harnesses, and `2` through `8` allow other eligible local units too. Use a trusted checkout and the matching driver beside the patched Cargo. Ordinary Cargo has no worker client.
@@ -22,11 +34,36 @@ Each request calls `rustc_driver::run_compiler` again. Rustc creates [fresh scop
 
 The pool targets incremental Cargo JSON invocations. Build scripts, known consumers of procedural macros and unsupported commands use the ordinary execution path. Rustc [keeps loaded procedural macro libraries mapped](https://github.com/rust-lang/rust/blob/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/compiler/rustc_metadata/src/host_dylib.rs). If the driver sees a macro-only dependency after analysis, including a transitive one, it finishes that request and retires. Recheck these assumptions before supporting a new compiler revision.
 
-Each worker handles up to 32 requests. After each successful compilation the process retires if its private commit exceeds 64 MiB on Windows, its resident set exceeds 128 MiB elsewhere, or the measurement failed. These are retention limits. Active compilations can allocate more. Ending the session closes the workers' input pipes.
+Eligible commands get stable slots for the lifetime of a validated graph. The pool prioritizes a primary library consumed by tests, then test binaries. Other units use ordinary compiler invocations. A busy slot does not block another compilation. Each worker handles up to 32 requests. After each successful compilation the process retires if its private commit exceeds 64 MiB on Windows, its resident set exceeds 128 MiB elsewhere, or the measurement failed. These are retention limits. Active compilations can allocate more. Ending the session closes the workers' input pipes.
 
 The private protocol streams both stdout and stderr during compilation so Cargo can start dependent units as soon as metadata becomes available. An `R` byte on stdin requests another invocation. Each output ends with NUL and one status byte. Both streams must agree. Status `0` means success, `1` means compilation failure, `2` declines the command before compilation, and `3` reports success with retirement. Only `2` permits ordinary dispatch after a request. A compiler panic or cancellation without a complete reply fails the request.
 
 Run `python tools/rustc.py --stable worker` to check invalidation, scheduling under a single slot, cancellation, large or escaped diagnostics, macro retirement and lifecycle bounds. Its final comparison times one edited compiler invocation with independent warm incremental directories for stock rustc, the one-shot driver and the worker. It excludes session setup, Cargo and executable startup. Each result is executed and checked outside the timer.
+
+## Nightly setup
+
+The older standalone and compiler experiments use a separate pin. Run these commands in Skyforge.
+
+```sh
+rustup toolchain install nightly-2026-09-28 --profile minimal --component rustc-dev,llvm-tools-preview
+python tools/rustc.py setup
+python tools/rustc.py checkpoint
+python tools/rustc.py oss itoa regex ripgrep
+```
+
+From a project use the prepared launcher. Rerun setup after changing Skyforge or the toolchain.
+
+```powershell
+& C:/path/to/skyforge/tools/skyforge.ps1 { cargo test --release }
+& C:/path/to/skyforge/tools/skyforge.ps1 -ScheduledArgs @('share', 'test', '--release')
+```
+
+```sh
+sh /path/to/skyforge/tools/skyforge.sh cargo test --release
+sh /path/to/skyforge/tools/skyforge.sh share test --release
+```
+
+These launchers avoid rebuilding the driver on each invocation. The scheduled form runs the wrapper directly and saves the outer Cargo subcommand lookup.
 
 ## Read a trace
 

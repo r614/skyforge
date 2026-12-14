@@ -17,6 +17,7 @@ skyforge test --release
 | --- | --- |
 | Limit contention across builds | `cargo skyforge test --release` |
 | Also share incremental state | `cargo skyforge share test --release` |
+| Repeat one test command in a [prepared session](#repeat-tests-in-a-session) | `skyforge session test --frozen --release` |
 | See active builds, waits and limits | `cargo skyforge status` |
 | Inspect the on-disk store | `cargo skyforge stats` |
 
@@ -26,53 +27,35 @@ Use the same command in each checkout. Scheduling works in any Cargo project. Th
 
 **Use scheduling alone for path-sensitive builds or production validation.** Sharing enables release incremental compilation and remaps source paths. This can change optimization decisions, debug paths, diagnostics and absolute paths returned by `file!()`. Run ordinary release validation before distributing a binary.
 
-## Optional native scheduling on Rust 1.100.1
+## Repeat tests in a session
 
-The experimental driver takes compiler and link slots inside rustc, saving one wrapper process per compilation. Use this only when you explicitly want Rust 1.100.1. The developer build requires `rustc-dev` and scopes `RUSTC_BOOTSTRAP` to the driver crate for private compiler APIs. The regular installation needs neither.
+For quick edit and test cycles, the experimental Rust 1.100.1 build can keep Cargo's validated workspace and compilation units around. It also keeps up to two eligible rustc processes ready per session. Cargo still checks freshness and runs each selected test executable in a new process.
+
+Prepare once from this repository with Git, Python and rustup. This builds a patched copy of the matching Cargo and a driver that uses private rustc APIs. The regular installation above needs neither.
 
 ```sh
 rustup toolchain install 1.100.1 --profile minimal --component rustc-dev
-python tools/rustc.py --stable setup
+python tools/rustc.py --stable session-setup
 ```
 
-On Windows run `& ./tools/skyforge.ps1 -StableNative { cargo test --release }`. The Unix launcher is `sh tools/skyforge.sh --stable-native cargo test --release`. Run setup again after rebuilding the driver or replacing the toolchain. These launchers explicitly set Cargo and rustc for the command. Keep the standard installation for projects with different toolchains or custom compilers.
-
-On three concurrent warm itoa edits, native scheduling reduced peak job commit by 29% and increased wall time by 15% versus unrestricted Cargo. See [measurements and reproduction](docs/benchmarks.md#stable-rust-on-windows-x64).
-
-## Experimental nightly toolchain
-
-The separate [Windows standalone preview](docs/standalone.md) bundles a patched nightly Cargo and compiler. Its `skyforge enable` shell uses that pinned toolchain. Keep this installer separate from the regular installation.
-
-For the compiler experiment, install the pinned toolchain once. Run the Python launcher from your project using its path in this repository.
-
-```sh
-rustup toolchain install nightly-2026-09-28 --profile minimal --component rustc-dev,llvm-tools-preview
-python tools/rustc.py share test --release
-python tools/rustc.py checkpoint
-python tools/rustc.py oss itoa regex ripgrep
-```
-
-For repeated commands, run `python tools/rustc.py setup` once from Skyforge. It builds and checks the pinned binaries, then prints the launcher path. Use that path from your project. Rerun setup after changing Skyforge or replacing the toolchain.
+In a trusted project already using that toolchain, use the executable path printed by setup. Fetch dependencies first if needed.
 
 ```powershell
-& C:\path\to\skyforge\tools\skyforge.ps1 { cargo test --release }
-& C:\path\to\skyforge\tools\skyforge.ps1 -ScheduledArgs @('share', 'test', '--release')
+cargo fetch --locked
+& C:/path/to/skyforge/target/stable/release/skyforge.exe session test --frozen --release
 ```
 
-```sh
-sh /path/to/skyforge/tools/skyforge.sh cargo test --release
-sh /path/to/skyforge/tools/skyforge.sh share test --release
-```
+Press **Enter** after each edit. Type **q** to stop. EOF, a failed run or ten idle seconds also end the session. Set `SKYFORGE_SESSION_IDLE` to change the timeout. Restart after changing the command, toolchain or environment. The first run uses a private target directory, so it may build from scratch. Use `--frozen` or `--offline --locked` to allow graph reuse. Unsupported configurations go through fresh Cargo resolution.
 
-The prepared launcher runs the installed binaries without rebuilding them or leaving Python resident. Cargo still checks freshness and runs tests. Plain `cargo test` inside the block uses the driver directly. The scheduled form calls the prepared wrapper directly, saving the outer Cargo subcommand lookup. The wrapper still runs Cargo for the build and tests.
+**Sessions are for development.** They enable incremental compilation by default. Eligible Windows x64 MSVC harnesses can load a prelinked test runtime. Set `SKYFORGE_TEST_RUNTIME=0` for ordinary linkage or `SKYFORGE_RUSTC_WORKERS=0` to release compiler memory between edits. Use ordinary `cargo test --release` for final validation. See [how sessions work](docs/driver.md#cargo-test-sessions) and [benchmark results](docs/benchmarks.md).
 
-This uses nightly rustc for the entire command. It lets parsing, analysis and code generation overlap across builds while limiting the actual link phase. More compilers can run simultaneously, increasing CPU or memory contention. Set `SKYFORGE_BACKEND_JOBS=1` to limit each compiler's code generation parallelism. The stable installation and ordinary builds are unchanged.
+## Optional native scheduling on Rust 1.100.1
 
-The driver also saves the dependency graph and query results on disk. When a local incremental directory is missing it can recover semantic state without keeping a compiler in memory. An existing warm history takes priority. Use `python tools/rustc.py cargo test` to run the driver without Skyforge scheduling. Set `CARGO_INCREMENTAL=1` for direct release builds if you want checkpoints.
+To use the experimental driver with regular Cargo, install the same Rust components and run `python tools/rustc.py --stable setup`. On Windows run `& ./tools/skyforge.ps1 -StableNative { cargo test --release }`. On Unix run `sh tools/skyforge.sh --stable-native cargo test --release`. These launchers explicitly select Rust 1.100.1. Run setup again after rebuilding the driver or replacing the toolchain.
 
-The pinned LLVM driver can also isolate edited functions and request incremental MSVC links. Both experiments are off by default. The linker experiment changes release optimizations and is for development only. Its normal opt-in keeps test harnesses on the stock linker settings to reduce launch latency. Run `python tools/rustc.py codegen` for a focused check.
+This takes scheduling slots inside rustc. In a [three-copy itoa test](docs/benchmarks.md#stable-rust-on-windows-x64), this mode reduced peak job commit by 29% and increased wall time by 15% versus unrestricted Cargo.
 
-See the [driver notes](docs/driver.md) for compatibility limits and the [measurements](docs/benchmarks.md) for unrestricted warm Cargo comparisons.
+See the [driver notes](docs/driver.md) for semantic checkpoints, function-level reuse and the [nightly experiments](docs/driver.md#nightly-setup). The separate [Windows standalone preview](docs/standalone.md) bundles a pinned nightly compiler.
 
 ## Choose which checkouts can share
 

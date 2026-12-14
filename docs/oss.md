@@ -1,8 +1,40 @@
 # Reproducing the benchmarks
 
+## Stable Cargo test sessions
+
+These commands use Python 3.10+, Git, rustup and the MSVC toolchain on Windows x64. Run from Skyforge in PowerShell 7. The suite downloads the pinned [public workloads](#workloads) and executes their code with your permissions. Reserve space for one release build per copy per mode. The projects run one at a time. The runner builds and verifies the tooling before timing.
+
+```powershell
+rustup toolchain install 1.100.1 --profile minimal --component rustc-dev
+python tools/rustc.py --stable session-bench itoa regex ripgrep --agents 3 --rounds 5 --modes cargo graph worker split scheduled link > sessions.jsonl
+python tools/latency.py sessions.jsonl
+```
+
+To reproduce the final paired comparison use `--rounds 6 --modes cargo split scheduled` instead. The runner also verifies that the stock target's compiler probe cache exists and stays unchanged.
+
+For a short check use `python tools/rustc.py --stable session-bench itoa --agents 1 --rounds 2 --modes cargo scheduled`. On other platforms use `--modes cargo graph worker`. The memory sampler and split runtime are Windows experiments.
+
+| Mode | Repeated command |
+| --- | --- |
+| cargo | Unrestricted stock Cargo and rustc, fresh command per request |
+| graph | Foreground patched Cargo with graph validation and stock rustc |
+| worker | Graph plus bounded persistent rustc workers where eligible |
+| split | Worker mode with a reusable test runtime for eligible MSVC executables |
+| scheduled | The prepared `skyforge session test` command, including normal scheduling with two link slots |
+| link | Split plus explicitly requested incremental MSVC linking, unrestricted scheduling |
+
+Each mode starts from independent disposable copies with separate targets. All use `cargo test --release --offline --locked`, release incremental compilation, the same upstream test selection and no Cargo job cap. Every edited copy changes the same function to a different value. The program reads its expected answer from disk at runtime. The runner rejects a missing compile on edits, a rebuild on unchanged runs, a failed check, different test names or outcomes, and unexpected loss of graph reuse. A compiler worker hit means process reuse only. `runtime_imported` observes an import name in the actual executable. `runtime_same_file` checks the DLL's file identity and timestamp. Neither is a count of reused queries or code generation units.
+
+* Trial −3 primes the independent targets serially. Cold preparation is excluded from warm comparisons. Trial −2 opens each command on a prepared target, including the public launcher's version checks in scheduled mode. Trial −1 warms the edit and rerun paths.
+* Each measured round runs one concurrent edit wave for each mode, then unchanged test waves in reverse order. The starting order flips each round. Filesystem edits and post-run executable audits are outside wall timing. The foreground commands receive Enter, read the same environment and have a 600-second benchmark idle timeout. Normal sessions expire after ten seconds.
+* Compare median wave wall time separately for `edit` and `unchanged`. The summary computes nearest-rank p50, p95 and p99 across individual commands and checks trial completeness. With 15 observations the two tail percentiles both report the maximum. The optional stage subtractions are hypothetical limits.
+* On Windows one Job Object covers each mode's Python worker and descendants from open to shutdown. CPU and I/O transfer deltas include live and exited descendants. A detached coordinator can be outside the job. I/O includes cached and non-disk transfers. The job commit high-water mark is cumulative. For per-wave memory, the harness samples summed private commit and working sets of live children about every 8 ms, excluding the Python worker. Short peaks can be missed. Working sets count shared mappings in every process. Retained values are sampled immediately after the wave, before idle shutdown. Other platforms omit live resource figures.
+
+Run `python tools/check_graph.py target/stable/release/skyforge-cargo.exe` and `python tools/check_session.py target/stable/release/skyforge.exe` after setup to exercise the invalidation and isolation rules without fetching the OSS suite.
+
 ## Unrestricted warm Cargo vs the pinned driver
 
-After the [nightly setup](../README.md#experimental-rustc-integration), run the following from the Skyforge repository. The LLD modes require Windows MSVC.
+After the [nightly setup](driver.md#nightly-setup), run the following from the Skyforge repository. The LLD modes require Windows MSVC.
 
 ```sh
 python tools/rustc.py oss itoa regex ripgrep --agents 3 --rounds 3 --modes fresh cargo driver

@@ -1,8 +1,43 @@
 # Skyforge performance log
 
+## Cargo test sessions on Windows x64, 2026-12-14
+
+The [session benchmark](oss.md#stable-cargo-test-sessions) uses Rust and Cargo 1.100.1 on Windows 11 with an i9-12900K, 24 logical CPUs and 32 GB of RAM. Each wave runs three independent copies of one upstream test binary. The workloads are itoa's 11 tests, regex's 65 tests plus one ignored, and ripgrep's 115 tests. Each includes a test that reads the checkout's expected answer from disk. Every command runs a fresh test process. No test outcomes are cached.
+
+### What each change contributed
+
+The [six-mode run](results/windows/session-stages.jsonl) used five measured edit waves and five unchanged waves per mode at `ac43513`. All 540 measured test runs agreed on names and outcomes within each project. Every retained graph passed its guard. Later changes added explicit target checks, reader locks, private workspace keys, stable worker slots and a fix for Rust DLL dependencies. Compare modes within a run.
+
+| Median edited wave, ms | itoa | regex | ripgrep |
+| --- | ---: | ---: | ---: |
+| Unrestricted Cargo | 595 | 1,892 | 1,370 |
+| Retained Cargo graph, stock rustc | 495 | 1,751 | 1,243 |
+| Graph and rustc workers | 457 | 1,754 | 1,288 |
+| Workers and split runtime when eligible | 329 | 1,572 | 1,303 |
+| Prepared launcher with two link slots | 386 | 1,829 | 1,578 |
+| Split mode plus forced incremental LINK | 336 | 1,573 | 1,321 |
+
+The retained graph and a warm LLVM process each reduced itoa latency. Its split test runtime made the largest additional difference. Across 15 edits the split arm dispatched 30 commands to already-running workers for itoa, 15 for regex and zero for ripgrep. All 15 edited executions each of itoa and regex imported the same private runtime file as the preceding request in that checkout. Ripgrep used the static path. Its [Windows configuration](https://github.com/BurntSushi/ripgrep/blob/4649aa9700619f94cf9c66876e9549d83420e16c/.cargo/config.toml) requests a static C runtime and the selected target has a procedural macro dependency. The split runtime and worker exclusions preserve those requirements.
+
+On a prepared target, the first scheduled invocation took 206, 764 and 399 ms for itoa, regex and ripgrep respectively. Unrestricted Cargo took 117, 635 and 253 ms. Each opening cost is one observation. This includes version checks and process launches, with the selected toolchain's bin directory already on PATH. Subsequent requests use the existing command. A new private target also incurs a cold build, excluded here.
+
+### Compiler, linker and test execution
+
+* The [compiler-only check](results/windows/session-worker.jsonl) measured four warm edits. Median stock rustc took 169 ms, the one-shot driver 147 ms and a persistent worker 129 ms. The worker retired after 32 requests in a separate lifecycle check. These times exclude Cargo and tests.
+* The [MSVC check](results/windows/session-link.jsonl) ran five warm edits per mode. Moving test support into a 1,221,632-byte DLL shrank this fixture's executable from 721,408 to 14,848 bytes. Wall time fell from 441 to 309 ms. Forcing incremental linking grew the executable to 50,176 bytes. LINK confirmed five updates. Median backend link time dropped from 62 to 53 ms but end-to-end time rose to 316 ms. Forced incremental linking stays optional. The suite also exercises allocator, DLL dependency and invalidation cases.
+* In the [unchanged regex thread sweep](results/windows/session-load.jsonl), six warm three-copy waves took a median 544 ms unrestricted, 538 ms with four test threads per copy, and 708 ms with one. Aggregate CPU time fell from 3,102 to 2,695 and 2,273 ms. Peak job commit fell from 180 to 162 and 110 MiB. This measures whole jobs. The session suite samples private memory per wave. For a resource-constrained run, try `-- --test-threads=4` while retaining the same tests.
+
+The default and four-thread regex runs each spent roughly 310 ms between the libtest count and result line per copy. A 10Ã— edited wave in the six-mode run would have to finish in 189 ms. Even eliminating compilation and launch would leave the measured test interval above that budget. This observation is specific to this workload and host.
+
+```powershell
+python tools/rustc.py --stable worker --rounds 4
+python tools/link_checks.py --driver target/stable/release/skyforge-rustc.exe --incremental --rounds 5
+python tools/rustc.py --stable oss regex --copies --agents 3 --rounds 6 --modes fresh fresh-threads-1 fresh-threads-4 fresh-threads-8
+```
+
 ## Stable Rust on Windows x64
 
-2026-12-13 · Rust and Cargo 1.100.1 · three concurrent itoa copies · warm incremental release builds · one divergent source change per copy. All 11 test names and outcomes matched, including each copy's runtime oracle. No result caching. The [six-wave comparison](results/windows/stable-native.jsonl) alternated mode order and used private build directories. Medians exclude priming and warmup.
+2026-12-13 Â· Rust and Cargo 1.100.1 Â· three concurrent itoa copies Â· warm incremental release builds Â· one divergent source change per copy. All 11 test names and outcomes matched, including each copy's runtime oracle. No result caching. The [six-wave comparison](results/windows/stable-native.jsonl) alternated mode order and used private build directories. Medians exclude priming and warmup.
 
 | Mode | Wall | Aggregate CPU | Peak job commit |
 | --- | ---: | ---: | ---: |
@@ -15,7 +50,7 @@ Removing the Skyforge launcher and per-compiler wrapper saved 61 ms versus the w
 
 The [five-wave launcher comparison](results/windows/stable-compare.jsonl) measured unrestricted edits at 926 ms, scheduled direct invocation at 1,413 ms and the Cargo subcommand at 1,437 ms. Fresh tests took 199 ms and a fresh no-run command took 162 ms. The [version probes](results/windows/stable-start.jsonl) spent a median 94 ms inside Python's process launch for Cargo and 115 ms total. They include OS and Python overhead. Neither measurement isolates graph resolution.
 
-### Where a 10× improvement would have to come from
+### Where a 10Ã— improvement would have to come from
 
 A 91 ms target requires improvements across several stages. For each worker subtract one interval, then take the maximum remaining time in each wave and the median across waves. This optimistic model ignores worker start offsets and assumes all other intervals stay fixed. Removing all time before Cargo prints Compiling leaves 757 ms. Removing the entire Compiling to Running interval leaves 252 ms. Removing test launch, execution and shutdown leaves 812 ms. These are estimates, not measured speedups.
 
@@ -46,11 +81,11 @@ The [installed toolchain comparison](results/windows/standalone-itoa.jsonl) used
 | Installed `skyforge cargo test` | 985 ms | 3,000 ms | 585 MiB |
 | Installed `skyforge test` | 1,168 ms | 3,117 ms | 418 MiB |
 
-The scheduler reduced measured median peak commit by 28% at a 24% wall-time cost versus unrestricted Cargo. Its two-link budget can queue one of three concurrent links. The direct command added 4.6% to wall time. Both used more CPU. These job measurements include Cargo descendants and the launcher. A coordinator already running outside the wave's Windows job is excluded. Peak commit is not resident memory. This is a distribution milestone with a latency regression, far from a 10× speedup.
+The scheduler reduced measured median peak commit by 28% at a 24% wall-time cost versus unrestricted Cargo. Its two-link budget can queue one of three concurrent links. The direct command added 4.6% to wall time. Both used more CPU. These job measurements include Cargo descendants and the launcher. A coordinator already running outside the wave's Windows job is excluded. Peak commit is not resident memory. This is a distribution milestone with a latency regression, far from a 10Ã— speedup.
 
 ### How much does parsing Cargo.lock cost?
 
-The [ripgrep phase probe](results/windows/standalone-phases.jsonl) ran on the initial installer before adding shell activation. Cargo and rustc were the same builds as in the final installer. Eight warm no-run trials per mode gave a median of 468 µs for Cargo's ordinary lockfile parse and 424 µs for a validated snapshot hit including lookup. Median elapsed command time was 367 ms uncached and 382 ms cached. Cumulative uncached timestamps reached the start of resolution at 37 ms, feature resolution completion at 118 ms, unit planning completion at 121 ms and the start of queue execution at 178 ms. These boundaries cover multiple operations.
+The [ripgrep phase probe](results/windows/standalone-phases.jsonl) ran on the initial installer before adding shell activation. Cargo and rustc were the same builds as in the final installer. Eight warm no-run trials per mode gave a median of 468 Âµs for Cargo's ordinary lockfile parse and 424 Âµs for a validated snapshot hit including lookup. Median elapsed command time was 367 ms uncached and 382 ms cached. Cumulative uncached timestamps reached the start of resolution at 37 ms, feature resolution completion at 118 ms, unit planning completion at 121 ms and the start of queue execution at 178 ms. These boundaries cover multiple operations.
 
 A separate [three-copy itoa comparison](results/windows/standalone-lock.jsonl) measured 1,158 ms scheduled versus 1,163 ms scheduled with the snapshot enabled. The snapshot stays off by default. Faster lockfile decoding alone cannot eliminate the cost of loading packages, resolving features or preparing Cargo's execution queue.
 
@@ -63,7 +98,7 @@ The MSVC development opt-in now keeps rustc's original linker settings for test 
 | Forced incremental | 7,030,272 | 267 ms | 5.8 ms | 38 ms |
 | Compact | 1,667,072 | 151 ms | 7.3 ms | 27 ms |
 
-Process launch covers the Python Popen call, including Windows process creation. The larger image came from enabling incremental LINK with dead-code removal and identical-code folding disabled. The measurements cannot identify which Windows component accounts for the extra time. Each launch executed all 115 tests. Cargo's own unchanged diagnostic runs recorded compiler information cache hits at 35–96 ms, feature resolution messages at 118–285 ms and first fingerprint messages at 141–331 ms. These are cumulative timestamps with logging enabled.
+Process launch covers the Python Popen call, including Windows process creation. The larger image came from enabling incremental LINK with dead-code removal and identical-code folding disabled. The measurements cannot identify which Windows component accounts for the extra time. Each launch executed all 115 tests. Cargo's own unchanged diagnostic runs recorded compiler information cache hits at 35â€“96 ms, feature resolution messages at 118â€“285 ms and first fingerprint messages at 141â€“331 ms. These are cumulative timestamps with logging enabled.
 
 ### Unrestricted parallel warm release tests
 
@@ -93,7 +128,7 @@ On an existing unchanged ripgrep checkout, the [paired PowerShell measurements](
 
 Six measured waves per mode. The combined mode used 17.6% less measured process-tree CPU and 3.2% less median peak committed memory. It took 6.8% longer at the median. The first two combined waves took 4.666 and 6.570 seconds and remain in the results. Windows Job Object commit is distinct from resident memory. The combined mode disables dead-code elimination and identical-code folding at link time, so use ordinary Cargo for production validation. These data do not isolate a benefit from the linker alone.
 
-For individual invocations the median interval from Cargo's first compilation message to its run message fell from 1,086 to 1,055 ms in combined mode. The median from that run message to libtest's first harness message grew from 122 to 294 ms. Test execution through the result message took 6 and 9 ms respectively. These are observed boundaries, not attribution to any specific OS service. Time to the first compilation message alone was about 198 ms for Cargo. A 10× end-to-end target here would allow only 145 ms total.
+For individual invocations the median interval from Cargo's first compilation message to its run message fell from 1,086 to 1,055 ms in combined mode. The median from that run message to libtest's first harness message grew from 122 to 294 ms. Test execution through the result message took 6 and 9 ms respectively. These are observed boundaries, not attribution to any specific OS service. Time to the first compilation message alone was about 198 ms for Cargo. A 10Ã— end-to-end target here would allow only 145 ms total.
 
 The initial diagnostic pilot rejected ripgrep's private `generate_digits` dependency and skipped LINK because of manifest flags. The revised driver keeps the callee at home with hidden external linkage and permits the manifest arguments. A separate trace reported 4 changed modules out of 418 with no full-link fallback. In the timed run each experimental checkout had one isolated function object at warmup. Tracing was off, so no per-wave LINK hit rate is claimed.
 
@@ -257,7 +292,7 @@ crate. The public projects have not been rerun with this shortcut.
 
 The driver can defer the executable link budget until rustc enters the backend link method. This lets other jobs start their frontend work earlier while the broker still bounds the total compiler count.
 
-Reproduce from the repository root after the [nightly setup](../README.md#experimental-rustc-integration).
+Reproduce from the repository root after the [nightly setup](driver.md#nightly-setup).
 
 ```sh
 python tools/rustc.py benchmark --links 1
