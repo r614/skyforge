@@ -1,12 +1,14 @@
 # Run in the caller's shell without keeping a launcher process resident.
 param(
+    [Parameter(ParameterSetName='Block')][switch]$StableNative,
     [Parameter(Mandatory, Position=0, ParameterSetName='Block')][scriptblock]$Command,
     [Parameter(Mandatory, ParameterSetName='Scheduled')][string[]]$ScheduledArgs
 )
 $ErrorActionPreference = 'Stop'
-$install = Join-Path $PSScriptRoot '../target/pinned'
+$directory = if ($StableNative) { 'stable' } else { 'pinned' }
+$install = Join-Path $PSScriptRoot "../target/$directory"
 $marker = Join-Path $install 'sysroot'
-if (!(Test-Path -LiteralPath $marker)) { throw 'Run python tools/rustc.py setup first' }
+if (!(Test-Path -LiteralPath $marker)) { throw "Missing $marker. Run the matching rustc.py setup command." }
 $root = [IO.File]::ReadAllText($marker)
 $bin = [IO.Path]::GetFullPath((Join-Path $install 'release'))
 foreach ($program in @("$root\bin\cargo.exe", "$bin\skyforge-rustc.exe", "$bin\cargo-skyforge.exe")) {
@@ -19,7 +21,11 @@ $settings = @{
     RUSTUP_TOOLCHAIN = 'nightly-2026-09-28'
     SKYFORGE_PHASE_LINK = '1'
 }
-if ($null -eq $env:SKYFORGE_SEMANTIC_DIR) {
+if ($StableNative) {
+    $settings.RUSTUP_TOOLCHAIN = '1.100.1'
+    $settings.SKYFORGE_NATIVE_SCHEDULE = '1'
+    $settings.RUSTC_BOOTSTRAP = $null
+} elseif ($null -eq $env:SKYFORGE_SEMANTIC_DIR) {
     $common = $null
     if (Test-Path -LiteralPath '.git' -PathType Container) {
         $common = Join-Path $PWD '.git'

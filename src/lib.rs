@@ -1,0 +1,345 @@
+#![deny(unsafe_code)]
+mod benchmark;
+mod broker;
+mod config;
+mod protocol;
+#[cfg(windows)]
+mod resources;
+mod runtime;
+mod share;
+mod storage;
+use std::{
+    env,
+    ffi::{OsStr, OsString},
+    hash::{DefaultHasher, Hash, Hasher},
+    io,
+    path::Path,
+    process::{self, Command, ExitCode, ExitStatus},
+};
+
+const HELP: &str = "cargo skyforge <cargo-command> [arguments...]
+cargo skyforge status
+cargo skyforge share <cargo-command> [arguments...]
+cargo skyforge stats
+cargo skyforge benchmark [--help]
+
+Examples:
+  cargo skyforge share test --release
+  cargo skyforge check --workspace
+
+Set SKYFORGE_JOBS to cap active compiler wrappers across builds.
+The coordinator starts on demand and stops after 10 seconds idle.
+For ordinary cargo commands set RUSTC_WRAPPER=cargo-skyforge.
+Share uses Git worktrees or SKYFORGE_COPIES, incremental release builds, and remapped source paths.";
+
+fn exit(status: ExitStatus) -> ExitCode {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(s) = status.signal() {
+            return ExitCode::from((128 + s) as u8);
+        }
+    }
+    ExitCode::from(status.code().unwrap_or(1) as u8)
+}
+
+fn variable(name: &str) -> Option<OsString> {
+    env::var_os(name).filter(|s| !s.is_empty())
+}
+
+fn is_self(name: &OsStr) -> bool {
+    let path = Path::new(name);
+    path.file_stem() == Some(OsStr::new("cargo-skyforge"))
+        || path
+            .canonicalize()
+            .is_ok_and(|p| env::current_exe().ok().as_ref() == Some(&p))
+}
+
+fn schedule(cargo: &mut Command) -> io::Result<()> {
+    if let Some(wrapper) = variable("RUSTC_WRAPPER")
+        .or_else(config::sccache)
+        .filter(|w| !is_self(w))
+    {
+        cargo.env("SKYFORGE_INNER_WRAPPER", wrapper);
+    }
+    cargo.env("RUSTC_WRAPPER", runtime::wrapper()?);
+    Ok(())
+}
+
+fn subcommand(args: &[OsString]) -> io::Result<ExitCode> {
+    match args.first().and_then(|v| v.to_str()) {
+        None | Some("help" | "-h" | "--help") => {
+            if runtime::bundled() {
+                println!("skyforge <cargo-command> [arguments...]\nskyforge enable opens a pinned shell. skyforge cargo runs without scheduling.\nRun skyforge version -v for the selected Cargo. SKYFORGE_SYSTEM=1 uses system Cargo.\n");
+            } else {
+                println!("skyforge <cargo-command> [arguments...]\nskyforge enable opens a scheduled shell using your existing toolchain.\n");
+            }
+            println!("{HELP}");
+            return Ok(ExitCode::SUCCESS);
+        }
+        Some("-V" | "--version") => {
+            println!("cargo-skyforge {}", env!("CARGO_PKG_VERSION"));
+            return Ok(ExitCode::SUCCESS);
+        }
+        Some("enable") if args.len() == 1 => {
+            let mut shell = runtime::shell()?;
+            if !runtime::bundled() {
+                schedule(&mut shell)?;
+            }
+            return Ok(exit(shell.status()?));
+        }
+        Some("cargo") => {
+            return Ok(exit(runtime::cargo(&args[1..])?.args(&args[1..]).status()?));
+        }
+        Some("benchmark") => {
+            benchmark::run(&args[1..])?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        Some("stats") => {
+            share::Repo::inspect()?.stats()?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        Some("status") => {
+            broker::status()?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        _ => {}
+    }
+    let explicit = args[0] == "share";
+    let args = if explicit { &args[1..] } else { args };
+    let mut cargo = runtime::cargo(args)?;
+    if explicit || share::enabled() {
+        if !matches!(
+            args.first().and_then(|v| v.to_str()),
+            Some("build" | "b" | "test" | "t" | "bench" | "check" | "c" | "run" | "r" | "rustc")
+        ) {
+            return Err(io::Error::other(
+                "use cargo skyforge share <build|test|check|run|bench|rustc> [arguments]",
+            ));
+        }
+        share::Repo::discover()?.configure(&mut cargo, args)?;
+    }
+    schedule(&mut cargo)?;
+    cargo
+        .env("SKYFORGE_BUILD", process::id().to_string())
+        .args(args);
+    // Also bound per-build jobserver parallelism unless explicitly configured.
+    if variable("CARGO_BUILD_JOBS").is_none() {
+        cargo.env("CARGO_BUILD_JOBS", broker::limit()?.to_string());
+    }
+    Ok(exit(cargo.status()?))
+}
+
+fn fingerprint(s: impl Hash) -> u64 {
+    let mut h = DefaultHasher::new();
+    s.hash(&mut h);
+    h.finish().max(1)
+}
+
+fn value<'a>(args: &'a [impl AsRef<OsStr>], flag: &str) -> Option<&'a OsStr> {
+    args.windows(2)
+        .find(|w| w[0].as_ref() == flag)
+        .map(|w| w[1].as_ref())
+}
+
+// Only gate likely cacheable dependency libraries. We intentionally do not
+// predict hits: the inner wrapper must validate all inputs independently.
+fn cache_gate(args: &[OsString], wrapper: Option<&OsStr>) -> u64 {
+    if wrapper.and_then(|w| Path::new(w).file_stem()) != Some(OsStr::new("sccache"))
+        || env::var_os("CARGO_PRIMARY_PACKAGE").is_some()
+        || !matches!(
+            value(args, "--crate-type").and_then(OsStr::to_str),
+            Some("lib" | "rlib")
+        )
+        || args
+            .iter()
+            .any(|s| s == "--test" || s.to_string_lossy().contains("incremental="))
+    {
+        return 0;
+    }
+    fingerprint((
+        value(args, "--crate-name"),
+        env::var_os("CARGO_PKG_VERSION"),
+        value(args, "--target"),
+        args.iter()
+            .find(|s| s.to_string_lossy().starts_with("extra-filename=")),
+    ))
+}
+
+fn links_executable(args: &[impl AsRef<OsStr>]) -> bool {
+    let executable = args.iter().any(|a| a.as_ref() == "--test")
+        || (value(args, "--crate-type") == Some(OsStr::new("bin"))
+            && value(args, "--crate-name") != Some(OsStr::new("build_script_build")));
+    executable
+        && args.iter().any(|arg| {
+            arg.as_ref()
+                .to_str()
+                .and_then(|a| a.strip_prefix("--emit="))
+                .is_some_and(|list| list.split(',').any(|kind| kind == "link"))
+        })
+}
+
+/// The opt-in compiler can take the same lease without a wrapper process.
+/// Cargo probes have no output directory. The driver holds the stream until
+/// publication, and borrows a separate link slot only for executable links.
+pub fn native_lease(args: &[String]) -> io::Result<Option<(std::net::TcpStream, Option<String>)>> {
+    if !args.iter().any(|a| a == "--out-dir") || !args.iter().any(|a| a == "--crate-name") {
+        return Ok(None);
+    }
+    let owner = fingerprint(
+        variable("SKYFORGE_BUILD").or_else(|| env::current_dir().ok().map(|p| p.into_os_string())),
+    );
+    let lease = broker::acquire(owner, 0, false, false)?;
+    let link = if links_executable(args) {
+        Some(format!("{}:{owner}", lease.peer_addr()?.port()))
+    } else {
+        None
+    };
+    Ok(Some((lease, link)))
+}
+
+fn trace_tag() -> String {
+    env::var("SKYFORGE_TRACE_TAG")
+        .ok()
+        .filter(|s| !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .map(|s| format!(" tag={s}"))
+        .unwrap_or_default()
+}
+
+fn wrapper(compiler: &OsStr, args: &[OsString]) -> io::Result<ExitCode> {
+    let inner = variable("SKYFORGE_INNER_WRAPPER");
+    if inner.as_deref().is_some_and(is_self) {
+        return Err(io::Error::other("recursive SKYFORGE_INNER_WRAPPER"));
+    }
+    let compiling = value(args, "--crate-name").is_some()
+        && value(args, "--out-dir").is_some()
+        && env::var_os("SKYFORGE_IN_COMPILER").is_none();
+    let mut plan = if compiling {
+        match share::Plan::prepare(compiler, args) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("skyforge: {e}, using local incremental state");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let sccache = inner
+        .as_deref()
+        .is_some_and(|p| Path::new(p).file_stem() == Some(OsStr::new("sccache")));
+    let bypass = sccache
+        && args.iter().any(|s| {
+            let arg = s.to_string_lossy();
+            arg.starts_with("incremental=") || arg.starts_with("-Cincremental=")
+        });
+    let mut cmd = if let Some(w) = inner.as_ref().filter(|_| !bypass) {
+        let mut c = Command::new(w);
+        c.arg(compiler);
+        c
+    } else {
+        Command::new(compiler)
+    };
+    // sccache can still serve registry dependencies when Cargo forces
+    // incremental compilation on local crates.
+    if sccache && !bypass {
+        // sccache 0.18 exits before checking rustc args when these
+        // Cargo switches are 1. Cargo has already consumed them.
+        for key in ["CARGO_INCREMENTAL", "CARGO_BUILD_INCREMENTAL"] {
+            if variable(key).as_deref() == Some(OsStr::new("1")) {
+                cmd.env_remove(key);
+            }
+        }
+    }
+    let trace = compiling && variable("SKYFORGE_TRACE").is_some();
+    let start = trace.then(std::time::Instant::now);
+
+    // Cargo probes rustc for target information before any real compilation.
+    let _lease = if compiling {
+        let owner = fingerprint(
+            variable("SKYFORGE_BUILD")
+                .or_else(|| env::current_dir().ok().map(|p| p.into_os_string())),
+        );
+        let seed = plan.as_ref().is_some_and(|p| p.cold_key != 0);
+        let key = plan
+            .as_ref()
+            .map_or_else(|| cache_gate(args, inner.as_deref()), |p| p.cold_key);
+        cmd.env("SKYFORGE_IN_COMPILER", "1");
+        let heavy = links_executable(args);
+        let phased = heavy
+            && (inner.is_none() || bypass)
+            && runtime::phased(compiler)
+            && variable("SKYFORGE_PHASE_LINK").as_deref() == Some(OsStr::new("1"));
+        match broker::acquire(owner, key, heavy && !phased, seed) {
+            Ok(lease) => {
+                if phased {
+                    // A private argument cannot leak to a nested compiler or env!().
+                    cmd.arg(format!(
+                        "--skyforge-link={}:{owner}",
+                        lease.peer_addr()?.port()
+                    ));
+                }
+                Some(lease)
+            }
+            Err(e) if e.kind() == io::ErrorKind::InvalidInput => return Err(e),
+            Err(e) => {
+                eprintln!("skyforge: {e}, continuing without scheduling");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let admission = start.map(|s| s.elapsed());
+    if let Some(plan) = &mut plan {
+        plan.admit();
+        cmd.args(&plan.args);
+    } else {
+        cmd.args(args);
+    }
+    let result = if let Some(admission) = admission {
+        let child = std::time::Instant::now();
+        #[cfg(windows)]
+        let measured = resources::run(&mut cmd);
+        #[cfg(not(windows))]
+        let measured = cmd.status().map(|status| (status, ""));
+        measured.map(|(status, fields)| {
+            eprintln!(
+                "skyforge: metrics admission_us={} child_us={} {fields}{}",
+                admission.as_micros(),
+                child.elapsed().as_micros(),
+                trace_tag()
+            );
+            status
+        })
+    } else {
+        cmd.status()
+    };
+    // Hold the scheduler lease until publication or cleanup, including on
+    // failure to spawn the compiler.
+    if let Some(plan) = &plan {
+        plan.finish(result.as_ref().is_ok_and(ExitStatus::success));
+    }
+    result.map(exit)
+}
+
+fn run() -> io::Result<ExitCode> {
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    match args.first().and_then(|s| s.to_str()) {
+        Some("--skyforge-broker") => {
+            broker::serve()?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Some("skyforge") => subcommand(&args[1..]),
+        _ if runtime::direct() => subcommand(&args),
+        None | Some("--version" | "-V" | "-h" | "--help") => subcommand(&args),
+        _ => wrapper(&args[0], &args[1..]),
+    }
+}
+pub fn main() -> ExitCode {
+    run().unwrap_or_else(|e| {
+        eprintln!("skyforge: {e}");
+        ExitCode::FAILURE
+    })
+}

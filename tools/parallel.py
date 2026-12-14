@@ -76,7 +76,8 @@ def prime(tree, env, project):
 
 
 BUNDLES = ("bundle", "bundle-cache", "bundle-direct")
-EXPERIMENTS = ("functions", "msvc", "combined", "compact", *BUNDLES)
+LAUNCH = ("native-wide", "native", "direct", "subcommand", "phased")
+EXPERIMENTS = (*LAUNCH, "functions", "msvc", "combined", "compact", *BUNDLES)
 
 
 def uses_driver(mode):
@@ -91,7 +92,24 @@ def worker(data):
     env = os.environ.copy()
     if mode.startswith(("jobs-", "driver-jobs-")):
         env["CARGO_BUILD_JOBS"] = mode.rsplit("-", 1)[1]
-    if mode in BUNDLES:
+    launcher = None
+    if mode in LAUNCH:
+        directory = Path(driver).parent
+        suffix = ".exe" if os.name == "nt" else ""
+        launcher = directory / ("skyforge" + suffix)
+        if mode in ("native", "native-wide"):
+            launcher = None
+            env.update(RUSTC=driver, SKYFORGE_NATIVE_SCHEDULE="1")
+            if mode == "native-wide":
+                env["SKYFORGE_PORT"] = env["SKYFORGE_WIDE_PORT"]
+                env["SKYFORGE_LINK_JOBS"] = env["SKYFORGE_WAVE_WIDTH"]
+        if mode == "subcommand":
+            launcher = None
+            env["PATH"] = str(directory) + os.pathsep + env["PATH"]
+        if mode == "phased":
+            env.update(RUSTC=driver, SKYFORGE_PHASE_LINK="1")
+    elif mode in BUNDLES:
+        launcher = bundle
         if mode == "bundle-cache":
             env["SKYFORGE_CARGO_CACHE"] = store
     elif mode in EXPERIMENTS:
@@ -123,7 +141,7 @@ def worker(data):
     usage = accounting()
     label = dict(project=name, mode=mode, agents=len(trees), trial=trial)
     oss.wave(None, env, project, trees, original, label, edit, usage,
-             launcher=bundle if mode in BUNDLES else None)
+             launcher=launcher)
     if trial != -2:
         for tree, expected in zip(trees, caches):
             if (tree / "target/skyforge/.rustc_info.json").read_bytes() != expected:
@@ -167,6 +185,11 @@ def run(args, name, root, env):
               else checkouts[1:] for i, mode in enumerate(args.modes)}
     trees = checkouts[1:1+args.agents]
     package = {}
+    if any(mode in LAUNCH for mode in args.modes):
+        suffix = ".exe" if os.name == "nt" else ""
+        for exe in ("skyforge", "cargo-skyforge"):
+            path = args.driver.with_name(exe + suffix)
+            package[exe + "_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
     if args.bundle:
         version = oss.command(root, env, args.bundle, "version", "-v")
         if "(Skyforge)" not in version:
@@ -256,9 +279,15 @@ def main():
         if not args.bundle or not args.bundle.is_file():
             parser.error("bundle modes require --bundle PATH_TO_SKYFORGE")
         args.bundle = args.bundle.resolve()
+    if any(mode in (*LAUNCH, *BUNDLES) for mode in args.modes):
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             env["SKYFORGE_PORT"] = str(sock.getsockname()[1])
+            if "native-wide" in args.modes:
+                with socket.socket() as extra:
+                    extra.bind(("127.0.0.1", 0))
+                    env["SKYFORGE_WIDE_PORT"] = str(extra.getsockname()[1])
+                    env["SKYFORGE_WAVE_WIDTH"] = str(args.agents)
     if oss.command(oss.ROOT, env, "rustc", "-vV") != oss.command(oss.ROOT, env, args.driver, "-vV"):
         parser.error("compiler mismatch")
     for name in args.projects:

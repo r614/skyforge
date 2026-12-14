@@ -16,8 +16,7 @@ pub fn bundled() -> bool {
 }
 
 pub fn direct() -> bool {
-    BUNDLE.is_some()
-        && env::current_exe().is_ok_and(|p| p.file_stem() == Some(OsStr::new("skyforge")))
+    env::current_exe().is_ok_and(|p| p.file_stem() == Some(OsStr::new("skyforge")))
 }
 
 fn binary(name: &str) -> String {
@@ -26,11 +25,13 @@ fn binary(name: &str) -> String {
 
 pub fn wrapper() -> io::Result<PathBuf> {
     let path = env::current_exe()?;
-    Ok(if direct() {
-        path.with_file_name(binary("cargo-skyforge"))
-    } else {
-        path
-    })
+    Ok(
+        if direct() || path.file_stem() == Some(OsStr::new("skyforge-rustc")) {
+            path.with_file_name(binary("cargo-skyforge"))
+        } else {
+            path
+        },
+    )
 }
 
 fn runtime() -> io::Result<PathBuf> {
@@ -96,7 +97,7 @@ pub fn cargo(args: &[OsString]) -> io::Result<Command> {
 }
 
 // A child shell scopes activation to one terminal. Never edit a profile,
-// registry setting or project config. Plain cargo runs without our scheduler.
+// registry setting or project config.
 pub fn shell() -> io::Result<Command> {
     #[cfg(windows)]
     let shell = {
@@ -115,6 +116,10 @@ pub fn shell() -> io::Result<Command> {
             .filter(|p| p.is_absolute())
             .unwrap_or_else(|| PathBuf::from("/bin/sh")),
     );
+    if !bundled() {
+        eprintln!("Skyforge scheduling enabled until you exit.");
+        return Ok(shell);
+    }
     eprintln!("Skyforge shell uses the pinned host toolchain until you exit.");
     pinned(Some(shell))
 }

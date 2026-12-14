@@ -17,7 +17,11 @@ fn port() -> String {
         .to_string()
 }
 fn sky(port: &str) -> Command {
-    let mut c = Command::new(BIN);
+    launcher(BIN, port)
+}
+
+fn launcher(binary: &str, port: &str) -> Command {
+    let mut c = Command::new(binary);
     c.env_remove("RUSTC_WRAPPER")
         .env_remove("SKYFORGE_INNER_WRAPPER")
         .env_remove("RUSTC_WORKSPACE_WRAPPER")
@@ -67,10 +71,16 @@ fn concurrent_cargo_builds_have_independent_outputs_and_shutdown() {
             format!("pub fn get()->u32{{{i}}}\n#[test] fn local(){{assert_eq!(get(),{i});}}"),
         )
         .unwrap();
-        let child = sky(&port)
+        let mut command = if i == 0 {
+            launcher(env!("CARGO_BIN_EXE_skyforge"), &port)
+        } else {
+            let mut command = sky(&port);
+            command.arg("skyforge");
+            command
+        };
+        let child = command
             .current_dir(&dir)
             .args([
-                "skyforge",
                 "test",
                 "--offline",
                 "--lib",

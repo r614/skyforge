@@ -1,4 +1,5 @@
 [package]
+default-run = "cargo-skyforge"
 name = "cargo-skyforge"
 version = "0.2.0"
 edition = "2021"

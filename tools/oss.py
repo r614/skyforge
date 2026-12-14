@@ -193,6 +193,8 @@ def wave(binary, env, project, trees, original, label, edit, usage=None, *, laun
         child = dict(env, CARGO_TARGET_DIR=target, CARGO_BUILD_BUILD_DIR=target,
                      SKYFORGE_TRACE_TAG=tag)
         cmd = [launcher or "cargo"] if binary is None else [binary, "skyforge"] + (["share"] if shared else [])
+        if mode == "subcommand":
+            cmd.append("skyforge")
         if mode == "bundle-direct":
             cmd.append("cargo")
         cmd.extend(["test", "--release", "--offline", "--locked", *project.target])

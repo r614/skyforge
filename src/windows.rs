@@ -54,7 +54,7 @@ unsafe extern "system" {
 pub(super) fn launch() -> io::Result<()> {
     const CREATE_NO_WINDOW: u32 = 0x08000000;
     const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x01000000;
-    let exe: Vec<u16> = env::current_exe()?
+    let exe: Vec<u16> = crate::runtime::wrapper()?
         .as_os_str()
         .encode_wide()
         .chain([0])

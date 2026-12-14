@@ -17,6 +17,28 @@ jobs:
       - run: cargo test --locked --manifest-path bootstrap/Cargo.toml
       - run: cargo build --release --locked
 
+  stable-driver:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.100.1 --profile minimal --component rustc-dev
+      - run: python tools/rustc.py --stable codegen
+      - run: python tools/rustc.py --stable checkpoint
+      - run: python tools/rustc.py --stable setup
+      - shell: pwsh
+        env:
+          SKYFORGE_TRACE: '1'
+          SKYFORGE_JOBS: '1'
+        run: |
+          $priorRustc = $env:RUSTC
+          $output = & ./tools/skyforge.ps1 -StableNative { cargo test --locked --lib } 2>&1
+          if ($LASTEXITCODE -ne 0 -or !($output -match 'phase_slot=1')) {
+            $output
+            throw 'Expected the native link lease'
+          }
+          if ($priorRustc -cne $env:RUSTC -or $env:SKYFORGE_NATIVE_SCHEDULE) { throw 'environment leaked' }
+
   rustc-driver:
     runs-on: windows-latest
     timeout-minutes: 15
@@ -31,9 +53,9 @@ jobs:
         run: |
           $priorPath = $env:PATH
           $priorRustc = $env:RUSTC
-          $tests = & ./tools/skyforge.ps1 { cargo test --locked --bin cargo-skyforge -- --list }
+          $tests = & ./tools/skyforge.ps1 { cargo test --locked --lib -- --list }
           if ($LASTEXITCODE -ne 0 -or !($tests -match 'broker::tests::')) { throw 'test discovery failed' }
-          $direct = & ./tools/skyforge.ps1 -ScheduledArgs @('test', '--locked', '--bin', 'cargo-skyforge', '--', '--list')
+          $direct = & ./tools/skyforge.ps1 -ScheduledArgs @('test', '--locked', '--lib', '--', '--list')
           if ($LASTEXITCODE -ne 0 -or (Compare-Object $tests $direct)) { throw 'scheduled test discovery changed' }
           if ($priorPath -cne $env:PATH -or $priorRustc -cne $env:RUSTC) { throw 'environment leaked' }
 

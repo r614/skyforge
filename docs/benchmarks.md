@@ -1,5 +1,41 @@
 # Skyforge performance log
 
+## Stable Rust on Windows x64
+
+2026-12-13 · Rust and Cargo 1.100.1 · three concurrent itoa copies · warm incremental release builds · one divergent source change per copy. All 11 test names and outcomes matched, including each copy's runtime oracle. No result caching. The [six-wave comparison](results/windows/stable-native.jsonl) alternated mode order and used private build directories. Medians exclude priming and warmup.
+
+| Mode | Wall | Aggregate CPU | Peak job commit |
+| --- | ---: | ---: | ---: |
+| Unrestricted Cargo | 911 ms | 2,727 ms | 577 MiB |
+| Wrapper with driver, two links | 1,106 ms | 2,898 ms | 411 MiB |
+| Native scheduling, two links | 1,045 ms | 2,766 ms | 410 MiB |
+| Native scheduling, three links | 922 ms | 2,828 ms | 583 MiB |
+
+Removing the Skyforge launcher and per-compiler wrapper saved 61 ms versus the wrapped driver. The wrapped launcher also sets a per-build job cap. The native path keeps Cargo's defaults. The two-link budget saved 29% peak job commit versus Cargo and cost 15% latency. The wider budget lost the memory benefit. CPU includes process creation and descendants in each wave's job, excluding a pre-existing coordinator. Commit measures virtual memory backed by the system, not RSS. The benchmark starts with the selected Cargo on PATH, excluding setup, Python driver builds and shell activation.
+
+The [five-wave launcher comparison](results/windows/stable-compare.jsonl) measured unrestricted edits at 926 ms, scheduled direct invocation at 1,413 ms and the Cargo subcommand at 1,437 ms. Fresh tests took 199 ms and a fresh no-run command took 162 ms. The [version probes](results/windows/stable-start.jsonl) spent a median 94 ms inside Python's process launch for Cargo and 115 ms total. They include OS and Python overhead. Neither measurement isolates graph resolution.
+
+### Where a 10× improvement would have to come from
+
+A 91 ms target requires improvements across several stages. For each worker subtract one interval, then take the maximum remaining time in each wave and the median across waves. This optimistic model ignores worker start offsets and assumes all other intervals stay fixed. Removing all time before Cargo prints Compiling leaves 757 ms. Removing the entire Compiling to Running interval leaves 252 ms. Removing test launch, execution and shutdown leaves 812 ms. These are estimates, not measured speedups.
+
+The [compiler trace](results/windows/stable-floor.jsonl) shows two serial rustc invocations per checkout. Across 15 traced edits, the library spent a median 1 ms waiting for codegen and 14 ms in the link callback. The integration test spent 131 ms waiting for codegen and 150 ms in the link callback. These wall intervals exclude work that overlapped other compiler phases. The trace run used an earlier driver build before native scheduling. The [synthetic checkpoint check](results/windows/stable-checkpoint.jsonl) went from 501 type-check executions to one, and from 408 ms to 146 ms median compiler time. It recovers a missing local history. A warm edit has much less redundant frontend work.
+
+Keep Cargo in charge of dependency resolution. The larger opportunity is to reuse validated native code in the consuming test crate and reduce repeated executable linking. Even a free workspace graph lookup would leave most of this workload unchanged. No conclusion here covers large dependency graphs or long-running test bodies.
+
+Run the following in PowerShell after installing the 1.100.1 toolchain and rustc-dev as described in the README. The PATH change is scoped to the current session.
+
+```powershell
+$root = rustc +1.100.1 --print sysroot
+$env:PATH = "$root/bin;$env:PATH"
+python tools/latency.py --probe 9
+python tools/rustc.py --stable checkpoint
+python tools/rustc.py --stable oss itoa --agents 3 --rounds 5 --modes cargo fresh no-run driver trace
+python tools/rustc.py --stable oss itoa --agents 3 --rounds 5 --modes cargo direct phased subcommand fresh no-run | Out-File -Encoding ascii compare.jsonl
+python tools/rustc.py --stable oss itoa --agents 3 --rounds 6 --modes cargo native native-wide phased | Out-File -Encoding ascii native.jsonl
+python tools/latency.py compare.jsonl native.jsonl
+```
+
 ## Standalone preview on Windows x64, 2026-12-13
 
 The [installed toolchain comparison](results/windows/standalone-itoa.jsonl) used three independent copies of itoa per mode and six measured release edit waves. All 11 tests including the per-copy oracle matched. Every mode used warm incremental compilation and the same pinned nightly. The control had no Skyforge launcher, driver, scheduler or job caps. The [reproduction commands](standalone.md#cargo-measurements) use dedicated targets and check the compiler probe cache before and after each wave.

@@ -24,7 +24,8 @@ impl Checkpoint {
         }
         // A routing hint only. rustc rechecks its header, options and dep graph.
         let slot = root.join(format!(
-            "d080e7dff-{:016x}",
+            "{}-{:016x}",
+            env!("SKYFORGE_COMPILER_ID"),
             config.opts.dep_tracking_hash(false).as_u64()
         ));
         if slot.is_dir() {

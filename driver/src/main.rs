@@ -321,6 +321,28 @@ fn main() -> ExitCode {
     if link.is_some() {
         args.remove(1);
     }
+    // A wrapper-managed invocation already owns a lease. Never queue it twice.
+    let mut lease = None;
+    let mut link = link;
+    if env::var_os("SKYFORGE_NATIVE_SCHEDULE").as_deref() == Some("1".as_ref())
+        && env::var_os("SKYFORGE_IN_COMPILER").is_none()
+        && link.is_none()
+    {
+        match cargo_skyforge::native_lease(&args) {
+            Ok(Some((slot, token))) => {
+                // Before compiler threads start, keep a compiler spawned by a
+                // proc macro from waiting on its parent's last available slot.
+                env::set_var("SKYFORGE_IN_COMPILER", "1");
+                lease = Some(slot);
+                link = token;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!("skyforge: compiler admission failed: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     let mut driver = Driver {
         checkpoint: None,
         link,
@@ -341,5 +363,6 @@ fn main() -> ExitCode {
             }
         }
     }
+    drop(lease);
     code
 }

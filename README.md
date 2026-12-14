@@ -4,24 +4,13 @@ Skyforge coordinates concurrent Rust builds on one machine. It limits how many c
 
 When coding agents explore changes in parallel, repeated cold builds compete for CPU and memory. Skyforge lets each checkout keep its own binaries, generated files and Cargo target lock while reusing compiler work from a trusted baseline. No changes to Cargo.toml are required.
 
-## Standalone preview
-
-The Windows x64 installer bundles Cargo, the Skyforge rustc driver, rustdoc and the host standard library. Run the local installer once and use the command it prints. Add only its `bin` directory to your session's PATH for the short commands below. The installer leaves PATH and project files alone. Windows still needs the MSVC build tools and SDK.
-
-```sh
-skyforge test --release          # Scheduled build
-skyforge cargo test --release    # Same toolchain, no Skyforge scheduling
-skyforge enable                  # Enter a temporary shell with pinned Cargo
-```
-
-Inside the shell use ordinary `cargo test --release` or `cargo skyforge test --release` for scheduling. Type `exit` to leave. The standalone preview pins a nightly compiler. Use your project's regular toolchain for final validation. See [standalone installation, fallback rules and measurements](docs/standalone.md).
-
 ## Use your existing Rust toolchain
 
-Install the scheduler with Rust 1.85 or newer. From this repository run
+Install both commands from this checkout with Rust 1.85 or newer. We tested Rust 1.100.1 on Windows x64.
 
 ```sh
 cargo install --path . --locked
+skyforge test --release
 ```
 
 | Goal | Command |
@@ -31,11 +20,28 @@ cargo install --path . --locked
 | See active builds, waits and limits | `cargo skyforge status` |
 | Inspect the on-disk store | `cargo skyforge stats` |
 
+`skyforge test` skips the outer Cargo subcommand lookup. Both forms leave dependency resolution, lockfiles, freshness checks and test selection with the project's Cargo. A Rust upgrade needs no Skyforge driver update for these commands. `skyforge enable` opens a scheduled child shell. Type `exit` to leave.
+
 Use the same command in each checkout. Scheduling works in any Cargo project. The local coordinator starts on demand and exits after ten idle seconds. You can also schedule ordinary Cargo commands by setting `RUSTC_WRAPPER=cargo-skyforge`.
 
 **Use scheduling alone for path-sensitive builds or production validation.** Sharing enables release incremental compilation and remaps source paths. This can change optimization decisions, debug paths, diagnostics and absolute paths returned by `file!()`. Run ordinary release validation before distributing a binary.
 
-## Experimental rustc integration
+## Optional native scheduling on Rust 1.100.1
+
+The experimental driver takes compiler and link slots inside rustc, saving one wrapper process per compilation. Use this only when you explicitly want Rust 1.100.1. The developer build requires `rustc-dev` and scopes `RUSTC_BOOTSTRAP` to the driver crate for private compiler APIs. The regular installation needs neither.
+
+```sh
+rustup toolchain install 1.100.1 --profile minimal --component rustc-dev
+python tools/rustc.py --stable setup
+```
+
+On Windows run `& ./tools/skyforge.ps1 -StableNative { cargo test --release }`. The Unix launcher is `sh tools/skyforge.sh --stable-native cargo test --release`. Run setup again after rebuilding the driver or replacing the toolchain. These launchers explicitly set Cargo and rustc for the command. Keep the standard installation for projects with different toolchains or custom compilers.
+
+On three concurrent warm itoa edits, native scheduling reduced peak job commit by 29% and increased wall time by 15% versus unrestricted Cargo. See [measurements and reproduction](docs/benchmarks.md#stable-rust-on-windows-x64).
+
+## Experimental nightly toolchain
+
+The separate [Windows standalone preview](docs/standalone.md) bundles a patched nightly Cargo and compiler. Its `skyforge enable` shell uses that pinned toolchain. Keep this installer separate from the regular installation.
 
 For the compiler experiment, install the pinned toolchain once. Run the Python launcher from your project using its path in this repository.
 

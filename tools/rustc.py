@@ -6,16 +6,22 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 PIN = "nightly-2026-09-28"
+STABLE = "1.100.1"
 SUFFIX = ".exe" if os.name == "nt" else ""
 
 
 def main(args):
+    stable = args[:1] == ["--stable"]
+    pin = STABLE if stable else PIN
+    if stable:
+        args = args[1:]
     if not args:
-        sys.exit("usage: python tools/rustc.py setup | share test --release | cargo test | benchmark | oss PROJECT... | checkpoint | codegen | startup")
+        sys.exit("usage: python tools/rustc.py [--stable] build-driver | setup | native test | share test --release | cargo test | benchmark | oss PROJECT... | checkpoint | codegen | startup")
     env = os.environ.copy()
-    env["RUSTUP_TOOLCHAIN"] = PIN
+    env.pop("RUSTC_BOOTSTRAP", None)
+    env["RUSTUP_TOOLCHAIN"] = pin
     compiler = Path(subprocess.check_output(
-        ["rustup", "which", "--toolchain", PIN, "rustc"], text=True).strip())
+        ["rustup", "which", "--toolchain", pin, "rustc"], text=True).strip())
     sysroot = compiler.parent.parent
     lib_path = {"win32": "PATH", "darwin": "DYLD_LIBRARY_PATH"}.get(sys.platform, "LD_LIBRARY_PATH")
     for key, path in [(lib_path, sysroot / "lib"), ("PATH", compiler.parent)]:
@@ -25,7 +31,10 @@ def main(args):
     build = dict(env, RUSTC_WRAPPER="", RUSTC_WORKSPACE_WRAPPER="")
     binaries = []
     for folder, name in [(ROOT, "cargo-skyforge"), (ROOT / "driver", "skyforge-rustc")]:
-        target = ROOT / "target" / "pinned"
+        target = ROOT / "target" / ("stable" if stable else "pinned")
+        if stable and name == "skyforge-rustc":
+            # rustc_private is confined to this one developer-built executable.
+            build["RUSTC_BOOTSTRAP"] = "skyforge_rustc"
         subprocess.run([cargo, "build", "--locked", "--release", "--target-dir", target],
                        env=build, cwd=folder, check=True)
         binaries.append(target / "release" / (name + SUFFIX))
@@ -34,6 +43,9 @@ def main(args):
         if (subprocess.check_output([compiler, *flag], env=env) !=
                 subprocess.check_output([driver, *flag], env=env)):
             sys.exit("skyforge-rustc and the pinned rustc disagree on " + " ".join(flag))
+    if args == ["build-driver"]:
+        print(driver)
+        return 0
     if args == ["setup"]:
         # Treat these as installed binaries. The shell launchers never run
         # build commands, rustup or compiler probes behind the user's back.
@@ -55,7 +67,7 @@ def main(args):
         cmd = [sys.executable, ROOT / "tools/warm.py", wrapper, wrapper, "--driver", driver, *args[1:]]
     else:
         env.update(RUSTC=str(driver), SKYFORGE_PHASE_LINK="1")
-        if "SKYFORGE_SEMANTIC_DIR" not in env:
+        if args[0] != "native" and "SKYFORGE_SEMANTIC_DIR" not in env:
             try:
                 git = subprocess.check_output(
                     ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
@@ -64,7 +76,10 @@ def main(args):
             except (OSError, subprocess.CalledProcessError):
                 state = Path.cwd() / "target" / "skyforge"
             env["SKYFORGE_SEMANTIC_DIR"] = str(state / "semantic")
-        if args[0] == "cargo":
+        if args[0] == "native":
+            env["SKYFORGE_NATIVE_SCHEDULE"] = "1"
+            cmd = [cargo, *args[1:]]
+        elif args[0] == "cargo":
             cmd = [cargo, *args[1:]]
         else:
             cmd = [wrapper, "skyforge", *args]

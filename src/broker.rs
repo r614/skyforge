@@ -58,7 +58,7 @@ use windows::launch;
 #[cfg(not(windows))]
 fn launch() -> io::Result<()> {
     use std::process::{Command, Stdio};
-    let mut command = Command::new(env::current_exe()?);
+    let mut command = Command::new(crate::runtime::wrapper()?);
     command
         .arg("--skyforge-broker")
         .stdin(Stdio::null())

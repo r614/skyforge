@@ -3,5 +3,12 @@
 version = 4
 
 [[package]]
+name = "cargo-skyforge"
+version = "0.2.0"
+
+[[package]]
 name = "skyforge-rustc"
 version = "0.1.0"
+dependencies = [
+ "cargo-skyforge",
+]
