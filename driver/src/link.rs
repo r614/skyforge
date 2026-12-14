@@ -15,8 +15,18 @@ use std::{env, fs, path::Path, time::SystemTime};
 
 const ARGS: [&str; 2] = ["/OPT:NOREF,NOICF", "/INCREMENTAL"];
 
+#[cfg(all(windows, target_env = "msvc", target_arch = "x86_64"))]
+#[path = "link_runtime.rs"]
+mod runtime;
+
 pub fn configure(config: &mut Config, trace: bool) -> bool {
-    let opts = &mut config.opts;
+    #[cfg(all(windows, target_env = "msvc", target_arch = "x86_64"))]
+    if config.opts.test
+        && env::var_os("SKYFORGE_TEST_RUNTIME").as_deref() == Some("1".as_ref())
+        && eligible(config)
+    {
+        runtime::configure(config, trace);
+    }
     // With NOREF the test image can grow several-fold. Paying for its first
     // launch after every edit can cost more than an incremental link saves.
     // Decide before modifying the linker args or creating any aliases.
@@ -24,7 +34,7 @@ pub fn configure(config: &mut Config, trace: bool) -> bool {
         .as_deref()
         .and_then(|v| v.to_str())
     {
-        Some("1") if opts.test => {
+        Some("1") if config.opts.test => {
             if trace {
                 eprintln!("skyforge: msvc compact_test=1");
             }
@@ -33,38 +43,42 @@ pub fn configure(config: &mut Config, trace: bool) -> bool {
         Some("1" | "force") => {}
         _ => return false,
     }
-    if !cfg!(all(windows, target_env = "msvc"))
-        || opts.target_triple.to_string() != "x86_64-pc-windows-msvc"
-        || opts.incremental.is_none()
-        || !(opts.test || opts.crate_types.as_slice() == [CrateType::Executable])
-        || !opts.output_types.contains_key(&OutputType::Exe)
-        || opts.output_types.contains_key(&OutputType::Object)
-        || opts.cg.save_temps
-        || opts.cg.linker_plugin_lto.enabled()
-        || opts.cg.linker_features != Default::default()
-        || opts.unstable_opts.link_only
-        || opts.unstable_opts.no_link
-        || opts.unstable_opts.temps_dir.is_some()
-        || opts.unstable_opts.export_executable_symbols
-        || !opts.unstable_opts.sanitizer.is_empty()
-        || opts.cg.linker.is_some()
-        || opts.cg.linker_flavor.is_some()
-        || !opts.cg.link_args.iter().all(|arg| {
-            matches!(arg.as_str(), "/MANIFEST:EMBED" | "/WX") || arg.starts_with("/MANIFESTINPUT:")
-        })
-        || !opts.unstable_opts.pre_link_args.is_empty()
-        || env::var_os("LINK").is_some()
-        || env::var_os("_LINK_").is_some()
-    {
+    if !eligible(config) {
         return false;
     }
     // LINK ignores /INCREMENTAL with rustc's normal /OPT:REF or ICF.
     // Only this explicit development opt-in changes dead-code elimination.
-    opts.cg.link_args.extend(ARGS.map(str::to_owned));
+    config.opts.cg.link_args.extend(ARGS.map(str::to_owned));
     if trace {
-        opts.cg.link_args.push("/VERBOSE:INCR".into());
+        config.opts.cg.link_args.push("/VERBOSE:INCR".into());
     }
     true
+}
+
+fn eligible(config: &Config) -> bool {
+    let opts = &config.opts;
+    cfg!(all(windows, target_env = "msvc"))
+        && opts.target_triple.to_string() == "x86_64-pc-windows-msvc"
+        && opts.incremental.is_some()
+        && (opts.test || opts.crate_types.as_slice() == [CrateType::Executable])
+        && opts.output_types.contains_key(&OutputType::Exe)
+        && !opts.output_types.contains_key(&OutputType::Object)
+        && !opts.cg.save_temps
+        && !opts.cg.linker_plugin_lto.enabled()
+        && opts.cg.linker_features == Default::default()
+        && !opts.unstable_opts.link_only
+        && !opts.unstable_opts.no_link
+        && opts.unstable_opts.temps_dir.is_none()
+        && !opts.unstable_opts.export_executable_symbols
+        && opts.unstable_opts.sanitizer.is_empty()
+        && opts.cg.linker.is_none()
+        && opts.cg.linker_flavor.is_none()
+        && opts.cg.link_args.iter().all(|arg| {
+            matches!(arg.as_str(), "/MANIFEST:EMBED" | "/WX") || arg.starts_with("/MANIFESTINPUT:")
+        })
+        && opts.unstable_opts.pre_link_args.is_empty()
+        && env::var_os("LINK").is_none()
+        && env::var_os("_LINK_").is_none()
 }
 
 // Mirror rustc_codegen_ssa::back::{metadata::create_object_file,
@@ -205,6 +219,14 @@ pub fn prepare(
     }
     #[cfg(all(windows, target_env = "msvc"))]
     stabilize_symbols(&mut modules, info);
+    #[cfg(all(windows, target_env = "msvc", target_arch = "x86_64"))]
+    if sess.opts.test
+        && env::var_os("SKYFORGE_TEST_RUNTIME").as_deref() == Some("1".as_ref())
+        && runtime::import::stabilize(sess, &modules, info).is_some()
+        && trace
+    {
+        eprintln!("skyforge: msvc stable_import=1");
+    }
     if trace {
         eprintln!("skyforge: msvc stable_objects={linked}");
     }

@@ -83,3 +83,31 @@ The partitioner adds at most four units within rustc's codegen-unit budget. It f
 The linker path uses fresh hard-link aliases without rustc's per-invocation suffix. If a name is occupied, the timestamp appears coarse or future-dated, or a link fails, the compiler keeps its original input. The driver emits the pinned compiler's x64 COFF undefined-symbol list at a stable path using the toolchain's object writer. Native LINK owns the private executable, PDB and ILK and decides when to relink everything. Use a filesystem with reliable timestamps. This trusts native linker timestamp checks and does not authenticate files. External linker overrides, most custom arguments, explicit object output and saved temporaries bypass this path. The Windows manifest switches used by ripgrep and `/WX` are allowed.
 
 With `SKYFORGE_TRACE=1`, `compact_test=1` records the test bypass. `isolated` and `retained` count placement decisions. `stable_objects` counts paths prepared for LINK. None proves reuse. Run `python tools/rustc.py codegen` to hold old object file identities across alternating edits, execute each new binary, exercise ABI changes and compilation failure, and capture English LINK diagnostics on Windows. An explicit full-link fallback overrides a changed-module report. A missing message is inconclusive.
+
+## Reusable Windows test runtime
+
+For incremental x64 Windows MSVC tests, `SKYFORGE_TEST_RUNTIME=1` moves the matching Rust standard library and test harness into a prelinked DLL. Each edit still builds the project's executable. Cargo launches a fresh process with the usual test arguments, environment and working directory every time. There is no test result cache.
+
+Run the setup commands in Skyforge. The stable `session-setup` command also prepares the runtime on supported hosts.
+
+```powershell
+python tools/rustc.py --stable setup
+python tools/link_runtime.py --driver target/stable/release/skyforge-rustc.exe
+```
+
+Use a dedicated development target in the project.
+
+```powershell
+$env:CARGO_INCREMENTAL = "1"
+$env:CARGO_TARGET_DIR = "$PWD/target/sf-runtime"
+$env:SKYFORGE_TEST_RUNTIME = "1"
+& C:/path/to/skyforge/tools/skyforge.ps1 -StableNative { cargo test --release }
+```
+
+[Setup](../tools/link_runtime.py) scopes private `libtest` access to a fixed helper crate. Keep the driver, its runtime directory and build outputs trusted. The [driver](../driver/src/link_runtime.rs) checks the compiler identity and SHA-256 manifest, then installs a private copy beside the executable. Cargo tracks that DLL and the two mode switches for participating harnesses. Removing the DLL or unsetting the runtime switch triggers a rebuild. Enabling the mode on an already fresh target may require a source edit.
+
+The driver starts with rustc's checked dependency plan. It selects the DLL only when its dependencies match the static graph and the program uses the default allocator. Custom allocators, including those in dependencies, keep static linkage. Unsupported configurations and conflicting files bypass the split. Dynamic loading can change image layout, stack traces and startup cost. Validate releases with ordinary Cargo in a clean target.
+
+Keep the compact link for normal experiments. Adding `SKYFORGE_MSVC_INCREMENTAL=force` also asks LINK to update the executable. The [import hook](../driver/src/link_import.rs) gives the pinned standard library's single indirect `ProcessPrng` import a stable path. Different imports or a conflicting library retain rustc's own handling. With tracing enabled, `test_runtime shared=1` indicates the selected dependency plan and `stable_import=1` indicates the stable path. LINK can still choose a full link.
+
+Run `python tools/link_checks.py --driver target/stable/release/skyforge-rustc.exe --incremental` for alternating warm edits, native LINK diagnostics, allocator checks, failed and ignored tests, missing files and restoration of ordinary Cargo. The JSON lines report the executable size separately from the shared DLL. Wall time includes Cargo and test execution. The link timer covers the driver's backend link call.
