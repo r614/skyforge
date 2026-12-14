@@ -10,6 +10,7 @@ pub(super) mod import;
 use self::rustc_ast::expand::allocator::AllocatorKind;
 use self::rustc_crate_store::LinkagePreference;
 use self::sha2::{Digest, Sha256};
+use rustc_codegen_ssa::CrateInfo;
 use rustc_interface::interface::Config;
 use rustc_middle::{
     middle::dependency_format::{Dependencies, DependencyList, Linkage},
@@ -63,8 +64,8 @@ pub(super) fn configure(config: &mut Config, trace: bool) {
     if opts.externs.get(&name).is_some() {
         return;
     }
-    let paths = match prepare(&name, out) {
-        Ok(paths) => paths,
+    let rlib = match prepare(&name, out) {
+        Ok(rlib) => rlib,
         Err(error) => {
             if trace {
                 eprintln!("skyforge: test_runtime unavailable: {error}");
@@ -101,11 +102,13 @@ pub(super) fn configure(config: &mut Config, trace: bool) {
         .collect();
     // Externs alone are untracked. Isolate runtime-enabled incremental state.
     opts.cg.metadata.push(name.clone());
+    // Keep the DLL out of rustc's ordinary search over all dylibs. A project
+    // with a transitive Rust dylib may need the dynamic system std instead.
     externs.insert(
         name,
         ExternEntry {
             location: ExternLocation::ExactPaths(
-                paths.into_iter().map(CanonicalizedPath::new).collect(),
+                [CanonicalizedPath::new(rlib)].into_iter().collect(),
             ),
             is_private_dep: true,
             add_prelude: false,
@@ -173,9 +176,9 @@ fn split(tcx: TyCtxt<'_>, list: &DependencyList) -> Option<DependencyList> {
         return None;
     }
     let mut selected = list.clone();
-    let dll = tcx.used_crate_source(runtime).dylib.as_ref()?;
+    let rlib = tcx.used_crate_source(runtime).rlib.as_ref()?;
     let mut paths = tcx.sess.opts.externs.get(&name)?.files()?;
-    if !paths.any(|p| p.canonicalized() == dll || p.original() == dll)
+    if !paths.any(|p| p.canonicalized() == rlib || p.original() == rlib)
         || list.get(runtime) != Some(&Linkage::Static)
     {
         return None;
@@ -194,7 +197,32 @@ fn split(tcx: TyCtxt<'_>, list: &DependencyList) -> Option<DependencyList> {
     .then_some(selected)
 }
 
-fn prepare(name: &str, out: &Path) -> io::Result<[PathBuf; 2]> {
+// The helper's rlib and DLL are outputs of the same compiler invocation.
+// Only a successful split() assigns dynamic linkage to this rlib-only
+// input. Attach its verified sibling just before the backend builds LINK's
+// command line, leaving rustc's metadata and ordinary plans intact.
+pub(crate) fn attach(info: &mut CrateInfo) {
+    let Some(deps) = info.dependency_formats.get(&CrateType::Executable) else {
+        return;
+    };
+    let name = runtime_name();
+    for &n in &info.used_crates {
+        if deps.get(n) == Some(&Linkage::Dynamic) && info.crate_name[&n].as_str() == name {
+            let Some(source) = info.used_crate_source.get_mut(&n) else {
+                return;
+            };
+            if source.dylib.is_none() {
+                if let Some(rlib) = &source.rlib {
+                    let dll = rlib.with_file_name(format!("{name}.dll"));
+                    Arc::make_mut(source).dylib = Some(dll);
+                }
+            }
+            return;
+        }
+    }
+}
+
+fn prepare(name: &str, out: &Path) -> io::Result<PathBuf> {
     let dir = env::current_exe()?.with_file_name(name);
     let dll = dir.join(format!("{name}.dll"));
     let rlib = dir.join(format!("lib{name}.rlib"));
@@ -214,7 +242,7 @@ fn prepare(name: &str, out: &Path) -> io::Result<[PathBuf; 2]> {
             publish(&out.join(path.file_name().unwrap()), &data, Some(path))?;
         }
     }
-    Ok([rlib, dll])
+    Ok(rlib)
 }
 
 /// Private per-output copies let the executable run outside Cargo, avoid

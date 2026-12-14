@@ -305,6 +305,10 @@ impl CodegenBackend for Backend {
         let start = Instant::now();
         let slot = acquire_link(self.link.as_deref());
         let linking = Instant::now();
+        #[cfg(all(windows, target_env = "msvc", target_arch = "x86_64"))]
+        if sess.opts.test && env::var_os("SKYFORGE_TEST_RUNTIME").as_deref() == Some("1".as_ref()) {
+            link::runtime::attach(&mut info);
+        }
         let modules = if self.incremental_link {
             link::prepare(sess, modules, &mut info, self.trace)
         } else {

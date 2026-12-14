@@ -17,7 +17,7 @@ const ARGS: [&str; 2] = ["/OPT:NOREF,NOICF", "/INCREMENTAL"];
 
 #[cfg(all(windows, target_env = "msvc", target_arch = "x86_64"))]
 #[path = "link_runtime.rs"]
-mod runtime;
+pub(crate) mod runtime;
 
 pub fn configure(config: &mut Config, trace: bool) -> bool {
     #[cfg(all(windows, target_env = "msvc", target_arch = "x86_64"))]

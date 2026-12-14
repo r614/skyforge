@@ -81,7 +81,7 @@ def check(driver, toolchain, root, rounds, incremental):
     lock = (root / "Cargo.lock").read_bytes()
 
     def run(mode, target, trial, fail=False, fresh=False, allocator=False,
-            conflicting=False, raw=False):
+            conflicting=False, raw=False, dynamic=False):
         child = dict(env, CARGO_TARGET_DIR=str(target))
         runtime_requested = mode in ("split", "incremental")
         if runtime_requested:
@@ -106,7 +106,7 @@ def check(driver, toolchain, root, rounds, incremental):
         if (not re.search(r"test result: ok\. [23] passed; 0 failed; 1 ignored", text)
                 or (root / "Cargo.lock").read_bytes() != lock):
             raise RuntimeError(text)
-        if not fresh and runtime_requested:
+        if not fresh and runtime_requested and not dynamic:
             marker = ("test_runtime unavailable" if conflicting else
                       f"test_runtime shared={int(not allocator)}")
             if marker not in text:
@@ -114,7 +114,7 @@ def check(driver, toolchain, root, rounds, incremental):
         exe, = target.rglob("split-*.exe")
         dll = exe.with_name(runtime.name + ".dll")
         imports_runtime = dll.name.encode() in exe.read_bytes()
-        if imports_runtime != (runtime_requested and not allocator and not conflicting):
+        if imports_runtime != (runtime_requested and not allocator and not conflicting and not dynamic):
             raise RuntimeError(f"unexpected test runtime imports in {exe}\n{text}")
         result = dict(mode=mode, trial=trial, image_bytes=exe.stat().st_size,
                       runtime_bytes=dll.stat().st_size if imports_runtime else 0,
@@ -194,6 +194,25 @@ def check(driver, toolchain, root, rounds, incremental):
     run("split", target, "conflicting DLL", conflicting=True)
     if dll.read_bytes() != b"unexpected data":
         raise RuntimeError("overwrote a conflicting DLL")
+
+    # A dylib-only dependency forces rustc to retry with dynamic linkage.
+    # The split helper must not compete with that dependency's copy of std.
+    dependency = root / "alloc_probe/Cargo.toml"
+    package = dependency.read_text(encoding="ascii")
+    dependency.write_text(package + '[lib]\ncrate-type=["dylib"]\n', encoding="ascii")
+    edit("direct", "\n#[test] fn dynamic() { alloc_probe::verify(); }")
+    run("split", root / "direct", "direct dylib", dynamic=True)
+    (root / "leaf/src").mkdir(parents=True)
+    (root / "leaf/Cargo.toml").write_text(
+        '[package]\nname="leaf"\nversion="0.0.1"\nedition="2021"\n[lib]\ncrate-type=["dylib"]\n',
+        encoding="ascii")
+    (root / "leaf/src/lib.rs").write_text("pub fn value() -> u32 { 47 }", encoding="ascii")
+    dependency.write_text(package + '[dependencies]\nleaf={path="../leaf"}\n', encoding="ascii")
+    aux.write_text("pub fn verify() { assert_eq!(leaf::value(), 47); }", encoding="ascii")
+    subprocess.run([cargo, "generate-lockfile", "--offline"], cwd=root, env=env, check=True)
+    lock = (root / "Cargo.lock").read_bytes()
+    edit("transitive", "\n#[test] fn dynamic() { alloc_probe::verify(); }")
+    run("split", root / "transitive", "transitive dylib", dynamic=True)
     print(json.dumps(dict(invalidation="ok")), flush=True)
 
 
