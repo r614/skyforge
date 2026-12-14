@@ -1,0 +1,136 @@
+diff --git a/src/bin/cargo/commands/test.rs b/src/bin/cargo/commands/test.rs
+index 2798ada..1f7279c 100644
+--- a/src/bin/cargo/commands/test.rs
++++ b/src/bin/cargo/commands/test.rs
+@@ -3,6 +3,7 @@ use cargo::ops;
+ 
+ pub fn cli() -> Command {
+     subcommand("test")
++        .arg(flag("skyforge-session", "Repeat tests with a validated graph").hide(true))
+         // Subcommand aliases are handled in `aliased_command()`.
+         // .alias("t")
+         .about("Execute all unit and integration tests and build examples of a local package")
+diff --git a/src/bin/cargo/main.rs b/src/bin/cargo/main.rs
+index 77dd77c..dfe519f 100644
+--- a/src/bin/cargo/main.rs
++++ b/src/bin/cargo/main.rs
+@@ -17,6 +17,26 @@ use crate::command_prelude::*;
+ fn main() {
+     let _guard = setup_logger();
+ 
++    // A foreground session is bound to one invocation and one checkout.
++    // Recreate GlobalContext and the entire workspace when graph inputs change.
++    if env::args_os().nth(1).as_deref() == Some(OsStr::new("test"))
++        && env::args_os().nth(2).as_deref() == Some(OsStr::new("--skyforge-session"))
++    {
++        let _token = cargo::util::job::setup();
++        loop {
++            cargo::skyforge::begin();
++            let mut ctx = GlobalContext::default().unwrap_or_else(|e| {
++                cargo::exit_with_error(e.into(), &mut Shell::new())
++            });
++            if let Err(e) = cli::main(&mut ctx) {
++                cargo::exit_with_error(e, &mut *ctx.shell());
++            }
++            if !cargo::skyforge::restart() {
++                return;
++            }
++        }
++    }
++
+     let mut gctx = match GlobalContext::default() {
+         Ok(gctx) => gctx,
+         Err(e) => {
+diff --git a/src/context/mod.rs b/src/context/mod.rs
+index 146bf1d..3b0f6d7 100644
+--- a/src/context/mod.rs
++++ b/src/context/mod.rs
+@@ -2045,7 +2045,7 @@ impl GlobalContext {
+     }
+ 
+     pub fn invocation_instant(&self) -> Instant {
+-        self.invocation_instant
++        crate::skyforge::since().unwrap_or(self.invocation_instant)
+     }
+ 
+     /// Returns the wall-clock time of this cargo invocation.
+diff --git a/src/lib.rs b/src/lib.rs
+index 7d5a874..ffd24a2 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -168,6 +168,9 @@ pub mod diagnostics;
+ pub mod ops;
+ pub mod resolver;
+ pub mod sources;
++#[doc(hidden)]
++#[path = "../../../patches/cargo/stable/mod.rs"]
++pub mod skyforge;
+ pub mod util;
+ mod version;
+ pub mod workspace;
+diff --git a/src/ops/cargo_test.rs b/src/ops/cargo_test.rs
+index ec9f716..8d221d9 100644
+--- a/src/ops/cargo_test.rs
++++ b/src/ops/cargo_test.rs
+@@ -65,8 +65,21 @@ impl UnitTestError {
+ /// On error, the returned [`CliError`] will have the appropriate process exit
+ /// code that Cargo should use.
+ pub fn run_tests(ws: &Workspace<'_>, options: &TestOptions, test_args: &[&str]) -> CliResult {
+-    let compilation = compile_tests(ws, options)?;
++    if crate::skyforge::enabled() {
++        return crate::skyforge::run(ws, &options.compile_opts, |mut compilation| {
++            compilation.tests.sort_by_key(|u| u.unit.clone());
++            run_compiled_tests(ws, options, test_args, compilation)
++        });
++    }
++    run_compiled_tests(ws, options, test_args, compile_tests(ws, options)?)
++}
+ 
++fn run_compiled_tests(
++    ws: &Workspace<'_>,
++    options: &TestOptions,
++    test_args: &[&str],
++    compilation: Compilation<'_>,
++) -> CliResult {
+     if options.no_run {
+         if !options.compile_opts.build_config.emit_json() {
+             display_no_run_information(ws, test_args, &compilation, "unittests")?;
+diff --git a/src/ops/lockfile.rs b/src/ops/lockfile.rs
+index 6a27714..3bad0e0 100644
+--- a/src/ops/lockfile.rs
++++ b/src/ops/lockfile.rs
+@@ -24,6 +24,7 @@ pub fn load_pkg_lockfile(ws: &Workspace<'_>) -> CargoResult<Option<Resolve>> {
+     f.read_to_string(&mut s)
+         .with_context(|| format!("failed to read file: {}", f.path().display()))?;
+ 
++    crate::skyforge::validation::lockfile(f.path(), &s);
+     let resolve = (|| -> CargoResult<Option<Resolve>> {
+         let v: TomlLockfile = toml::from_str(&s)?;
+         Ok(Some(into_resolve(v, &s, ws)?))
+diff --git a/src/sources/registry/index/cache.rs b/src/sources/registry/index/cache.rs
+index dcadd4b..1fe1da2 100644
+--- a/src/sources/registry/index/cache.rs
++++ b/src/sources/registry/index/cache.rs
+@@ -247,7 +247,9 @@ impl<'gctx> CacheManager<'gctx> {
+     /// Gets the cache associated with the key.
+     pub fn get(&self, key: &str) -> Option<Vec<u8>> {
+         let cache_path = &self.cache_path(key);
+-        match fs::read(cache_path) {
++        let read = fs::read(cache_path);
++        crate::skyforge::validation::index(cache_path, &read);
++        match read {
+             Ok(contents) => Some(contents),
+             Err(e) => {
+                 tracing::debug!(?cache_path, "cache missing: {e}");
+diff --git a/src/workspace/parser/mod.rs b/src/workspace/parser/mod.rs
+index 5f59a7f..d2bb50b 100644
+--- a/src/workspace/parser/mod.rs
++++ b/src/workspace/parser/mod.rs
+@@ -78,6 +78,7 @@ pub fn read_manifest(
+     let original_toml = deserialize_toml(&document)
+         .map_err(|e| emit_toml_diagnostic(e.into(), &contents, path, gctx))?;
+ 
++    crate::skyforge::validation::manifest(path, source_id, &contents, &original_toml);
+     let document = make_document_owned(document);
+ 
+     let mut manifest = (|| {

@@ -1,0 +1,179 @@
+//! Foreground test sessions for one immutable command and environment.
+//! Keep Cargo's graph. Every request gets a new BuildRunner, lock acquisition,
+//! fingerprint walk, build script evaluation, and test process.
+use crate::compiler::{BuildRunner, Compilation, Executor, UnitInterner};
+use crate::context::WarningHandling;
+use crate::ops::{self, CompileOptions};
+use crate::util::cache_lock::CacheLockMode;
+use crate::util::errors::CliResult;
+use crate::workspace::Workspace;
+use anyhow::{Context, Result, ensure};
+use std::cell::{Cell, RefCell};
+use std::io::{self, BufRead, IsTerminal, Write};
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
+
+mod executor;
+pub mod validation;
+
+thread_local! {
+    static START: RefCell<Option<Result<validation::Start>>> = const { RefCell::new(None) };
+    static AGAIN: Cell<bool> = const { Cell::new(false) };
+    static SINCE: Cell<Option<Instant>> = const { Cell::new(None) };
+    static CYCLE: Cell<u64> = const { Cell::new(0) };
+}
+
+pub fn begin() {
+    SINCE.set(Some(Instant::now()));
+    START.replace(Some(validation::Start::capture()));
+}
+
+pub fn restart() -> bool {
+    AGAIN.replace(false)
+}
+
+pub(crate) fn enabled() -> bool {
+    START.with_borrow(Option::is_some)
+}
+
+pub(crate) fn since() -> Option<Instant> {
+    SINCE.get()
+}
+
+fn next(timeout: Duration) -> Result<bool> {
+    use mpsc::RecvTimeoutError;
+    // Read only between invocations, while Cargo holds no target/cache lock.
+    // A blocked read on timeout dies with this foreground process.
+    let (tx, rx) = mpsc::sync_channel(1);
+    if io::stdin().is_terminal() {
+        eprintln!(
+            "Press Enter to test again or q to exit ({}s idle).",
+            timeout.as_secs()
+        );
+    }
+    std::thread::Builder::new()
+        .name("skyforge-input".into())
+        .spawn(move || {
+            let mut line = String::new();
+            let read = io::stdin().lock().read_line(&mut line).map(|n| (n, line));
+            let _ = tx.send(read);
+        })?;
+    match rx.recv_timeout(timeout) {
+        Ok(Ok((0, _))) | Err(RecvTimeoutError::Timeout) => Ok(false),
+        Ok(Ok((_, line))) => match line.trim() {
+            "" => Ok(true),
+            "q" => Ok(false),
+            _ => anyhow::bail!("expected Enter or q"),
+        },
+        Ok(Err(e)) => Err(e.into()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub(crate) fn run<'gctx>(
+    ws: &Workspace<'gctx>,
+    options: &CompileOptions,
+    test: impl Fn(Compilation<'gctx>) -> CliResult,
+) -> CliResult {
+    let gctx = ws.gctx();
+    if gctx.get_env_os("SKYFORGE_SESSION_DRIVER").is_some() && gctx.build_config()?.rustc.is_some()
+    {
+        return Err(anyhow::anyhow!(
+            "this project selects its own compiler; use ordinary Cargo or skyforge test"
+        )
+        .into());
+    }
+    let timeout = gctx
+        .get_env("SKYFORGE_SESSION_IDLE")
+        .ok()
+        .map(|n| n.parse::<u64>())
+        .transpose()
+        .context("invalid SKYFORGE_SESSION_IDLE")?
+        .unwrap_or(10);
+    if !(1..=3600).contains(&timeout) {
+        return Err(anyhow::anyhow!("SKYFORGE_SESSION_IDLE must be 1..=3600 seconds").into());
+    }
+    let trace = gctx.get_env_os("SKYFORGE_SESSION_TRACE") == Some("1".as_ref());
+    let start = START.take().expect("session initialized");
+    let interner = UnitInterner::new();
+    let mut diagnostics = Some(crate::diagnostics::passes::emit_parse_diagnostics(
+        ws,
+        crate::diagnostics::rules::PARSE_PASS_RULES,
+    )?);
+    let bcx = ops::create_bcx(ws, options, &interner, None)?;
+    let guard = start.and_then(|start| {
+        ensure!(
+            gctx.offline_flag().is_some() && gctx.locked_flag().is_some(),
+            "graph reuse needs --frozen or --offline --locked"
+        );
+        start.finish(&bcx)
+    });
+    if let Err(err) = &guard {
+        eprintln!("skyforge: rebuilding graph on each request ({err:#})");
+    }
+    crate::workspace::gc::auto_gc(gctx);
+    let pool = Arc::new(executor::Pool::new(&bcx, trace)?);
+    let exec: Arc<dyn Executor> = pool.clone();
+    let mut server = None;
+    let mut reuse = false;
+    loop {
+        let cycle = CYCLE.get() + 1;
+        let begin = since().unwrap();
+        let cache = gctx.acquire_package_cache_lock(CacheLockMode::Shared)?;
+        if reuse {
+            if let Err(reason) = guard.as_ref().unwrap().check() {
+                if trace {
+                    eprintln!("skyforge: graph invalidated ({reason:#})");
+                }
+                AGAIN.set(true);
+                return Ok(());
+            }
+        }
+        let ready = begin.elapsed();
+        let parsed = match diagnostics.take() {
+            Some(first) => first,
+            None => crate::diagnostics::passes::emit_parse_diagnostics(
+                ws,
+                crate::diagnostics::rules::PARSE_PASS_RULES,
+            )?,
+        };
+        let mut runner = BuildRunner::new(&bcx)?;
+        // The jobserver belongs to the session. A reused compiler must use
+        // precisely the same token pool as new jobs from the current queue.
+        runner.jobserver = server
+            .get_or_insert_with(|| runner.jobserver.clone())
+            .clone();
+        let compilation = runner.compile(&exec)?;
+        drop(cache);
+        if gctx.warning_handling()? == WarningHandling::Deny
+            && compilation.lint_warning_count + parsed.lint_warning_count > 0
+        {
+            return Err(anyhow::anyhow!("warnings are denied by build.warnings").into());
+        }
+        let built = begin.elapsed();
+        test(compilation)?;
+        CYCLE.set(cycle);
+        io::stdout().flush().context("flushing test output")?;
+        if trace {
+            let (spawns, hits, fallback) = pool.counts();
+            eprintln!(
+                "skyforge: session cycle={cycle} graph_hit={} units={} prepare_us={} build_us={} test_us={} spawned={spawns} reused={hits} fallback={fallback}",
+                u8::from(reuse),
+                bcx.unit_graph.len(),
+                ready.as_micros(),
+                (built - ready).as_micros(),
+                (begin.elapsed() - built).as_micros()
+            );
+        }
+        eprintln!("skyforge: ready cycle={cycle}");
+        if !next(Duration::from_secs(timeout))? {
+            return Ok(());
+        }
+        SINCE.set(Some(Instant::now()));
+        if guard.is_err() {
+            AGAIN.set(true);
+            return Ok(());
+        }
+        reuse = true;
+    }
+}
