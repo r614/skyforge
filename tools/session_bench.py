@@ -130,16 +130,28 @@ class Meter:
                 self.profiler.reset()
                 self.sample()
                 self.profiler.initial = False
+                self.host_start = self.profiler.psutil.cpu_times()
             self.stop = threading.Event()
             self.start_usage = self.totals()
             self.peak = [0, 0]
+            self.sample_count = 0
+            self.last_sample_ns = perf_counter_ns()
+            self.longest_gap_ns = 0
             self.thread = threading.Thread(target=self.sample_loop, daemon=True)
             self.thread.start()
 
+    def record_sample(self):
+        current = self.sample()
+        now = perf_counter_ns()
+        self.longest_gap_ns = max(self.longest_gap_ns, now - self.last_sample_ns)
+        self.last_sample_ns = now
+        self.sample_count += 1
+        self.peak = list(map(max, self.peak, current))
+        return current
+
     def sample_loop(self):
         while True:
-            current = self.sample()
-            self.peak = list(map(max, self.peak, current))
+            self.record_sample()
             if self.stop.wait(0.008):
                 return
 
@@ -151,16 +163,23 @@ class Meter:
         self.stop.set()
         self.thread.join()
         after = self.totals()
-        private, ws = self.sample()
-        for name in ["tree_cpu_us", "read_bytes", "write_bytes"]:
+        private, ws = self.record_sample()
+        for name in ["tree_cpu_us", "user_cpu_us", "kernel_cpu_us", "read_bytes", "write_bytes"]:
             after[name] -= self.start_usage[name]
         if self.profiler is not None:
+            # Host counters include the build, other active programs and the OS.
+            # Do not attribute an unrelated delay or CPU usage to the compiler.
+            host = self.profiler.psutil.cpu_times()
+            after["host_busy_us"] = round(1e6 * ((host.user - self.host_start.user)
+                                                 + (host.system - self.host_start.system)))
+            after["host_idle_us"] = round(1e6 * (host.idle - self.host_start.idle))
             after["observed_cpu_us"] = self.profiler.finish()
             after["observed_processes"] = self.profiler.process_counts
             after["observed_io_bytes"] = self.profiler.io_bytes
             after["process_spans_us"] = self.profiler.spans
-        return dict(after, sampled_peak_private_bytes=max(private, self.peak[0]),
-                    sampled_peak_ws_bytes=max(ws, self.peak[1]),
+        return dict(after, memory_samples=self.sample_count,
+                    max_sample_gap_us=self.longest_gap_ns // 1000,
+                    sampled_peak_private_bytes=self.peak[0], sampled_peak_ws_bytes=self.peak[1],
                     retained_private_bytes=private, retained_ws_bytes=ws)
 
 

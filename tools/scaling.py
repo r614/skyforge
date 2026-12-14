@@ -28,13 +28,15 @@ def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def environment(root):
+def environment(root, host_opt_level=None):
     env = {k: v for k, v in benchmark.environment(STABLE).items()
            if not k.startswith("SCCACHE") and k != "RUST_LOG"}
     home = root / "home"
     if any((home / name).exists() for name in ("config", "config.toml")):
         raise RuntimeError("expected an isolated Cargo home")
     env.update(CARGO_HOME=str(home), CARGO_BUILD_INCREMENTAL="true")
+    if host_opt_level is not None:
+        env["CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_OPT_LEVEL"] = str(host_opt_level)
     return env
 
 
@@ -132,7 +134,7 @@ def verify(tree, env, path, full=False):
 
 
 def prime(args):
-    env = environment(args.root)
+    env = environment(args.root, args.host_opt_level)
     _, project, original, trees = load(args.root, env)
     if not 0 <= args.start < args.count <= len(trees):
         raise ValueError("expected 0 <= start < count <= number of worktrees")
@@ -192,7 +194,8 @@ def wave(trees, invoke, meter):
 def object_files(tree, env):
     # Limit this diagnostic to a single incremental unit and completed sessions.
     root = tree / env["CARGO_TARGET_DIR"]
-    folders = [p for p in root.glob("skyforge-session*/*/release/incremental/cargo-*/s-*")
+    prefix = "skyforge-session*/*/" if root.name == TARGETS["session"] else ""
+    folders = [p for p in root.glob(prefix + "release/incremental/cargo-*/s-*")
                if p.is_dir() and not p.name.endswith("-working")]
     if len(folders) != 1:
         raise RuntimeError(f"expected one finalized Cargo session in {root}, saw {len(folders)}")
@@ -202,7 +205,7 @@ def object_files(tree, env):
     return paths
 
 
-def diagnostics(out, tree, env, held):
+def diagnostics(out, tree, env, held, *, compiler_trace):
     events = {}
     passes = {}
     for line in out.splitlines():
@@ -212,7 +215,7 @@ def diagnostics(out, tree, env, held):
         elif line.startswith("time: {"):
             data = json.loads(line[6:])
             passes[data["pass"]] = data["time"]
-    if "through_expansion_us" not in events or "green_cgus" not in events:
+    if compiler_trace and ("through_expansion_us" not in events or "green_cgus" not in events):
         raise RuntimeError(f"incomplete rustc trace at {tree}\n{out[-1500:]}")
     if held:
         current = object_files(tree, env)
@@ -259,16 +262,18 @@ def worker(cfg):
                 before = snapshot()
             with ExitStack() as links:
                 held = {}
-                if trace and case == "edit" and cfg["project"] == "cargo":
+                if cfg["diagnose"] and case == "edit" and cfg["project"] == "cargo":
                     for tree in trees:
                         held[tree] = Path(links.enter_context(tempfile.TemporaryDirectory(
                             dir=tree / "target", prefix="sf-observe-")))
                         for path in object_files(tree, env):
                             os.link(path, held[tree] / path.name)
                 usage, outputs = wave(trees, invoke, meter)
-                if trace and case != "unchanged":
-                    usage["diagnostics"] = [diagnostics(out, t, env, held.get(t))
-                                            for t, out in zip(trees, outputs)]
+                if held or (trace and case != "unchanged"):
+                    usage["diagnostics"] = [
+                        diagnostics(out, t, env, held.get(t), compiler_trace=trace)
+                        for t, out in zip(trees, outputs)
+                    ]
             if snapshot:
                 delta = {k: v - before[k] for k, v in snapshot().items()}
                 errors = ("cache_errors", "cache_read_errors", "cache_write_errors")
@@ -313,7 +318,7 @@ def worker(cfg):
 
 
 def run(args):
-    env = environment(args.root)
+    env = environment(args.root, args.host_opt_level)
     info, project, original, trees = load(args.root, env)
     trees = trees[:args.count]
     if (len(trees) != args.count or args.count < 1 or args.rounds < 1 or args.first_edit < 1
@@ -324,8 +329,10 @@ def run(args):
             raise ValueError("CPU attribution requires Windows")
         import psutil
     options = {}
-    if args.diagnose:
+    if args.diagnose and "session" in args.modes:
         options.update(SKYFORGE_TRACE="1", SKYFORGE_TIME_PASSES="1")
+    elif args.diagnose and info["project"] != "cargo":
+        raise ValueError("object identity probes require the Cargo fixture")
     if args.self_profile:
         if not args.diagnose:
             raise ValueError("--self-profile requires --diagnose")
@@ -342,7 +349,7 @@ def run(args):
         raise ValueError("session options need session mode")
     data = dict(project=info["project"], revision=project.revision, lock_sha256=info["lock_sha256"],
                 modes=args.modes, agents=args.count, rounds=args.rounds, first_edit=args.first_edit,
-                session_options=options,
+                session_options=options, diagnostics=args.diagnose, host_opt_level=args.host_opt_level,
                 profile="incremental", command=command(project), cpu_profile=args.cpu_profile,
                 logical_cpus=os.cpu_count(), platform=platform.platform(), python=platform.python_version(),
                 git=benchmark.output(env, "git", "--version"),
@@ -400,22 +407,31 @@ def summaries(path):
     with path.open(encoding="utf-8-sig") as stream:
         info, *rows = map(json.loads, stream)
     count = info["agents"]
+    if (info["rounds"] < 1 or not 1 <= count <= 32 or not info["modes"]
+            or len(set(info["modes"])) != len(info["modes"])
+            or not set(info["modes"]).issubset(TARGETS)
+            or info["command"] != command(oss.PROJECTS[info["project"]])):
+        raise ValueError(f"invalid comparison header in {path}")
     expected = {(mode, trial, case) for mode in info["modes"]
                 for trial in range(info["rounds"] + 1)
                 for case in (("edit", "unchanged") if trial else ("open",))}
-    tests = set()
+    tests, oracles = set(), set()
     for row in rows:
         key = row["mode"], row["trial"], row["scenario"]
-        if (key not in expected or len(row["durations_us"]) != count
+        if (key not in expected or any(len(row[k]) != count for k in (
+                "durations_us", "start_offsets_us", "events_us", "image_bytes"))
+                or min(row["durations_us"]) <= 0 or max(row["durations_us"]) > row["wall_us"]
                 or row["edit"] != info["first_edit"] + row["trial"]
                 or row["full"] != (key[1:] == (info["rounds"], "unchanged"))):
             raise ValueError(f"unexpected record in {path}: {key}")
         expected.remove(key)
         if row["full"]:
             tests.add((row["tests_passed"], row["tests_sha256"]))
-        elif row["scenario"] != "unchanged" and row["tests_passed"] != 1:
-            raise ValueError("missing edit oracle")
-    if expected or len(tests) != 1:
+        elif row["scenario"] != "unchanged":
+            if row["tests_passed"] != 1:
+                raise ValueError("missing edit oracle")
+            oracles.add(row["tests_sha256"])
+    if expected or len(tests) != 1 or len(oracles) != 1:
         raise ValueError(f"incomplete comparison or inconsistent tests in {path}")
     for case in ("open", "edit", "unchanged"):
         for mode in info["modes"]:
@@ -425,6 +441,7 @@ def summaries(path):
                      for p in (50, 95, 99)}
             for label, name, divisor in (
                     ("wall_s", "wall_us", 1e6), ("cpu_s", "tree_cpu_us", 1e6),
+                    ("user_cpu_s", "user_cpu_us", 1e6), ("kernel_cpu_s", "kernel_cpu_us", 1e6),
                     ("peak_private_gib", "sampled_peak_private_bytes", 2**30),
                     ("peak_working_set_gib", "sampled_peak_ws_bytes", 2**30),
                     ("retained_private_mib", "retained_private_bytes", 2**20),
@@ -475,6 +492,9 @@ def main():
     measure.add_argument("--frontend-jobs", type=int)
     measure.add_argument("--backend-jobs", type=int)
     measure.add_argument("--lld-jobs", type=int, help="use rust-lld at this thread budget")
+    for phase in (warm, measure):
+        phase.add_argument("--host-opt-level", type=int, choices=range(4),
+                           help="experimental Cargo build-override opt-level for all modes")
     report = commands.add_parser("summarize")
     report.add_argument("files", type=Path, nargs="+")
     args = parser.parse_args()
