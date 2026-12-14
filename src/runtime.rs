@@ -1,5 +1,5 @@
-//! Only the distribution build opts into a colocated compiler. Never search
-//! the project, PATH or a writable cache for a replacement toolchain.
+//! Only explicit sessions and the experimental distribution use a colocated
+//! compiler. Normal commands follow the project's Cargo and rustc.
 use crate::variable;
 use std::{
     env,
@@ -94,6 +94,102 @@ pub fn cargo(args: &[OsString]) -> io::Result<Command> {
         return Ok(command);
     }
     pinned(None)
+}
+
+// One foreground session fixes the invocation and environment. Do all
+// toolchain checks once, before Cargo loads the workspace or runs any code.
+pub fn session(args: &[OsString]) -> io::Result<Command> {
+    const REV: &str = "commit-hash: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf";
+    const CARGO_REV: &str = "commit-hash: 3acc79c0c841844675bc53a605922dbfc441e750";
+    if args.first().map(OsString::as_os_str) != Some(OsStr::new("test")) {
+        return Err(io::Error::other(
+            "use skyforge session test --frozen [arguments]",
+        ));
+    }
+    let exe = env::current_exe()?;
+    let fork = exe.with_file_name(binary("skyforge-cargo"));
+    let driver = exe.with_file_name(binary("skyforge-rustc"));
+    if !fork.is_file() || !driver.is_file() {
+        return Err(io::Error::other(
+            "use the prepared launcher from python tools/rustc.py --stable session-setup",
+        ));
+    }
+    if variable("RUSTC").is_some() || variable("CARGO_BUILD_RUSTC").is_some() {
+        return Err(io::Error::other(
+            "session requires the standard rustc; use skyforge test for compiler overrides",
+        ));
+    }
+    let switches = args.iter().skip(1).take_while(|s| *s != "--");
+    if switches
+        .into_iter()
+        .any(|a| a == "--target-dir" || a.to_string_lossy().starts_with("--target-dir="))
+    {
+        return Err(io::Error::other(
+            "sessions use a private target directory; omit --target-dir",
+        ));
+    }
+    let rustc = Command::new("rustc").arg("-vV").output()?;
+    let cargo = cargo(args)?.arg("-Vv").output()?;
+    if !rustc.status.success()
+        || !cargo.status.success()
+        || !String::from_utf8_lossy(&rustc.stdout)
+            .lines()
+            .any(|l| l == REV)
+        || !String::from_utf8_lossy(&cargo.stdout)
+            .lines()
+            .any(|l| l == CARGO_REV)
+    {
+        return Err(io::Error::other("session needs the selected Rust 1.100.1 toolchain; use skyforge test for other versions"));
+    }
+    let root = Command::new("rustc")
+        .args(["--print", "sysroot"])
+        .output()?;
+    let sysroot = PathBuf::from(
+        std::str::from_utf8(&root.stdout)
+            .map_err(io::Error::other)?
+            .trim_end(),
+    );
+    if !root.status.success() || !sysroot.is_absolute() {
+        return Err(io::Error::other("unable to locate selected sysroot"));
+    }
+    let mut cmd = Command::new(fork);
+    prepend(&mut cmd, "PATH", [sysroot.join("bin")])?;
+    #[cfg(target_os = "macos")]
+    prepend(&mut cmd, "DYLD_LIBRARY_PATH", [sysroot.join("lib")])?;
+    #[cfg(all(unix, not(target_os = "macos")))]
+    prepend(&mut cmd, "LD_LIBRARY_PATH", [sysroot.join("lib")])?;
+    let split = cfg!(all(windows, target_arch = "x86_64", target_env = "msvc"))
+        && variable("SKYFORGE_TEST_RUNTIME").is_none_or(|v| v == "1");
+    let target = variable("CARGO_TARGET_DIR")
+        .or_else(|| variable("CARGO_BUILD_TARGET_DIR"))
+        .map_or_else(|| PathBuf::from("target"), PathBuf::from)
+        .join(if split {
+            "skyforge-session-split"
+        } else {
+            "skyforge-session"
+        });
+    let target = env::current_dir()?.join(target);
+    cmd.args(["test", "--skyforge-session"])
+        .args(&args[1..])
+        .env_remove("RUSTC_BOOTSTRAP")
+        .env("RUSTC", driver)
+        .env("SKYFORGE_SESSION_DRIVER", "1")
+        .env("CARGO_TARGET_DIR", &target)
+        .env("CARGO_BUILD_BUILD_DIR", &target)
+        .env("SKYFORGE_TEST_RUNTIME", if split { "1" } else { "0" })
+        .env("SKYFORGE_BUILD", std::process::id().to_string());
+    for (key, value) in [
+        ("SKYFORGE_RUSTC_WORKERS", "2"),
+        ("SKYFORGE_NATIVE_SCHEDULE", "1"),
+    ] {
+        if variable(key).is_none() {
+            cmd.env(key, value);
+        }
+    }
+    if variable("CARGO_INCREMENTAL").is_none() && variable("CARGO_BUILD_INCREMENTAL").is_none() {
+        cmd.env("CARGO_INCREMENTAL", "1");
+    }
+    Ok(cmd)
 }
 
 // A child shell scopes activation to one terminal. Never edit a profile,

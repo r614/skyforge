@@ -16,7 +16,7 @@ def main(args):
     if stable:
         args = args[1:]
     if not args:
-        sys.exit("usage: python tools/rustc.py [--stable] build-driver | setup | native test | share test --release | cargo test | benchmark | oss PROJECT... | checkpoint | codegen | worker | startup")
+        sys.exit("usage: python tools/rustc.py [--stable] build-driver | setup | session-setup | session-bench PROJECT... | native test | share test --release | cargo test | benchmark | oss PROJECT... | checkpoint | codegen | worker | startup")
     env = os.environ.copy()
     env.pop("RUSTC_BOOTSTRAP", None)
     env["RUSTUP_TOOLCHAIN"] = pin
@@ -46,6 +46,19 @@ def main(args):
     if args == ["build-driver"]:
         print(driver)
         return 0
+    if args[0] in ("session-setup", "session-bench"):
+        if not stable:
+            sys.exit("session commands require --stable")
+        subprocess.run([sys.executable, ROOT / "tools/build_cargo.py", "--stable"],
+                       stdout=sys.stderr, check=True)
+        if sys.platform == "win32" and b"host: x86_64-pc-windows-msvc" in subprocess.check_output(
+                [compiler, "-vV"], env=env):
+            from link_runtime import prepare
+            prepare(driver, pin)
+        if args[0] == "session-setup":
+            print(wrapper.with_name("skyforge" + SUFFIX))
+            return 0
+        return subprocess.call([sys.executable, ROOT / "tools/session_bench.py", *args[1:]], env=env)
     if args == ["setup"]:
         # Treat these as installed binaries. The shell launchers never run
         # build commands, rustup or compiler probes behind the user's back.

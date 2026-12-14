@@ -148,6 +148,18 @@ def footprint(trees):
     return {"logical_bytes": logical, "unique_bytes": unique}
 
 
+def mark(marks, line, start):
+    text = line.strip()
+    if text.startswith(b"Compiling "):
+        marks.setdefault("compile", (perf_counter_ns() - start) // 1000)
+    elif text.startswith(b"Running "):
+        marks["run"] = (perf_counter_ns() - start) // 1000
+    elif text.startswith(b"running ") and text.endswith((b" tests", b" test")):
+        marks["harness"] = (perf_counter_ns() - start) // 1000
+    elif text.startswith(b"test result:"):
+        marks["result"] = (perf_counter_ns() - start) // 1000
+
+
 def timed_test(tree, env, cmd):
     """Time observed Cargo and libtest boundaries on a single merged stream."""
     marks = {}
@@ -156,15 +168,7 @@ def timed_test(tree, env, cmd):
     with subprocess.Popen(cmd, cwd=tree, env=env, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT) as child:
         for line in child.stdout:
-            text = line.strip()
-            if text.startswith(b"Compiling "):
-                marks.setdefault("compile", (perf_counter_ns() - start) // 1000)
-            elif text.startswith(b"Running "):
-                marks["run"] = (perf_counter_ns() - start) // 1000
-            elif text.startswith(b"running ") and text.endswith((b" tests", b" test")):
-                marks["harness"] = (perf_counter_ns() - start) // 1000
-            elif text.startswith(b"test result:"):
-                marks["result"] = (perf_counter_ns() - start) // 1000
+            mark(marks, line, start)
             lines.append(line)
         status = child.wait()
     elapsed = (perf_counter_ns() - start) // 1000
@@ -174,11 +178,13 @@ def timed_test(tree, env, cmd):
     return elapsed, output, marks
 
 
-def wave(binary, env, project, trees, original, label, edit, usage=None, *, launcher=None):
+def wave(binary, env, project, trees, original, label, edit, usage=None, *, launcher=None,
+         invoke=timed_test):
     tag = f"wave{edit}"
     mode = label["mode"]
     shared = mode == "share"
-    unchanged = mode in ("fresh", "list", "no-run") or mode.startswith("fresh-")
+    unchanged = (mode in ("fresh", "list", "no-run") or mode.startswith("fresh-")
+                 or label.get("scenario") in ("unchanged", "open"))
     marks = {}
     for i, tree in enumerate(trees):
         if unchanged:
@@ -206,7 +212,7 @@ def wave(binary, env, project, trees, original, label, edit, usage=None, *, laun
                 cmd.append("--list")
             if "threads-" in mode:
                 cmd.append("--test-threads=" + mode.rsplit("-", 1)[1])
-        duration, output, marks[tree] = timed_test(tree, child, cmd)
+        duration, output, marks[tree] = invoke(tree, child, cmd)
         if unchanged and "compile" in marks[tree]:
             raise RuntimeError(f"unexpected compilation during unchanged test in {tree}")
         if mode == "no-run":

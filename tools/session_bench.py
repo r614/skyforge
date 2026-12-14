@@ -1,0 +1,302 @@
+"""Paired, unrestricted warm Cargo vs fixed-command Skyforge sessions."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+from time import perf_counter_ns
+
+import oss
+import parallel
+from rustc import STABLE, SUFFIX
+
+BIN = oss.ROOT / "target/stable/release"
+CARGO = BIN / ("skyforge-cargo" + SUFFIX)
+DRIVER = BIN / ("skyforge-rustc" + SUFFIX)
+LAUNCHER = BIN / ("skyforge" + SUFFIX)
+DEFAULTS = ("cargo", "graph", "worker", "split", "scheduled")
+MODES = (*DEFAULTS, "link")
+
+
+def configure(mode, env, args):
+    if mode == "cargo":
+        return
+    env.update(SKYFORGE_SESSION_TRACE="1", SKYFORGE_SESSION_IDLE="600")
+    if mode == "graph":
+        return
+    env.update(RUSTC=str(DRIVER), SKYFORGE_RUSTC_WORKERS=str(args["workers"]))
+    if mode in ("split", "scheduled", "link"):
+        env["SKYFORGE_TEST_RUNTIME"] = "1"
+    if mode == "link":
+        env["SKYFORGE_MSVC_INCREMENTAL"] = "force"
+    if mode == "scheduled":
+        env.update(SKYFORGE_NATIVE_SCHEDULE="1", SKYFORGE_LINK_JOBS=str(args["links"]),
+                   SKYFORGE_PORT=str(args["port"]))
+
+
+class Session:
+    def __init__(self, mode):
+        self.mode = mode
+        self.child = None
+        self.cycle = 0
+        self.runtime = None
+        self.image = None
+
+    def run(self, tree, env, cmd):
+        self.cycle += 1
+        marker = f"skyforge: ready cycle={self.cycle}".encode()
+        lines = []
+        marks = {}
+        start = perf_counter_ns()
+        if not self.child:
+            env.pop("SKYFORGE_TRACE_TAG", None)
+            first = [CARGO, "test", "--skyforge-session", *cmd[2:]]
+            if self.mode == "scheduled":
+                # Time the actual user-facing entry point, including the
+                # once-per-session version checks and parent launch.
+                env.pop("RUSTC", None)
+                first = [LAUNCHER, "session", *cmd[1:]]
+            self.child = subprocess.Popen(first,
+                                          cwd=tree, env=env, stdin=subprocess.PIPE,
+                                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        else:
+            self.child.stdin.write(b"\n")
+            self.child.stdin.flush()
+        for line in self.child.stdout:
+            if line.strip() == marker:
+                break
+            oss.mark(marks, line, start)
+            lines.append(line)
+        else:
+            raise RuntimeError(f"session exited in {tree} ({self.child.wait()})\n"
+                               + b"".join(lines).decode("utf-8", errors="replace"))
+        elapsed = (perf_counter_ns() - start) // 1000
+        output = b"".join(lines).decode("utf-8", errors="replace")
+        events = [oss.counters(line) for line in output.splitlines()
+                  if line.startswith("skyforge: session cycle=")]
+        if len(events) != 1 or events[0].get("cycle") != self.cycle:
+            raise RuntimeError("ambiguous session counters\n" + output)
+        self.events = events[0]
+        if sys.platform == "win32":
+            launches = re.findall(r"^\s*Running .*\((.*\.exe)\)\s*$", output, re.M)
+            if len(launches) != 1:
+                raise RuntimeError(f"missing unambiguous test image in {output}")
+            self.image = tree / launches[0]
+        return elapsed, output, marks
+
+    def audit(self):
+        # This runs after both the wall and CPU timers, including on edits.
+        # Keep storage identity separate from compiler and graph hit counts.
+        if self.image is not None:
+            data = self.image.read_bytes()
+            self.events["image_bytes"] = len(data)
+            dlls = [p for p in self.image.parent.glob("sf_test_*.dll") if p.name.encode() in data]
+            self.events["runtime_imported"] = len(dlls)
+            if len(dlls) == 1:
+                info = dlls[0].stat()
+                identity = (info.st_dev, info.st_ino, info.st_mtime_ns)
+                self.events["runtime_same_file"] = identity == self.runtime
+                self.runtime = identity
+            else:
+                self.runtime = None
+
+    def close(self):
+        if self.child:
+            self.child.stdin.close()
+            tail = self.child.stdout.read()
+            if self.child.wait() or tail.strip():
+                raise RuntimeError(f"session shutdown failed: {tail!r}")
+            self.child.stdout.close()
+
+
+class Meter:
+    """Start one job for the lifetime of each arm after cold preparation."""
+    def __init__(self):
+        self.totals, self.sample = parallel.accounting(live=True)
+
+    def start(self):
+        if self.sample:
+            self.stop = threading.Event()
+            self.start_usage = self.totals()
+            self.peak = [0, 0]
+            self.thread = threading.Thread(target=self.sample_loop, daemon=True)
+            self.thread.start()
+
+    def sample_loop(self):
+        while True:
+            current = self.sample()
+            self.peak = list(map(max, self.peak, current))
+            if self.stop.wait(0.008):
+                return
+
+    def finish(self):
+        if not self.sample:
+            # RUSAGE_CHILDREN omits a still-running child. Do not report
+            # incomplete CPU/memory totals on platforms without a job.
+            return {}
+        self.stop.set()
+        self.thread.join()
+        after = self.totals()
+        private, ws = self.sample()
+        for name in ["tree_cpu_us", "read_bytes", "write_bytes"]:
+            after[name] -= self.start_usage[name]
+        return dict(after, sampled_peak_private_bytes=self.peak[0], sampled_peak_ws_bytes=self.peak[1],
+                    retained_private_bytes=private, retained_ws_bytes=ws)
+
+
+def worker():
+    args = json.loads(sys.stdin.readline())
+    name, mode = args["project"], args["mode"]
+    project = oss.PROJECTS[name]
+    trees = list(map(Path, args["trees"]))
+    original = (trees[0].parent / "base" / project.source).read_text(encoding="utf-8")
+    env = os.environ.copy()
+    configure(mode, env, args)
+    sessions = {tree: Session(mode) for tree in trees} if mode != "cargo" else {}
+    meter = Meter()
+
+    def invoke(tree, child, cmd):
+        if not sessions:
+            return oss.timed_test(tree, child, cmd)
+        return sessions[tree].run(tree, child, cmd)
+
+    def finish():
+        usage = meter.finish()
+        if sessions:
+            for session in sessions.values():
+                session.audit()
+            usage["session"] = [unit.events for unit in sessions.values()]
+        return usage
+
+    try:
+        for line in sys.stdin:
+            request = json.loads(line)
+            label = dict(project=name, mode=mode, agents=len(trees), trial=request["trial"],
+                         scenario=request["scenario"])
+            meter.start()
+            oss.wave(None, env, project, trees, original, label, request["edit"], finish, invoke=invoke)
+    finally:
+        for session in sessions.values():
+            session.close()
+
+
+def seed(env, args, tree):
+    child = env.copy()
+    mode, name = args["mode"], args["project"]
+    configure(mode, child, args)
+    # Run once in a disposable process so no cold build or rustc probe is
+    # charged to an arm's windows job peak. Keep the exact per-arm target.
+    label = dict(project=name, mode=mode, agents=1, trial=-3, scenario="seed")
+    project = oss.PROJECTS[name]
+    original = (tree.parent / "base" / project.source).read_text(encoding="utf-8")
+    def prepare(tree, env, cmd):
+        if mode == "scheduled":
+            target = str(Path(env["CARGO_TARGET_DIR"]) / "skyforge-session-split")
+            env.update(CARGO_TARGET_DIR=target, CARGO_BUILD_BUILD_DIR=target)
+        return oss.timed_test(tree, env, cmd)
+
+    oss.wave(None, child, project, [tree], original, label, "seed",
+             launcher=CARGO if mode != "cargo" else None, invoke=prepare)
+
+
+def run(root, name, env, args):
+    project = oss.PROJECTS[name]
+    count = args.agents * len(args.modes)
+    copies, _, sha = oss.prepare(root, name, project, env, count, copies=True)
+    with socket.socket() as service:
+        service.bind(("127.0.0.1", 0))
+        port = service.getsockname()[1]
+    configs = {}
+    for i, mode in enumerate(args.modes):
+        group = copies[1 + i * args.agents:1 + (i + 1) * args.agents]
+        configs[mode] = dict(project=name, mode=mode, trees=list(map(str, group)),
+                             port=port, workers=args.workers, links=args.links)
+    oss.emit(project=name, revision=project.revision, lock_sha256=sha, agents=args.agents,
+             modes=args.modes, rounds=args.rounds, platform=platform.platform(),
+             workers=args.workers, links=args.links, python=platform.python_version(),
+             rustc=oss.command(root, env, "rustc", "-vV").strip(),
+             cargo=oss.command(root, env, "cargo", "-Vv").strip(),
+             fork=oss.command(root, env, CARGO, "-V").strip(),
+             driver_sha256=hashlib.sha256(DRIVER.read_bytes()).hexdigest(),
+             fork_sha256=hashlib.sha256(CARGO.read_bytes()).hexdigest())
+    for config in configs.values():
+        for tree in config["trees"]:
+            seed(env, config, Path(tree))
+
+    arms = {}
+    manifest = None
+
+    def wave(mode, trial, scenario):
+        nonlocal manifest
+        arm = arms[mode]
+        arm.stdin.write(json.dumps(dict(scenario=scenario, trial=trial, edit=trial + 10)) + "\n")
+        arm.stdin.flush()
+        received = arm.stdout.readline()
+        if not received:
+            raise RuntimeError(f"{name} {mode} lost benchmark worker")
+        row = json.loads(received)
+        if manifest is None:
+            manifest = row["tests_sha256"]
+        if manifest != row["tests_sha256"]:
+            raise RuntimeError("test names or outcomes differ between trials or modes")
+        if scenario != "open" and mode != "cargo" and not all(e["graph_hit"] for e in row["session"]):
+            raise RuntimeError(f"expected reuse of the validated graph in {name} {mode}: {row}")
+        oss.emit(**row)
+
+    try:
+        for mode, config in configs.items():
+            arms[mode] = subprocess.Popen([sys.executable, __file__, "--worker"], env=env,
+                                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+            arms[mode].stdin.write(json.dumps(config) + "\n")
+            wave(mode, -2, "open")
+        for trial in range(-1, args.rounds):
+            order = args.modes if trial % 2 == 0 else args.modes[::-1]
+            for mode in order:
+                wave(mode, trial, "edit")
+            for mode in order[::-1]:
+                wave(mode, trial, "unchanged")
+    finally:
+        for arm in arms.values():
+            arm.stdin.close()
+        failures = [mode for mode, arm in arms.items() if arm.wait() != 0]
+        if failures and not sys.exc_info()[0]:
+            raise RuntimeError(f"benchmark worker failure: {failures}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("projects", nargs="+", choices=oss.PROJECTS)
+    parser.add_argument("--modes", nargs="+", choices=MODES, default=list(DEFAULTS))
+    parser.add_argument("--agents", type=int, default=3)
+    parser.add_argument("--workers", type=int, default=2)
+    parser.add_argument("--links", type=int, default=2)
+    parser.add_argument("--rounds", type=int, default=5)
+    args = parser.parse_args()
+    if not (1 <= args.agents <= 32 and 1 <= args.rounds <= 100 and 1 <= args.workers <= 8
+            and 1 <= args.links <= 256 and len(set(args.modes)) == len(args.modes)):
+        parser.error("invalid count or duplicate mode")
+    if sys.platform != "win32" and any(mode in ("split", "scheduled", "link") for mode in args.modes):
+        parser.error("the split test runtime currently requires Windows MSVC")
+    env = parallel.environment()
+    env["CARGO_HOME"] = str(oss.ROOT / "target/benchmark-cargo")
+    if (oss.command(oss.ROOT, env, "rustc", "-vV") != oss.command(oss.ROOT, env, DRIVER, "-vV")
+            or f"cargo {STABLE} " not in oss.command(oss.ROOT, env, "cargo", "-V")
+            or "(Skyforge)" not in oss.command(oss.ROOT, env, CARGO, "-V")):
+        parser.error("expected matched, prepared stable toolchains")
+    for name in args.projects:
+        with tempfile.TemporaryDirectory(prefix="sf-session-") as tmp:
+            run(Path(tmp).resolve(), name, env, args)
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--worker"]:
+        worker()
+    else:
+        main()

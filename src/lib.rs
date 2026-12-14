@@ -20,6 +20,7 @@ use std::{
 const HELP: &str = "cargo skyforge <cargo-command> [arguments...]
 cargo skyforge status
 cargo skyforge share <cargo-command> [arguments...]
+cargo skyforge session test --frozen [arguments...] (prepared stable installation)
 cargo skyforge stats
 cargo skyforge benchmark [--help]
 
@@ -90,6 +91,9 @@ fn subcommand(args: &[OsString]) -> io::Result<ExitCode> {
         }
         Some("cargo") => {
             return Ok(exit(runtime::cargo(&args[1..])?.args(&args[1..]).status()?));
+        }
+        Some("session") if !runtime::bundled() => {
+            return Ok(exit(runtime::session(&args[1..])?.status()?));
         }
         Some("benchmark") => {
             benchmark::run(&args[1..])?;

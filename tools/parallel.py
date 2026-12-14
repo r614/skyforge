@@ -17,7 +17,7 @@ from time import perf_counter_ns
 import oss
 
 
-def accounting():
+def accounting(*, live=False):
     # One disposable Python worker per wave. All its Cargo descendants inherit
     # the job, including transient linkers that a process sampler can miss.
     if sys.platform != "win32":
@@ -29,7 +29,7 @@ def accounting():
             r = resource.getrusage(resource.RUSAGE_CHILDREN)
             cpu = r.ru_utime + r.ru_stime - initial.ru_utime - initial.ru_stime
             return {"tree_cpu_us": round(cpu * 1e6)}
-        return usage
+        return (usage, None) if live else usage
 
     from ctypes import wintypes as w
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -59,7 +59,49 @@ def accounting():
         times = read(1, (ctypes.c_uint64 * 6)())
         return dict(tree_cpu_us=(times[0] + times[1]) // 10,
                     peak_job_commit_bytes=read(9, Extended()).peak)
-    return usage
+    if not live:
+        return usage
+
+    # Long-lived comparisons need live counters. PeakJobMemoryUsed is
+    # cumulative over the job, so sample private memory separately per wave.
+    class Processes(ctypes.Structure):
+        _fields_ = [("assigned", w.DWORD), ("count", w.DWORD), ("pids", ctypes.c_size_t * 1024)]
+
+    class Memory(ctypes.Structure):
+        _fields_ = [("size", w.DWORD), ("faults", w.DWORD), ("peak_ws", ctypes.c_size_t),
+                    ("ws", ctypes.c_size_t), ("other", ctypes.c_size_t * 6), ("private", ctypes.c_size_t)]
+
+    kernel.OpenProcess.argtypes = [w.DWORD, w.BOOL, w.DWORD]
+    kernel.OpenProcess.restype = w.HANDLE
+    kernel.CloseHandle.argtypes = [w.HANDLE]
+    kernel.K32GetProcessMemoryInfo.argtypes = [w.HANDLE, w.LPVOID, w.DWORD]
+
+    def totals():
+        # JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION, including live
+        # workers and processes that have exited between samples.
+        data = read(8, (ctypes.c_uint64 * 12)())
+        return dict(tree_cpu_us=(data[0] + data[1]) // 10, read_bytes=data[9],
+                    write_bytes=data[10], job_peak_commit_bytes=read(9, Extended()).peak)
+
+    def sample():
+        procs = read(3, Processes())
+        private = ws = 0
+        for pid in procs.pids[:procs.count]:
+            if pid == os.getpid():
+                continue
+            handle = kernel.OpenProcess(0x1010, False, pid)
+            if not handle:  # A child may already have exited.
+                continue
+            try:
+                mem = Memory(size=ctypes.sizeof(Memory))
+                if kernel.K32GetProcessMemoryInfo(handle, ctypes.byref(mem), mem.size):
+                    private += mem.private
+                    ws += mem.ws
+            finally:
+                kernel.CloseHandle(handle)
+        return private, ws
+
+    return totals, sample
 
 
 def prime(tree, env, project):

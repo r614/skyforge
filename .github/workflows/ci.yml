@@ -25,6 +25,7 @@ jobs:
       - run: rustup toolchain install 1.100.1 --profile minimal --component rustc-dev
       - run: python tools/rustc.py --stable codegen
       - run: python tools/rustc.py --stable checkpoint
+      - run: python tools/rustc.py --stable worker --rounds 2
       - run: python tools/rustc.py --stable setup
       - shell: pwsh
         env:
@@ -38,6 +39,20 @@ jobs:
             throw 'Expected the native link lease'
           }
           if ($priorRustc -cne $env:RUSTC -or $env:SKYFORGE_NATIVE_SCHEDULE) { throw 'environment leaked' }
+
+  stable-session:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: rustup toolchain install 1.100.1 --profile minimal --component rustc-dev
+      - run: python tools/rustc.py --stable session-setup
+      - run: python tools/check_graph.py target/stable/release/skyforge-cargo.exe
+      - run: python tools/check_session.py target/stable/release/skyforge.exe
+      - run: python tools/link_checks.py --driver target/stable/release/skyforge-rustc.exe --incremental --rounds 1
 
   rustc-driver:
     runs-on: windows-latest
