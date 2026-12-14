@@ -80,7 +80,9 @@ def accounting(*, live=False, profiler=None):
         # JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION, including live
         # workers and processes that have exited between samples.
         data = read(8, (ctypes.c_uint64 * 12)())
-        return dict(tree_cpu_us=(data[0] + data[1]) // 10,
+        # The first DWORD after the four 64-bit time counters contains
+        # TotalPageFaultCount, including soft faults.
+        return dict(tree_cpu_us=(data[0] + data[1]) // 10, page_faults=data[4] & 0xffff_ffff,
                     user_cpu_us=data[0] // 10, kernel_cpu_us=data[1] // 10, read_bytes=data[9],
                     write_bytes=data[10], job_peak_commit_bytes=read(9, Extended()).peak)
 

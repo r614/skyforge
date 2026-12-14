@@ -143,10 +143,15 @@ def counters(output):
 
 def footprint(trees):
     """Cover private targets plus Git's Skyforge store once per file ID."""
-    logical = unique = 0
-    seen = set()
     roots = [tree / "target" for tree in trees]
     roots.append(trees[0] / ".git" / "skyforge")
+    return disk_bytes(roots)
+
+
+def disk_bytes(roots):
+    """Count content lengths by path and inode, excluding filesystem overhead."""
+    logical = unique = 0
+    seen = set()
     for path in roots:
         if not path.exists():
             continue
@@ -156,7 +161,7 @@ def footprint(trees):
                 continue
             logical += meta.st_size
             identity = meta.st_dev, meta.st_ino
-            if identity not in seen:
+            if not meta.st_ino or identity not in seen:
                 seen.add(identity)
                 unique += meta.st_size
     return {"logical_bytes": logical, "unique_bytes": unique}
@@ -196,8 +201,31 @@ def timed_test(tree, env, cmd):
     return elapsed, output, marks
 
 
+def image(tree, target, output):
+    names = re.findall(r"^\s*Executable .*\((.+)\)\s*$", output, re.M)
+    if len(names) != 1 or any(marker in output for marker in (
+            "test result:", "skyforge: using system Cargo", "continuing without scheduling",
+            "continuing without link scheduling", "skyforge: compiler admission failed")):
+        raise RuntimeError(f"expected one test executable at {tree}\n{output}")
+    path = (tree / names[0]).resolve(strict=True)
+    if not path.is_relative_to((tree / target).resolve()):
+        raise RuntimeError(f"expected a private target at {path}")
+    return path
+
+
+def verify(tree, env, path, full=False):
+    args = [] if full else ["--exact", "skyforge_oracle"]
+    out = command(tree, env, path, "--format=pretty", *args)
+    tests = sorted(re.findall(r"^test (.+ \.\.\. (?:ok|ignored(?:, .*)?))\s*$", out, re.M))
+    passed = sum(t.endswith(" ... ok") for t in tests)
+    if ("skyforge_oracle ... ok" not in tests or (full and passed < 2)
+            or f"test result: ok. {passed} passed;" not in out):
+        raise RuntimeError(f"missing expected tests in {tree}\n{out}")
+    return passed, hashlib.sha256("\n".join(tests).encode()).hexdigest()
+
+
 def wave(binary, env, project, trees, original, label, edit, usage=None, *, launcher=None,
-         invoke=timed_test):
+         invoke=timed_test, compile_only=False):
     tag = f"wave{edit}"
     mode = label["mode"]
     shared = mode == "share"
@@ -222,7 +250,7 @@ def wave(binary, env, project, trees, original, label, edit, usage=None, *, laun
         if mode == "bundle-direct":
             cmd.append("cargo")
         cmd.extend(["test", "--release", "--offline", "--locked", *project.target])
-        if mode == "no-run":
+        if mode == "no-run" or compile_only:
             cmd.append("--no-run")
         else:
             cmd.extend(["--", "--format=pretty"])
@@ -233,6 +261,13 @@ def wave(binary, env, project, trees, original, label, edit, usage=None, *, laun
         duration, output, marks[tree] = invoke(tree, child, cmd)
         if unchanged and "compile" in marks[tree]:
             raise RuntimeError(f"unexpected compilation during unchanged test in {tree}")
+        if compile_only:
+            if (not unchanged and "compile" not in marks[tree]) or "executable" not in marks[tree]:
+                raise RuntimeError(f"unexpected compilation state in {tree}\n{output}")
+            if any(x in output for x in ("using local incremental state", "skyforge: seed unavailable",
+                                         "skyforge: publication failed", "skyforge: semantic restore failed")):
+                raise RuntimeError(f"unexpected fallback in {tree}\n{output}")
+            return duration, output
         if mode == "no-run":
             if "Executable " not in output or "test result:" in output:
                 raise RuntimeError(output)
@@ -283,7 +318,16 @@ def wave(binary, env, project, trees, original, label, edit, usage=None, *, laun
     if usage:
         result.update(usage())
         result["events_us"] = [marks[t] for t in trees]
-        if mode not in ("no-run", "list"):
+        if compile_only:
+            # All verification is after both the elapsed and resource timers.
+            # compare.py uses each checkout's default private target directory.
+            outcomes = {verify(tree, env, image(tree, "target", out), full=True)
+                        for tree, (_, out) in zip(trees, samples)}
+            if len(outcomes) != 1:
+                raise RuntimeError("different test manifests")
+            result["tests_passed"], result["tests_sha256"] = outcomes.pop()
+            result["no_run"] = True
+        elif mode not in ("no-run", "list"):
             manifests = [sorted(re.findall(r"^test (.+?) \.\.\. (ok|ignored).*", out, re.M))
                          for _, out in samples]
             if not manifests[0] or any(names != manifests[0] for names in manifests):

@@ -6,12 +6,34 @@ from pathlib import Path
 import scaling
 
 
+def process_windows(row, count):
+    """Show lifetimes only for waves with a complete compiler and linker observation."""
+    spans = row.get("process_spans_us", ())
+    compilers, linkers = [], []
+    for label, start, end, _ in spans:
+        if label.startswith("rustc/") and label != "rustc/probe":
+            group = compilers
+        elif label in ("link", "lld-link", "rust-lld"):
+            group = linkers
+        else:
+            continue
+        if not (0 <= start < end):
+            return None
+        group.append((start / 1e6, end / 1e6))
+    if len(compilers) != count or len(linkers) != count:
+        return None
+    return [sorted(compilers), sorted(linkers)]
+
+
 def compact(path):
     summary = list(scaling.summaries(path))
     with path.open(encoding="utf-8-sig") as stream:
         info, *rows = map(json.loads, stream)
-    if (set(info["modes"]) != set(scaling.TARGETS) or info.get("session_options")
-            or info.get("diagnostics") or info.get("host_opt_level") is not None):
+    options = info.get("session_options", {})
+    if (set(info["modes"]) != set(scaling.TARGETS)
+            or options not in ({}, {"SKYFORGE_MSVC_INCREMENTAL": "force"})
+            or info.get("diagnostics") or info.get("host_opt_level") is not None
+            or info.get("codegen_units") is not None or info.get("lto_off")):
         raise ValueError(f"expected the three default modes in {path}")
     if not info.get("cpu_profile") or "memory_bytes" not in info:
         raise ValueError(f"record {path} on Windows with --cpu-profile")
@@ -21,10 +43,18 @@ def compact(path):
     config["tests"] = next(r["tests_sha256"] for r in rows if r["full"])
     for group in summary:
         selected = [r for r in rows if r["scenario"] == group["scenario"] and r["mode"] == group["mode"]]
-        group["waves"] = [round(r["wall_us"] / 1e6, 4) for r in selected]
+        group["linkage"] = "incremental" if options else "compact"
+        if options and group["mode"] == "session":
+            if any(len(r.get("ilk_bytes", [])) != info["agents"] or min(r["ilk_bytes"]) <= 0
+                   for r in selected):
+                raise ValueError(f"missing MSVC linker database sizes in {path}")
+        selected.sort(key=lambda r: r["trial"])
+        group["waves"] = [scaling.wave_metrics(r) for r in selected]
+        if group["scenario"] == "edit":
+            group["processes"] = [process_windows(r, info["agents"]) for r in selected]
         group["passed"] = next(r["tests_passed"] for r in rows if r["full"])
         group["slowest_s"] = max(t for r in selected for t in r["durations_us"]) / 1e6
-        if "compiler_cpu_s" not in group:
+        if not {"compiler_cpu_s", "cpu_s", "peak_private_gib"}.issubset(group):
             raise ValueError(f"record {path} on Windows with --cpu-profile")
     return config, summary, info["binaries"]
 
@@ -32,8 +62,10 @@ def compact(path):
 def render(paths):
     data = sorted((compact(p) for p in paths), key=lambda pair: pair[1][0]["agents"])
     config = data[0][0]
-    if (any(item[0] != config for item in data)
-            or len(set(item[1][0]["agents"] for item in data)) != len(data)):
+    labels = {(item[1][0]["agents"], item[1][0]["linkage"]) for item in data}
+    widths = {n for n, _ in labels}
+    if (any(item[0] != config for item in data) or len(labels) != len(data)
+            or len(widths) * len({kind for _, kind in labels}) != len(labels)):
         raise ValueError("different fixtures, machines, toolchains, tests or duplicate widths")
     result = dict(runs=[row for _, groups, _ in data for row in groups],
                   rebuilt=any(x[2] != data[0][2] for x in data),
@@ -68,27 +100,44 @@ background:#092738;transform:translateX(-50%);box-shadow:0 0 0 1px #0927383f}.na
 th,td{border-bottom:1px solid #e1e8ed;text-align:right;padding:8px 10px}th{font-size:10px;color:#4b6473}
 td:nth-child(2),th:nth-child(2){text-align:left}tbody+tbody tr:first-child{border-top:2px solid #bccbd5}
 footer{line-height:1.6}#note{margin:15px 0 0;font-size:13px}label{font-size:13px}
+.clock{margin:14px 0 0;padding-top:12px;border-top:1px solid #e1e8ed}
+.lane{display:grid;grid-template-columns:55px 1fr;align-items:center;gap:8px;margin:4px 0}
+.clock small,.clock b,.lane{font-size:13px;font-variant-numeric:tabular-nums}
+.tracks{position:relative;background:#f3f6f7 repeating-linear-gradient(90deg,#d2dfe5 0 1px,transparent 1px 25%)}
+.tracks span{position:absolute;height:3px;min-width:1px;border-radius:1px}
+.ticks{display:flex;justify-content:space-between;margin:6px 0 0 63px;color:#455a68;font-size:12px}
 @media(max-width:650px){main{padding:20px 12px}section{padding:15px}.row{grid-template-columns:95px 1fr 67px 58px;
 font-size:12px;gap:4px}button,select{padding:8px 7px;font-size:12px}#cases{gap:4px}}
 </style></head><body><main>
 <header><b>Skyforge / Build measurements</b><small id="host"></small></header>
 <h1>Concurrent warm builds</h1>
 <p id="description"></p><code id="command"></code>
+<p><label id="linkageLabel">Comparison <select id="linkage"></select></label></p>
+<p id="warning" hidden>Development only. Skyforge uses incremental MSVC linking without dead-code removal or identical-code folding. This produces larger executables. Each comparison has its own Cargo and sccache measurements.</p>
 <nav><div id="cases" role="group" aria-label="Build scenario"></div>
 <label>Measure <select id="metric"></select></label></nav>
 <section aria-live="polite"><div class="heading"><h2 id="title"></h2><small id="legend"></small></div>
 <div id="chart"></div><p id="note"></p></section>
-<section><h2>Individual build latency</h2><p>Seconds from command dispatch to completion in each worktree.</p>
+<section id="processes" hidden>
+<div class="heading"><h2>Inside an edited wave</h2>
+<div><label>Worktrees <select id="width"></select></label> <label>Wave <select id="wave"></select></label></div></div>
+<p>Each line shows one process from creation to exit. A compiler can wait for its linker. The lines include waiting time and overlap.</p>
+<div id="tracks"></div>
+<small>All three use the same scale in seconds. Process offsets start just before dispatch. Each mode ran separately.</small>
+</section>
+<section><h2>Across all waves</h2><p>Latency percentiles cover individual commands. Wall totals count each concurrent wave once. CPU totals include all worktrees. All times are in seconds.</p>
 <div class="scroll"><table id="latency"><thead><tr><th>Worktrees</th><th>Mode</th><th>Commands</th>
-<th>p50</th><th>p95</th><th>p99</th><th>Max</th></tr></thead></table></div>
+<th>p50</th><th>p95</th><th>p99</th><th>Max</th><th>Wall total</th><th>CPU total</th></tr></thead></table></div>
 <p><small>Nearest-rank percentiles pool the individual commands. With fewer than 100 commands, p99 can be the slowest sample.</small></p></section>
 <footer id="details"></footer>
 </main><script>
 const data=__DATA__;
 const $=id=>document.getElementById(id);
 const formats={
- wall_s:["End-to-end wall time","s","Each dot is one wave. A wave ends when the last linked test executable is ready."],
+ wall_s:["End-to-end wall time","s","A wave ends when the last linked test executable is ready."],
  cpu_s:["Aggregate CPU time","s","Measured Windows Job CPU includes Cargo, compilers, linkers, helpers and the metering worker."],
+ user_cpu_s:["User CPU time","s","Process CPU spent executing user-mode code across the whole Job."],
+ kernel_cpu_s:["Kernel CPU time","s","Process CPU spent executing kernel-mode code across the whole Job."],
  compiler_cpu_s:["Compiler CPU time","s","CPU used by observed rustc processes, including the Skyforge driver. Very short processes can escape sampling."],
  linker_cpu_s:["Linker CPU time","s","Linker CPU excludes time waiting for a link slot."],
  cargo_cpu_s:["Cargo CPU time","s","CPU of observed Cargo processes, including prepared sessions."],
@@ -102,23 +151,67 @@ const modes={cargo:["Cargo","#38516c"],sccache:["sccache","#9f591f"],session:["S
 const cases={edit:"Edited",unchanged:"Unchanged",open:"First edit on entry"};
 let scenario="edit";
 const widths=[...new Set(data.runs.map(r=>r.agents))];
+for(const n of widths) $("width").add(new Option(n,n));
+$("width").value=widths.at(-1);
+const rounds=data.runs.find(r=>r.scenario==="edit").trials;
+for(let i=1;i<=rounds;++i) $("wave").add(new Option(i,i));
+for(const [id,label] of [["compact","Compact link · default"],["incremental","Incremental LINK · experimental"]]){
+ if(data.runs.some(r=>r.linkage===id)) $("linkage").add(new Option(label,id));
+}
+$("linkageLabel").hidden=$("linkage").length===1;
 $("host").textContent="Windows  ·  "+data.cores+" logical CPUs  ·  "+data.ram+" GiB RAM";
 $("description").textContent=data.project+" @ "+data.rev+"  /  Independent Git worktrees, synchronized starts, incremental release compilation.";
 $("command").textContent=data.command;
 $("details").textContent=data.compiler+"  ·  "+data.cache+". Each target was primed before measurement. The harness checked every edit and ran all "+data.runs[0].passed+" selected tests per final binary outside timing. The first edit on entry includes Skyforge session setup. Later commands reuse the prepared session.";
-if (data.rebuilt) $("details").textContent+=" Skyforge was rebuilt between widths. Compare the three modes within a width.";
-for (const [id,[name]] of Object.entries(formats)) $("metric").add(new Option(name,id));
+if (data.rebuilt) $("details").textContent+=" The report includes different Skyforge builds. Compare the three modes within a width and comparison.";
+for (const [id,[name]] of Object.entries(formats))
+ if(data.runs.every(r=>Number.isFinite(r[id]))) $("metric").add(new Option(name,id));
 for (const [id,title] of Object.entries(cases)){
  const button=document.createElement("button"); button.textContent=title;button.dataset.case=id;
  button.onclick=()=>{scenario=id;draw()};$("cases").append(button)
 }
+function drawProcesses(){
+ const n=Number($("width").value),i=Number($("wave").value)-1;
+ const runs=data.runs.filter(r=>r.linkage===$("linkage").value&&r.scenario==="edit"&&r.agents===n);
+ $("processes").hidden=scenario!=="edit"||!runs.some(r=>r.processes.some(Boolean));
+ if($("processes").hidden)return;
+ const body=$("tracks");body.replaceChildren();
+ if(!runs.every(r=>r.processes[i])){
+  body.textContent="Incomplete process observations for this wave.";return
+ }
+ const limit=Math.ceil(Math.max(...runs.flatMap(r=>[r.waves[i].wall_s,...r.processes[i].flat().map(p=>p[1])])));
+ const t=x=>x.toFixed(2)+" s";
+ for(const r of runs){
+  const [name,color]=modes[r.mode],times=r.processes[i],box=document.createElement("div");
+  box.className="clock";box.innerHTML='<div class="heading"><b></b><small></small></div>';
+  const label=box.querySelector("b");label.textContent=name;label.style.color=color;
+  box.querySelector("small").textContent="First rustc "+t(times[0][0][0])+"  ·  First link "+t(times[1][0][0])+"  ·  Wall "+t(r.waves[i].wall_s);
+  for(const [j,windows] of times.entries()){
+   const lane=document.createElement("div");lane.className="lane";lane.textContent=j?"Linker":"rustc";
+   const track=document.createElement("div");track.className="tracks";track.style.height=(n*4)+"px";
+   windows.forEach(([start,end],h)=>{
+    const bar=document.createElement("span");bar.style.background=j?"#786098":color;
+    bar.style.left=(100*start/limit)+"%";bar.style.width=(100*(end-start)/limit)+"%";
+    bar.style.top=(h*4)+"px";bar.title=t(start)+" to "+t(end)+" ("+t(end-start)+")";track.append(bar);
+   });
+   lane.append(track);box.append(lane)
+  }
+  body.append(box)
+ }
+ const ticks=document.createElement("div");ticks.className="ticks";
+ for(let j=0;j<=4;++j){const x=document.createElement("span");x.textContent=(limit*j/4)+" s";ticks.append(x)}
+ body.append(ticks);
+}
+$("width").onchange=drawProcesses;$("wave").onchange=drawProcesses;
 function draw(){
- const k=$("metric").value,[title,unit,note]=formats[k],rows=data.runs.filter(r=>r.scenario===scenario);
- const top=Math.max(0.001,...rows.map(r=>k==="wall_s"?Math.max(...r.waves):r[k]));
+ const kind=$("linkage").value;
+ $("warning").hidden=kind!=="incremental";
+ const k=$("metric").value,[title,unit,note]=formats[k],rows=data.runs.filter(r=>r.scenario===scenario&&r.linkage===kind);
+ const top=Math.max(0.001,...rows.map(r=>Math.max(...r.waves.map(w=>w[k]))));
  const ratio=x=>Math.min(100,100*x/top);
  for(const b of $("cases").children)b.setAttribute("aria-pressed",b.dataset.case===scenario);
  $("title").textContent=title; $("legend").textContent=(scenario==="open"?"Single wave":"Median per wave")+"  ·  Lower is better";
- $("note").textContent=note+" The right column compares each mode with Cargo at the same width.";
+ $("note").textContent="Each dot is one wave. "+note+" The right column compares each mode with Cargo at the same width.";
  $("chart").replaceChildren(); for (const body of [...$("latency").tBodies])body.remove();
  for (const n of widths){
   const g=rows.filter(r=>r.agents===n),base=g.find(r=>r.mode==="cargo")[k],group=document.createElement("div");
@@ -130,18 +223,21 @@ function draw(){
    const diff=r.mode==="cargo"?"baseline":change===null?"—":k==="wall_s"?(base/v).toFixed(2)+"×":(change>0?"+":"")+change.toFixed(1)+"%";
    row.innerHTML='<span class="name">'+name+'</span><div class="bar"><div class="fill" style="width:'+ratio(v)+'%"></div></div>'+
     '<span class="number">'+v.toFixed(unit==="MiB"?1:2)+' '+unit+'</span><span class="number '+(change<0?"up":change>0?"down":"")+'">'+diff+'</span>';
-   if(k==="wall_s")r.waves.forEach((v,i)=>{
+   r.waves.forEach((wave,i)=>{
+    const v=wave[k];
     let dot=document.createElement("span");dot.className="dot";dot.style.left=ratio(v)+"%";
-    dot.title="Wave "+(i+1)+" · "+v.toFixed(3)+" s";row.children[1].append(dot)
+    dot.title="Wave "+(i+1)+" · "+v.toFixed(3)+" "+unit;row.children[1].append(dot)
    });
    group.append(row); const tr=body.insertRow();
-   for (const cell of [n,name,n*r.trials,...[r.p50_s,r.p95_s,r.p99_s,r.slowest_s].map(x=>x.toFixed(3))])tr.insertCell().textContent=cell;
+   const totals=["wall_s","cpu_s"].map(id=>r.waves.reduce((s,w)=>s+w[id],0).toFixed(2));
+   for (const cell of [n,name,n*r.trials,...[r.p50_s,r.p95_s,r.p99_s,r.slowest_s].map(x=>x.toFixed(3)),...totals])tr.insertCell().textContent=cell;
    tr.cells[1].style.color=color
   }
   $("chart").append(group)
  }
+ drawProcesses();
 }
-$("metric").onchange=draw;draw();
+$("metric").onchange=draw;$("linkage").onchange=draw;draw();
 </script></body></html>"""
 
 

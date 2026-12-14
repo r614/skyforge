@@ -120,9 +120,12 @@ class Session:
 
 class Meter:
     """Start one job for the lifetime of each arm after cold preparation."""
-    def __init__(self, profiler=None):
+    def __init__(self, profiler=None, *, timeline=False):
         self.profiler = profiler
+        self.timeline = timeline
         self.totals, self.sample = parallel.accounting(live=True, profiler=profiler)
+        if timeline and (not self.sample or not profiler):
+            raise ValueError("timeline requires Windows CPU profiling")
 
     def start(self):
         if self.sample:
@@ -132,10 +135,16 @@ class Meter:
                 self.profiler.initial = False
                 self.host_start = self.profiler.psutil.cpu_times()
             self.stop = threading.Event()
+            self.error = None
+            if self.timeline:
+                self.series = []
+                self.disk_start = self.profiler.psutil.disk_io_counters()
             self.start_usage = self.totals()
             self.peak = [0, 0]
             self.sample_count = 0
             self.last_sample_ns = perf_counter_ns()
+            self.origin_ns = self.last_sample_ns
+            self.next_ns = self.origin_ns
             self.longest_gap_ns = 0
             self.thread = threading.Thread(target=self.sample_loop, daemon=True)
             self.thread.start()
@@ -147,13 +156,39 @@ class Meter:
         self.last_sample_ns = now
         self.sample_count += 1
         self.peak = list(map(max, self.peak, current))
+        if self.timeline and now >= self.next_ns:
+            self.next_ns = now + 250_000_000
+            usage = self.totals()
+            psutil = self.profiler.psutil
+            cpu = psutil.cpu_times()
+            disk = psutil.disk_io_counters()
+            point = {k: usage[k] - self.start_usage[k]
+                     for k in ("tree_cpu_us", "kernel_cpu_us", "read_bytes", "write_bytes")}
+            point.update(us=(now - self.origin_ns) // 1000, private_bytes=current[0],
+                         ws_bytes=current[1], host_available_bytes=psutil.virtual_memory().available,
+                         page_faults=(usage["page_faults"] - self.start_usage["page_faults"]) % 2**32,
+                         host_idle_us=round((cpu.idle - self.host_start.idle) * 1e6))
+            if disk and self.disk_start:
+                # The pinned Windows psutil divides DISK_PERFORMANCE
+                # times by 10,000,000. Keep the native values separate
+                # from our own microsecond clocks.
+                point.update(host_read_bytes=disk.read_bytes - self.disk_start.read_bytes,
+                             host_write_bytes=disk.write_bytes - self.disk_start.write_bytes,
+                             host_reads=disk.read_count - self.disk_start.read_count,
+                             host_writes=disk.write_count - self.disk_start.write_count,
+                             host_read_time_raw=disk.read_time - self.disk_start.read_time,
+                             host_write_time_raw=disk.write_time - self.disk_start.write_time)
+            self.series.append(point)
         return current
 
     def sample_loop(self):
-        while True:
-            self.record_sample()
-            if self.stop.wait(0.008):
-                return
+        try:
+            while True:
+                self.record_sample()
+                if self.stop.wait(0.008):
+                    return
+        except Exception as exc:
+            self.error = exc
 
     def finish(self):
         if not self.sample:
@@ -162,8 +197,13 @@ class Meter:
             return {}
         self.stop.set()
         self.thread.join()
+        if self.error:
+            raise RuntimeError("resource sampling failed") from self.error
         after = self.totals()
         private, ws = self.record_sample()
+        if self.timeline:
+            after["timeline"] = self.series
+        after["page_faults"] = (after["page_faults"] - self.start_usage["page_faults"]) % 2**32
         for name in ["tree_cpu_us", "user_cpu_us", "kernel_cpu_us", "read_bytes", "write_bytes"]:
             after[name] -= self.start_usage[name]
         if self.profiler is not None:

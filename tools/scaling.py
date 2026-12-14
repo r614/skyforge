@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import shutil
 from statistics import median
 import sys
 import tempfile
@@ -18,6 +19,7 @@ from time import perf_counter_ns
 import benchmark
 import compare
 import oss
+from oss import image, verify
 from rustc import STABLE
 from session_bench import CARGO, DRIVER, LAUNCHER, Meter, Session
 
@@ -28,7 +30,7 @@ def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def environment(root, host_opt_level=None):
+def environment(root, host_opt_level=None, codegen_units=None, lto_off=False):
     env = {k: v for k, v in benchmark.environment(STABLE).items()
            if not k.startswith("SCCACHE") and k != "RUST_LOG"}
     home = root / "home"
@@ -37,6 +39,12 @@ def environment(root, host_opt_level=None):
     env.update(CARGO_HOME=str(home), CARGO_BUILD_INCREMENTAL="true")
     if host_opt_level is not None:
         env["CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_OPT_LEVEL"] = str(host_opt_level)
+    if codegen_units is not None:
+        if not 1 <= codegen_units <= 1024:
+            raise ValueError("expected 1..1024 codegen units")
+        env["CARGO_PROFILE_RELEASE_CODEGEN_UNITS"] = str(codegen_units)
+    if lto_off:
+        env["CARGO_PROFILE_RELEASE_LTO"] = "off"
     return env
 
 
@@ -110,38 +118,19 @@ def command(project):
     return ["cargo", "test", "--release", "--offline", "--locked", *project.target, "--no-run"]
 
 
-def image(tree, target, output):
-    names = re.findall(r"^\s*Executable .*\((.+)\)\s*$", output, re.M)
-    if len(names) != 1 or any(marker in output for marker in (
-            "test result:", "skyforge: using system Cargo", "continuing without scheduling",
-            "continuing without link scheduling", "skyforge: compiler admission failed")):
-        raise RuntimeError(f"expected one test executable at {tree}\n{output}")
-    path = (tree / names[0]).resolve(strict=True)
-    if not path.is_relative_to((tree / target).resolve()):
-        raise RuntimeError(f"expected a private target at {path}")
-    return path
-
-
-def verify(tree, env, path, full=False):
-    args = [] if full else ["--exact", "skyforge_oracle"]
-    out = oss.command(tree, env, path, "--format=pretty", *args)
-    tests = sorted(re.findall(r"^test (.+ \.\.\. (?:ok|ignored(?:, .*)?))\s*$", out, re.M))
-    passed = sum(t.endswith(" ... ok") for t in tests)
-    if ("skyforge_oracle ... ok" not in tests or (full and passed < 2)
-            or f"test result: ok. {passed} passed;" not in out):
-        raise RuntimeError(f"missing expected tests in {tree}\n{out}")
-    return passed, hashlib.sha256("\n".join(tests).encode()).hexdigest()
-
-
 def prime(args):
-    env = environment(args.root, args.host_opt_level)
+    env = environment(args.root, args.host_opt_level, args.codegen_units, args.lto_off)
     _, project, original, trees = load(args.root, env)
     if not 0 <= args.start < args.count <= len(trees):
         raise ValueError("expected 0 <= start < count <= number of worktrees")
+    if args.incremental_link and (os.name != "nt" or "session" not in args.modes):
+        raise ValueError("incremental links require a Windows MSVC session")
     for mode in args.modes:
         with ExitStack() as scope:
             child = env.copy()
             configure(mode, args.root, scope, child)
+            if mode == "session" and args.incremental_link:
+                child["SKYFORGE_MSVC_INCREMENTAL"] = "force"
 
             def build(i):
                 tree = trees[i]
@@ -160,6 +149,22 @@ def prime(args):
 
             with ThreadPoolExecutor(max_workers=args.batch) as pool:
                 list(pool.map(build, range(args.start, args.count)))
+
+
+def storage(args):
+    env = environment(args.root)
+    info, _, _, trees = load(args.root, env)
+    if not 1 <= args.count <= len(trees):
+        raise ValueError("choose a measured worktree count")
+    trees = trees[:args.count]
+    for mode, name in TARGETS.items():
+        outputs = [tree / "target" / name for tree in trees]
+        if not all(p.is_dir() for p in outputs):
+            raise ValueError(f"missing targets for {mode}")
+        cache = {"cargo": [], "sccache": [args.root / "cache"],
+                 "session": [args.root / "home/skyforge"]}[mode]
+        oss.emit(project=info["project"], agents=args.count, mode=mode,
+                 targets=oss.disk_bytes(outputs), cache=oss.disk_bytes(cache))
 
 
 def wave(trees, invoke, meter):
@@ -210,19 +215,53 @@ def diagnostics(out, tree, env, held, *, compiler_trace):
     passes = {}
     for line in out.splitlines():
         if line.startswith(("skyforge: backend ", "skyforge: frontend ", "skyforge: queries ",
-                            "skyforge: incremental ", "skyforge: measurements ")):
+                            "skyforge: incremental ", "skyforge: measurements ",
+                            "skyforge: functions ", "skyforge: msvc ", "skyforge: test_runtime ")):
             events.update(oss.counters(line))
         elif line.startswith("time: {"):
             data = json.loads(line[6:])
             passes[data["pass"]] = data["time"]
     if compiler_trace and ("through_expansion_us" not in events or "green_cgus" not in events):
         raise RuntimeError(f"incomplete rustc trace at {tree}\n{out[-1500:]}")
+    if "stable_objects" in events:
+        # English MSVC messages are the evidence of an actual update. An
+        # existing database, or stable object paths alone, prove neither.
+        message = out.lower()
+        full = "performing full link" in message
+        events.update(full_link=int(full), link_update=int(
+            not full and "modules have changed" in message))
     if held:
         current = object_files(tree, env)
         # Holding a link to each old object prevents file identifier reuse.
         events.update(objects=len(current), same_object=sum(
             (held / p.name).is_file() and p.samefile(held / p.name) for p in current))
     return dict(counters=events, pass_seconds=passes)
+
+
+CPU_MARKS = ("start", "expanded", "analyzed", "submitted", "joined", "prelink", "end")
+
+
+def compiler_cpu(row):
+    """Sum process CPU deltas, including every concurrent compiler thread.
+
+    Phase names denote callback boundaries. Backend work can overlap query
+    serialization. A missing counter makes the breakdown unavailable.
+    """
+    phases = {phase: 0 for phase in CPU_MARKS[1:]}
+    probes = row.get("diagnostics", [])
+    if len(probes) != len(row["durations_us"]):
+        return None
+    for probe in probes:
+        events = probe["counters"]
+        for kind in ("user", "kernel"):
+            values = [events.get(f"{kind}_{mark}_us") for mark in CPU_MARKS]
+            if None in values:
+                return None
+            for mark, before, after in zip(CPU_MARKS[1:], values, values[1:]):
+                if after < before:
+                    raise ValueError(f"non-monotonic {kind} CPU at {mark}")
+                phases[mark] += after - before
+    return phases
 
 
 def worker(cfg):
@@ -234,7 +273,7 @@ def worker(cfg):
     if cfg["cpu_profile"]:
         from cpu_profile import CpuProfile
         profiler = CpuProfile()
-    meter = Meter(profiler)
+    meter = Meter(profiler, timeline=cfg.get("timeline", False))
     with ExitStack() as scope:
         trace = mode == "session" and cfg["diagnose"]
         if mode == "session":
@@ -314,16 +353,52 @@ def worker(cfg):
                 if request["full"] and cfg["project"] == "cargo" and usage["tests_passed"] != 187:
                     raise RuntimeError(f"unexpected Cargo test count: {usage['tests_passed']}")
             usage["image_bytes"] = [p.stat().st_size for p in paths.values()]
+            if mode == "session" and "SKYFORGE_MSVC_INCREMENTAL" in cfg["options"]:
+                usage["ilk_bytes"] = [p.with_suffix(".ilk").stat().st_size for p in paths.values()]
             oss.emit(mode=mode, **request, **usage)
 
 
+def workspace_space(trees, modes, project):
+    # One copy of the active graph and query cache per concurrent build.
+    # Link outputs, temporary objects and other programs need additional space.
+    volumes = {}
+    for mode in modes:
+        amounts = {}
+        pattern = "skyforge-session*/*/release" if mode == "session" else "release"
+        for tree in trees:
+            root = tree / "target" / TARGETS[mode]
+            profiles = [p for p in root.glob(pattern) if p.is_dir()]
+            if not profiles:
+                raise RuntimeError(f"prime {mode} in {tree} before timing")
+            volume = root.stat().st_dev
+            volumes.setdefault(volume, root)
+            if project == "cargo":
+                for profile in profiles:
+                    for folder in (profile / "incremental").glob("cargo-*/s-*"):
+                        if folder.name.endswith("-working") or not folder.is_dir():
+                            continue
+                        for name in ("dep-graph.bin", "query-cache.bin"):
+                            path = folder / name
+                            if path.is_file():
+                                amounts[volume] = amounts.get(volume, 0) + path.stat().st_size
+        for volume, size in amounts.items():
+            free = shutil.disk_usage(volumes[volume]).free
+            if free < 2 * size:
+                print(f"Warning: {free / 2**30:.2f} GiB free for {mode}. "
+                      f"The previous incremental graphs and queries alone total {size / 2**30:.2f} GiB. "
+                      "A full disk can leave incomplete rustc caches.", file=sys.stderr, flush=True)
+    return list(volumes.values())
+
+
 def run(args):
-    env = environment(args.root, args.host_opt_level)
+    env = environment(args.root, args.host_opt_level, args.codegen_units, args.lto_off)
     info, project, original, trees = load(args.root, env)
     trees = trees[:args.count]
     if (len(trees) != args.count or args.count < 1 or args.rounds < 1 or args.first_edit < 1
             or args.first_edit + args.rounds > 65535 or len(set(args.modes)) != len(args.modes)):
         raise ValueError("invalid worktree, round, edit or mode selection")
+    if args.timeline and not args.cpu_profile:
+        raise ValueError("--timeline requires --cpu-profile")
     if args.cpu_profile:
         if sys.platform != "win32":
             raise ValueError("CPU attribution requires Windows")
@@ -345,11 +420,18 @@ def run(args):
             options["SKYFORGE_" + key.upper()] = str(value)
     if args.lld_jobs:
         options["SKYFORGE_RUST_LLD"] = "1"
+    if args.incremental_link:
+        if os.name != "nt" or args.lld_jobs:
+            raise ValueError("incremental links require native Windows MSVC")
+        options["SKYFORGE_MSVC_INCREMENTAL"] = "force"
+    if args.batch_validation is not None:
+        options["SKYFORGE_BATCH_VALIDATION"] = str(args.batch_validation)
     if options and "session" not in args.modes:
         raise ValueError("session options need session mode")
     data = dict(project=info["project"], revision=project.revision, lock_sha256=info["lock_sha256"],
                 modes=args.modes, agents=args.count, rounds=args.rounds, first_edit=args.first_edit,
                 session_options=options, diagnostics=args.diagnose, host_opt_level=args.host_opt_level,
+                timeline=args.timeline, codegen_units=args.codegen_units, lto_off=args.lto_off,
                 profile="incremental", command=command(project), cpu_profile=args.cpu_profile,
                 logical_cpus=os.cpu_count(), platform=platform.platform(), python=platform.python_version(),
                 git=benchmark.output(env, "git", "--version"),
@@ -359,12 +441,9 @@ def run(args):
     if "sccache" in args.modes:
         data["sccache"] = benchmark.output(env, "sccache", "--version")
     if "session" in args.modes:
-        data["binaries"] = {p.name: sha(p) for p in (LAUNCHER, DRIVER, CARGO)}
-    for mode in args.modes:
-        for tree in trees:
-            pattern = "skyforge-session*/*/release" if mode == "session" else "release"
-            if not any((tree / "target" / TARGETS[mode]).glob(pattern)):
-                raise RuntimeError(f"prime {mode} in {tree} before timing")
+        broker = LAUNCHER.with_name("cargo-skyforge" + LAUNCHER.suffix)
+        data["binaries"] = {p.name: sha(p) for p in (LAUNCHER, DRIVER, CARGO, broker)}
+    volumes = workspace_space(trees, args.modes, info["project"])
     oss.emit(**data)
     arms = {}
     results = {}
@@ -376,6 +455,7 @@ def run(args):
                 edit(tree, project, original, f"{number:04x}{i:02x}")
         full = scenario == "unchanged" and trial == args.rounds
         request = dict(scenario=scenario, trial=trial, edit=number, full=full)
+        free = min(shutil.disk_usage(path).free for path in volumes)
         proc = arms[mode]
         proc.stdin.write(json.dumps(request) + "\n")
         proc.stdin.flush()
@@ -383,6 +463,7 @@ def run(args):
         if not line:
             raise RuntimeError(f"{mode} exited without a result ({proc.wait()})")
         row = json.loads(line)
+        row["min_volume_free_bytes_before"] = free
         if "tests_sha256" in row and results.setdefault(full, row["tests_sha256"]) != row["tests_sha256"]:
             raise RuntimeError("different successful tests across modes or trials")
         print(f"{args.count} {mode} {scenario} {trial} {row['wall_us'] / 1e6:.3f}s",
@@ -393,7 +474,7 @@ def run(args):
         for mode in args.modes:
             cfg = dict(project=info["project"], root=str(args.root), mode=mode,
                        trees=list(map(str, trees)), cpu_profile=args.cpu_profile,
-                       diagnose=args.diagnose, options=options)
+                       diagnose=args.diagnose, timeline=args.timeline, options=options)
             arms[mode] = scope.enter_context(compare.arm(env, cfg, __file__))
             sample(mode, "open", 0)
         for trial in range(1, args.rounds + 1):
@@ -401,6 +482,27 @@ def run(args):
             for mode in args.modes[shift:] + args.modes[:shift]:
                 sample(mode, "edit", trial)
                 sample(mode, "unchanged", trial)
+
+
+def wave_metrics(row):
+    """Use the same per-wave units and process groups in JSON and HTML."""
+    stats = {}
+    for label, name, divisor in (
+            ("wall_s", "wall_us", 1e6), ("cpu_s", "tree_cpu_us", 1e6),
+            ("user_cpu_s", "user_cpu_us", 1e6), ("kernel_cpu_s", "kernel_cpu_us", 1e6),
+            ("peak_private_gib", "sampled_peak_private_bytes", 2**30),
+            ("peak_working_set_gib", "sampled_peak_ws_bytes", 2**30),
+            ("retained_private_mib", "retained_private_bytes", 2**20),
+            ("read_mib", "read_bytes", 2**20), ("write_mib", "write_bytes", 2**20)):
+        if name in row:
+            stats[label] = row[name] / divisor
+    if "observed_cpu_us" in row:
+        for component, names in (("compiler", ()), ("cargo", ("cargo", "skyforge-cargo")),
+                                 ("linker", ("link", "lld-link", "rust-lld"))):
+            stats[component + "_cpu_s"] = sum(
+                v for k, v in row["observed_cpu_us"].items()
+                if (k in names if names else k.startswith("rustc/"))) / 1e6
+    return stats
 
 
 def summaries(path):
@@ -418,16 +520,27 @@ def summaries(path):
     tests, oracles = set(), set()
     for row in rows:
         key = row["mode"], row["trial"], row["scenario"]
+        edited = row["scenario"] != "unchanged"
         if (key not in expected or any(len(row[k]) != count for k in (
                 "durations_us", "start_offsets_us", "events_us", "image_bytes"))
-                or min(row["durations_us"]) <= 0 or max(row["durations_us"]) > row["wall_us"]
+                or min(row["durations_us"]) <= 0 or min(row["image_bytes"]) <= 0
+                or any(offset < 0 or offset + elapsed > row["wall_us"]
+                       for offset, elapsed in zip(row["start_offsets_us"], row["durations_us"]))
+                or any(("compile" in events) != edited or "executable" not in events
+                       or set(events).intersection(("run", "result", "harness"))
+                       for events in row["events_us"])
                 or row["edit"] != info["first_edit"] + row["trial"]
                 or row["full"] != (key[1:] == (info["rounds"], "unchanged"))):
             raise ValueError(f"unexpected record in {path}: {key}")
         expected.remove(key)
+        if row["mode"] == "session" and (len(row.get("session", [])) != count or (
+                row["trial"] and not all(s["graph_hit"] for s in row["session"]))):
+            raise ValueError(f"missing session or graph hit in {path}: {key}")
         if row["full"]:
+            if row["tests_passed"] < 2 or (info["project"] == "cargo" and row["tests_passed"] != 187):
+                raise ValueError("missing final checks")
             tests.add((row["tests_passed"], row["tests_sha256"]))
-        elif row["scenario"] != "unchanged":
+        elif edited:
             if row["tests_passed"] != 1:
                 raise ValueError("missing edit oracle")
             oracles.add(row["tests_sha256"])
@@ -439,24 +552,25 @@ def summaries(path):
             times = sorted(t for r in group for t in r["durations_us"])
             stats = {f"p{p}_s": times[math.ceil(len(times) * p / 100) - 1] / 1e6
                      for p in (50, 95, 99)}
-            for label, name, divisor in (
-                    ("wall_s", "wall_us", 1e6), ("cpu_s", "tree_cpu_us", 1e6),
-                    ("user_cpu_s", "user_cpu_us", 1e6), ("kernel_cpu_s", "kernel_cpu_us", 1e6),
-                    ("peak_private_gib", "sampled_peak_private_bytes", 2**30),
-                    ("peak_working_set_gib", "sampled_peak_ws_bytes", 2**30),
-                    ("retained_private_mib", "retained_private_bytes", 2**20),
-                    ("read_mib", "read_bytes", 2**20), ("write_mib", "write_bytes", 2**20)):
-                if name in group[0]:
-                    stats[label] = median(r[name] for r in group) / divisor
-            if "observed_cpu_us" in group[0]:
-                for component, names in (("compiler", ()), ("cargo", ("cargo", "skyforge-cargo")),
-                                         ("linker", ("link", "lld-link", "rust-lld"))):
-                    stats[component + "_cpu_s"] = median(
-                        sum(v for k, v in r["observed_cpu_us"].items()
-                            if (k in names if names else k.startswith("rustc/")))
-                        for r in group) / 1e6
+            waves = [wave_metrics(r) for r in group]
+            if any(m.keys() != waves[0].keys() or any(v < 0 or not math.isfinite(v) for v in m.values())
+                   for m in waves):
+                raise ValueError(f"inconsistent metrics in {path}")
+            stats.update({k: median(m[k] for m in waves) for k in waves[0]})
+            # A few slow waves can erase a gain in the median. Keep measured
+            # totals separate from latency percentiles and memory high points.
+            for key in ("wall_s", "cpu_s", "compiler_cpu_s", "cargo_cpu_s", "linker_cpu_s"):
+                if key in waves[0]:
+                    stats["total_" + key] = sum(m[key] for m in waves)
+            for key in ("wall_s", "peak_private_gib", "peak_working_set_gib"):
+                if key in waves[0]:
+                    stats["max_" + key] = max(m[key] for m in waves)
             if "session" in group[0]:
                 stats["prepare_s"] = median(s["prepare_us"] for r in group for s in r["session"]) / 1e6
+                probes = [compiler_cpu(r) for r in group]
+                if all(probes):
+                    for start, end in zip(CPU_MARKS, CPU_MARKS[1:]):
+                        stats[f"{start}_to_{end}_cpu_s"] = median(p[end] for p in probes) / 1e6
             if "sccache" in group[0]:
                 for key in ("compile_requests", "requests_not_cacheable", "cache_hits"):
                     stats[key] = sum(r["sccache"][key] for r in group)
@@ -478,6 +592,9 @@ def main():
     warm.add_argument("--start", type=int, default=0)
     warm.add_argument("--count", type=int, default=10)
     warm.add_argument("--batch", type=int, default=2)
+    sizes = commands.add_parser("storage")
+    sizes.add_argument("--root", type=Path, required=True)
+    sizes.add_argument("--count", type=int, default=10)
     measure = commands.add_parser("run")
     measure.add_argument("--root", type=Path, required=True)
     measure.add_argument("--modes", nargs="+", choices=TARGETS, default=list(TARGETS))
@@ -485,6 +602,8 @@ def main():
     measure.add_argument("--rounds", type=int, default=6)
     measure.add_argument("--first-edit", type=int, default=1)
     measure.add_argument("--cpu-profile", action="store_true")
+    measure.add_argument("--timeline", action="store_true",
+                         help="record Job and system counters every 250 ms for diagnosing stalls")
     measure.add_argument("--diagnose", action="store_true", help="separate instrumented rustc study")
     measure.add_argument("--self-profile", action="store_true", help="also save rustc measureme traces")
     measure.add_argument("--jobs", type=int, help="Skyforge compiler admission budget only")
@@ -492,9 +611,17 @@ def main():
     measure.add_argument("--frontend-jobs", type=int)
     measure.add_argument("--backend-jobs", type=int)
     measure.add_argument("--lld-jobs", type=int, help="use rust-lld at this thread budget")
+    measure.add_argument("--batch-validation", type=int, choices=(0, 1),
+                         help="coalesce simultaneous checks on the default sparse registry")
     for phase in (warm, measure):
+        phase.add_argument("--incremental-link", action="store_true",
+                           help="try MSVC development linking on Skyforge test targets")
         phase.add_argument("--host-opt-level", type=int, choices=range(4),
                            help="experimental Cargo build-override opt-level for all modes")
+        phase.add_argument("--codegen-units", type=int,
+                           help="change the release profile CGU count in every mode")
+        phase.add_argument("--lto-off", action="store_true",
+                           help="disable release LTO in every mode, including local ThinLTO")
     report = commands.add_parser("summarize")
     report.add_argument("files", type=Path, nargs="+")
     args = parser.parse_args()
@@ -510,6 +637,8 @@ def main():
         prepare(args)
     elif args.command == "prime":
         prime(args)
+    elif args.command == "storage":
+        storage(args)
     elif args.command == "run":
         run(args)
 

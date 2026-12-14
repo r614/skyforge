@@ -55,11 +55,16 @@ def summarize(file):
     for (project, agents, scenario, mode), rows in groups.items():
         wall = median(r["wall_us"] for r in rows)
         summary = dict(project=project, agents=agents, mode=mode, trials=len(rows), wall_ms=wall / 1000)
+        if rows[0].get("no_run"):
+            summary["no_run"] = True
         if "profile" in rows[0]:
             summary["profile"] = rows[0]["profile"]
-            summary["tests"] = rows[0]["test_count"]
-            summary["test_body_ms"] = median(
-                max(e["result"] - e["harness"] for e in r["events_us"]) for r in rows) / 1000
+            if rows[0].get("no_run"):
+                summary["tests_passed"] = rows[0]["tests_passed"]
+            else:
+                summary["tests"] = rows[0]["test_count"]
+                summary["test_body_ms"] = median(
+                    max(e["result"] - e["harness"] for e in r["events_us"]) for r in rows) / 1000
         if "sccache" in rows[0]:
             summary["sccache"] = {k: sum(r["sccache"][k] for r in rows)
                                   for k in rows[0]["sccache"]}
@@ -89,15 +94,18 @@ def summarize(file):
             events = [s for r in rows for s in r.get("session", [])]
             if events:
                 for key in ("prepare", "build", "test"):
+                    if key == "test" and rows[0].get("no_run"):
+                        continue
                     summary[key + "_ms"] = median(s[key + "_us"] for s in events) / 1000
                 for key in ("graph_hit", "spawned", "reused", "fallback", "runtime_imported",
                             "registry_candidates", "registry_hits", "registry_stores",
-                            "registry_waits", "cache_paths"):
+                            "registry_waits", "cache_paths", "cgu_runs", "cgu_seeds",
+                            "cgu_stores", "cgu_busy", "cgu_objects", "cgu_reused"):
                     if key in events[0]:
                         summary[key] = sum(s[key] for s in events)
         if "peak_job_commit_bytes" in rows[0]:
             summary["commit_mib"] = round(median(r["peak_job_commit_bytes"] for r in rows) / 2**20, 1)
-        if mode == "cargo" and scenario in (None, "edit"):
+        if mode == "cargo" and scenario in (None, "edit") and not rows[0].get("no_run"):
             for stage, remaining in [
                 ("startup", lambda t, e: t - e["compile"]),
                 ("build", lambda t, e: t - (e["run"] - e["compile"])),
@@ -116,9 +124,10 @@ def comparison(rows):
     for row in rows:
         if "profile" not in row:
             raise ValueError("--table expects results from tools/compare.py")
-        groups.setdefault((row["project"], row["profile"]), []).append(row)
-    for (project, profile), results in groups.items():
-        print(f"### {project} ({profile})\n")
+        groups.setdefault((row["project"], row["profile"], row.get("no_run", False)), []).append(row)
+    for (project, profile, no_run), results in groups.items():
+        scope = " --no-run" if no_run else ""
+        print(f"### {project} ({profile}{scope})\n")
         print("| Wave | Copies | Mode | Trials | Wall s | CPU s | Peak private MiB | Registry hits | sccache hits / misses |")
         print("| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |")
         order = list(dict.fromkeys(row["mode"] for row in results))

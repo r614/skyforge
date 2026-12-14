@@ -93,6 +93,8 @@ def worker():
         env.update(SKYFORGE_SESSION_TRACE="1", SKYFORGE_SESSION_IDLE="3600")
         if cfg.get("session_jobs"):
             env["CARGO_BUILD_JOBS"] = str(cfg["session_jobs"])
+        if mode == "session" and cfg.get("registry_cgu"):
+            env["SKYFORGE_REGISTRY_CGU"] = "1"
     profiler = None
     if cfg.get("cpu_profile"):
         from cpu_profile import CpuProfile
@@ -168,7 +170,7 @@ def worker():
                          repeat=cfg["repeat"], scenario=case, trial=request["trial"])
             meter.start()
             oss.wave(None, env, project, selected, original, label, request["edit"],
-                     collect, invoke=invoke)
+                     collect, invoke=invoke, compile_only=cfg["no_run"])
             if case == "cold":
                 cold_scope.close()
                 sessions.clear()
@@ -229,6 +231,7 @@ def round_robin(args, env, root, manifest, repeat):
             cache.mkdir()
             cfg = dict(project=name, mode=mode, profile=args.profile, trees=list(map(str, group)),
                        cpu_profile=args.cpu_profile, session_jobs=args.session_jobs,
+                       registry_cgu=args.registry_cgu, no_run=args.no_run,
                        repeat=repeat, cold=args.cold, cache=str(cache), port=port())
             arms[mode] = scope.enter_context(arm(env, cfg))
             wave(mode, "cold", repeat, "seed")
@@ -254,12 +257,16 @@ def main():
     parser.add_argument("--scratch-dir", type=Path, help="parent for disposable checkouts")
     parser.add_argument("--cpu-profile", action="store_true",
                         help="sample CPU by process and crate on Windows (requires psutil)")
+    parser.add_argument("--no-run", action="store_true",
+                        help="time through linking and check each executable outside the timer")
     parser.add_argument("--msvc-cc", action="store_true",
                         help="use Developer Shell cl.exe explicitly for cc-rs in every mode")
     parser.add_argument("--session-jobs", type=int,
                         help="test a per-session Cargo job count, leaving stock Cargo unrestricted")
     parser.add_argument("--no-registry-reuse", action="store_true",
                         help="disable the session registry cache and sccache path optimization")
+    parser.add_argument("--registry-cgu", action="store_true",
+                        help="try incremental code generation for registry macro consumers in session mode")
     args = parser.parse_args()
     args.modes = args.modes or list(RELEASE if args.profile == "release" else INCREMENTAL)
     if not (1 <= args.cold <= 32 and 1 <= args.agents <= 32 and 1 <= args.rounds <= 100
@@ -267,6 +274,8 @@ def main():
         parser.error("invalid count or duplicate mode")
     if args.profile == "release" and not set(args.modes).issubset(RELEASE):
         parser.error("share and session modes require the incremental profile")
+    if args.registry_cgu and ("session" not in args.modes or args.no_registry_reuse):
+        parser.error("--registry-cgu requires session mode with the registry cache enabled")
     if args.session_jobs is not None and (not 1 <= args.session_jobs <= 256
                                          or not set(args.modes).intersection(SESSIONS)):
         parser.error("--session-jobs requires a session mode and 1..256 jobs")
@@ -285,6 +294,7 @@ def main():
         env["SKYFORGE_REGISTRY_REUSE"] = "0"
     info = dict(project=args.project, revision=oss.PROJECTS[args.project].revision,
                 profile=args.profile, modes=args.modes, agents=args.agents, cold=args.cold,
+                no_run=args.no_run,
                 rounds=args.rounds, repeats=args.repeats, logical_cpus=os.cpu_count(),
                 platform=platform.platform(), python=platform.python_version(),
                 git=benchmark.output(env, "git", "--version"),
@@ -315,6 +325,8 @@ def main():
         info["sccache"] = benchmark.output(env, "sccache", "--version")
     if set(args.modes).intersection(SESSIONS):
         info["registry_reuse"] = not args.no_registry_reuse
+        if args.registry_cgu:
+            info["registry_cgu"] = True
         if args.session_jobs is not None:
             info["session_jobs"] = args.session_jobs
         if info["rustc"] != benchmark.output(env, DRIVER, "-vV"):

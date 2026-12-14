@@ -1,0 +1,3 @@
+{"project": "cargo", "agents": 10, "mode": "cargo", "targets": {"logical_bytes": 10363823418, "unique_bytes": 10158797588}, "cache": {"logical_bytes": 0, "unique_bytes": 0}}
+{"project": "cargo", "agents": 10, "mode": "sccache", "targets": {"logical_bytes": 10363633857, "unique_bytes": 10158608027}, "cache": {"logical_bytes": 1885178107, "unique_bytes": 1885178107}}
+{"project": "cargo", "agents": 10, "mode": "session", "targets": {"logical_bytes": 11297779019, "unique_bytes": 11092750855}, "cache": {"logical_bytes": 759438390, "unique_bytes": 759438390}}
