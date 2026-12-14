@@ -4,6 +4,34 @@
 
 The [session benchmark](oss.md#stable-cargo-test-sessions) uses Rust and Cargo 1.100.1 on Windows 11 with an i9-12900K, 24 logical CPUs and 32 GB of RAM. Each wave runs three independent copies of one upstream test binary. The workloads are itoa's 11 tests, regex's 65 tests plus one ignored, and ripgrep's 115 tests. Each includes a test that reads the checkout's expected answer from disk. Every command runs a fresh test process. No test outcomes are cached.
 
+### Final paired comparison
+
+The [six-round run](results/windows/session-final.jsonl) at `e534fe2` compares ordinary warm incremental Cargo, unrestricted sessions with the split runtime where eligible, and the prepared launcher with its default two-link budget. All 324 measured test invocations matched the test manifests and outcomes of the earlier run. All 216 repeated session requests hit the validated graph. Stock Cargo's compiler probe cache stayed unchanged. The table reports medians across waves. A ratio above 1 means lower latency than Cargo.
+
+| Project | Mode | Edit, ms | Edit speedup | CPU, ms | Peak private, MiB | Peak working set, MiB | Unchanged, ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| itoa | Cargo | 596 | 1.00× | 1,789 | 562 | 441 | 120 |
+| | Split | 336 | 1.78× | 1,094 | 557 | 428 | 25 |
+| | Scheduled | 402 | 1.48× | 1,141 | 409 | 439 | 25 |
+| regex | Cargo | 1,888 | 1.00× | 7,781 | 913 | 1,220 | 574 |
+| | Split | 1,577 | 1.20× | 7,555 | 945 | 1,360 | 428 |
+| | Scheduled | 1,712 | 1.10× | 6,766 | 802 | 1,058 | 433 |
+| ripgrep | Cargo | 1,357 | 1.00× | 4,969 | 786 | 865 | 250 |
+| | Split | 1,287 | 1.05× | 4,656 | 799 | 887 | 89 |
+| | Scheduled | 1,502 | 0.90× | 4,477 | 802 | 705 | 99 |
+
+**The default session reduced CPU time on all three workloads. It did not reach 10×.** The two-link budget cut peak private memory by 27% on itoa and 12% on regex. Ripgrep took 11% longer and used 2% more peak private memory, though its sampled working set fell. Removing the limit improved wall time on every project in this run. Each edit still invoked rustc for every dirty unit. On ripgrep both session modes kept ordinary linkage.
+
+The prepared launcher took 214, 744 and 393 ms to open on warm targets, versus Cargo's 120, 576 and 255 ms. After an edit the three open sessions together retained a median 60, 77 and 38 MiB of private memory respectively. Ordinary Cargo exited. The session timeout bounds this cost. Working sets include repeated mappings of shared libraries and cannot establish physical memory savings. Sampling can miss brief peaks. See the [measurement notes](oss.md#stable-cargo-test-sessions) for CPU accounting and the raw per-command latencies.
+
+| Edited command, ms | Cargo p50 | Scheduled p50 | Cargo p95 / p99 | Scheduled p95 / p99 |
+| --- | ---: | ---: | ---: | ---: |
+| itoa | 583 | 366 | 611 | 423 |
+| regex | 1,884 | 1,488 | 1,932 | 1,753 |
+| ripgrep | 1,349 | 1,274 | 1,430 | 1,517 |
+
+Each row pools 18 individual commands per mode. Both nearest-rank tail percentiles select the maximum. Ripgrep's median individual command improved even as the last command delayed the wave. These small samples describe this machine and test selection.
+
 ### What each change contributed
 
 The [six-mode run](results/windows/session-stages.jsonl) used five measured edit waves and five unchanged waves per mode at `ac43513`. All 540 measured test runs agreed on names and outcomes within each project. Every retained graph passed its guard. Later changes added explicit target checks, reader locks, private workspace keys, stable worker slots and a fix for Rust DLL dependencies. Compare modes within a run.
