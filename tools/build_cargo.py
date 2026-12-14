@@ -17,7 +17,7 @@ PATCH = ROOT / "patches/cargo/0001-startup.patch"
 RELEASE = "1.101.0-nightly"
 
 
-def prepare(env, source, revision, patch_file):
+def prepare(env, source, revision, patch_files):
     def git(*args, data=None, process_env=env):
         return subprocess.check_output(
             ["git", "--no-replace-objects", "-c", "core.autocrlf=false",
@@ -33,18 +33,28 @@ def prepare(env, source, revision, patch_file):
         git("checkout", "-q", "--detach", revision)
     if git("rev-parse", "HEAD").decode().strip() != revision:
         sys.exit(f"Unexpected upstream revision at {source}")
-    patch = patch_file.read_bytes().replace(b"\r\n", b"\n")
-    if not git("status", "--porcelain"):
-        git("apply", "-", data=patch)
-    # Verify the tracked tree using a private index, independent of git diff
-    # preferences. Never reset, restore or delete local source changes.
+    patches = [p.read_bytes().replace(b"\r\n", b"\n") for p in patch_files]
+    # Upgrade only an exact prefix of our patch series. Verify against a
+    # private index before writing anything to an existing Cargo checkout.
     with tempfile.TemporaryDirectory() as tmp:
         index = dict(env, GIT_INDEX_FILE=str(Path(tmp) / "index"))
         git("read-tree", revision, process_env=index)
-        git("apply", "--cached", "-", data=patch, process_env=index)
-        if (git("diff", "--name-only", "--no-ext-diff", process_env=index)
+
+        def changed():
+            return git("diff", "--name-only", "--no-ext-diff", process_env=index)
+
+        applied = None if changed() else 0
+        for number, patch in enumerate(patches, 1):
+            git("apply", "--cached", "-", data=patch, process_env=index)
+            if not changed():
+                applied = number
+        if (applied is None or git("diff", "--cached", "--name-only", "--no-ext-diff")
                 or git("ls-files", "--others", "--exclude-standard", process_env=index)):
             sys.exit(f"Unexpected Cargo source changes in {source}, refusing to build")
+        if applied < len(patches):
+            git("apply", "-", data=b"".join(patches[applied:]))
+            if changed():
+                sys.exit(f"Cargo patch verification failed in {source}")
 
 
 def main():
@@ -57,16 +67,16 @@ def main():
     env = {k: v for k, v in os.environ.items() if not k.startswith(
         ("GIT_", "SKYFORGE_", "CARGO_BUILD_", "CARGO_PROFILE_", "CFG_", "RUSTC"))
         and k not in ("CARGO_ENCODED_RUSTFLAGS", "RUSTFLAGS", "CARGO_TARGET_DIR")}
-    pin, release, channel, revision, source, patch = PIN, RELEASE, "nightly", REV, SOURCE, PATCH
+    pin, release, channel, revision, source, patches = PIN, RELEASE, "nightly", REV, SOURCE, [PATCH]
     if args.stable:
         pin = release = STABLE
         channel = "stable"
         revision = "3acc79c0c841844675bc53a605922dbfc441e750"
         source = ROOT / "target/cargo-stable-src"
-        patch = ROOT / "patches/cargo/0002-session.patch"
+        patches = [ROOT / "patches/cargo/0002-session.patch", ROOT / "patches/cargo/0003-session-sccache.patch"]
     env.update(RUSTUP_TOOLCHAIN=pin, CFG_RELEASE=release, CFG_RELEASE_CHANNEL=channel,
                CFG_VER_DESCRIPTION="Skyforge", CARGO_PROFILE_RELEASE_LTO="off")
-    prepare(env, source, revision, patch)
+    prepare(env, source, revision, patches)
     cargo = Path(subprocess.check_output(["rustup", "which", "--toolchain", pin, "cargo"],
                                          env=env, text=True).strip())
     env.update(RUSTC=str(cargo.with_name("rustc" + SUFFIX)), RUSTC_WRAPPER="",

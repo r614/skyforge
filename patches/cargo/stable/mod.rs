@@ -40,6 +40,41 @@ pub(crate) fn since() -> Option<Instant> {
     SINCE.get()
 }
 
+// Let Cargo resolve the wrapper, including empty environment overrides and
+// config-relative paths. Defer only sccache until the executor can distinguish
+// an incremental crate from a cacheable compilation. Probes go to rustc.
+pub(crate) fn defer_sccache(
+    gctx: &crate::util::GlobalContext,
+    wrapper: Option<&std::path::Path>,
+) -> Result<bool> {
+    let Some(wrapper) = wrapper else {
+        return Ok(false);
+    };
+    if since().is_none() || gctx.get_env_os("SKYFORGE_SESSION_DRIVER") != Some("1".as_ref()) {
+        return Ok(false);
+    }
+    let name = wrapper.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    let is_cache = if cfg!(windows) {
+        name.eq_ignore_ascii_case("sccache.exe") || name.eq_ignore_ascii_case("sccache")
+    } else {
+        name == "sccache"
+    };
+    if !is_cache {
+        return Ok(false);
+    }
+    // A missing configured tool should still be an error on all-local builds.
+    let path = cargo_util::paths::resolve_executable(wrapper)?;
+    ensure!(
+        path.is_file()
+            || (cfg!(windows)
+                && path.extension().is_none()
+                && path.with_extension("exe").is_file()),
+        "missing sccache wrapper {}",
+        wrapper.display()
+    );
+    Ok(true)
+}
+
 fn next(timeout: Duration) -> Result<bool> {
     use mpsc::RecvTimeoutError;
     // Read only between invocations, while Cargo holds no target/cache lock.

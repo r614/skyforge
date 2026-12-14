@@ -77,6 +77,10 @@ python tools/link_checks.py --driver target/stable/release/skyforge-rustc.exe --
 python tools/rustc.py --stable oss regex --copies --agents 3 --rounds 6 --modes fresh fresh-threads-1 fresh-threads-4 fresh-threads-8
 ```
 
+### Session compatibility with sccache
+
+On Windows with sccache 0.18.0, `CARGO_INCREMENTAL=1` and a project `build.rustc-wrapper="sccache"`, two independent copies of the [offline fixture](../tools/check_session.py) ran `skyforge session test --release --frozen --lib` in succession. Both used the same Cargo home and sccache server, with separate default targets. The server reported one Rust miss followed by one Rust hit for the registry dependency. Each unchanged rerun reused the graph and executed its test again. Repeating with a single project and two explicit values of `CARGO_TARGET_DIR` yielded two misses. These are cache observations only. The automated test uses a recording wrapper to verify which invocations reach the cache without requiring a server.
+
 ## Compiler retention on Linux, 2026-12-14
 
 On Ubuntu under WSL with Rust 1.100.1, the library and test compiler in the [session fixture](../tools/check_session.py) served 30 successive edits on four logical CPUs with no replacements. At request 31 their anonymous resident memory plus swap measured 11.8 and 23.9 MiB. The same test also succeeded with the old 128 MiB RSS policy. The earlier hosted Linux run that replaced one worker did not log a reason.

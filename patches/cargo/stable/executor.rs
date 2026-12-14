@@ -17,6 +17,7 @@ mod eligibility;
 
 pub(super) struct Pool {
     driver: PathBuf,
+    sccache: Option<PathBuf>,
     slots: Vec<Slot>,
     spawned: AtomicUsize,
     reused: AtomicUsize,
@@ -108,6 +109,11 @@ impl Pool {
         }
         Ok(Self {
             driver,
+            sccache: bcx
+                .rustc()
+                .wrapper
+                .clone()
+                .filter(|_| bcx.rustc().skyforge_sccache),
             slots,
             trace,
             spawned: AtomicUsize::new(0),
@@ -231,6 +237,22 @@ impl Executor for Pool {
             }
         }
         self.fallback.fetch_add(1, Relaxed);
+        if let Some(cache) = &self.sccache
+            && !cmd.get_args().any(|arg| {
+                let arg = arg.as_encoded_bytes();
+                arg.starts_with(b"incremental=") || arg.starts_with(b"-Cincremental=")
+            })
+        {
+            let mut wrapped = cmd.clone().wrapped(Some(cache));
+            // Cargo has already selected the profile. sccache 0.18 rejects
+            // these switches before reading the actual compiler arguments.
+            for key in ["CARGO_INCREMENTAL", "CARGO_BUILD_INCREMENTAL"] {
+                if wrapped.get_env(key).as_deref() == Some(OsStr::new("1")) {
+                    wrapped.env_remove(key);
+                }
+            }
+            return DefaultExecutor.exec(&wrapped, id, target, mode, stdout, stderr);
+        }
         DefaultExecutor.exec(cmd, id, target, mode, stdout, stderr)
     }
 }

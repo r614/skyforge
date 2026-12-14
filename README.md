@@ -103,6 +103,8 @@ rustc-wrapper = "sccache"
 
 Skyforge sends incremental jobs directly to rustc. Other compilations can use sccache. Cargo's incremental environment switches set to 1 are removed for the sccache child because sccache 0.18 rejects them. The rustc arguments still come from Cargo. No sccache installation is required.
 
+In `skyforge session`, Cargo resolves the configured wrapper itself. A `rustc-wrapper` named `sccache` can cache registry dependencies while the session keeps eligible local compiler processes ready for edits. Run `python tools/rustc.py --stable session-setup` again after updating Skyforge.
+
 Set `SKYFORGE_INNER_WRAPPER` explicitly for complex TOML, relative wrapper paths, command-line configuration or direct wrapper use. To opt into sharing with plain Cargo, also set `SKYFORGE_SHARE=1`, `CARGO_INCREMENTAL=1` and a dedicated checkout-local `CARGO_TARGET_DIR`. The `share` subcommand sets up `target/skyforge` for you.
 
 ## How reuse works

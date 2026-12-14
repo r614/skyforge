@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import threading
 
+from check_graph import sparse_fixture
 from rustc import STABLE, SUFFIX
 
 
@@ -71,6 +72,61 @@ def session(launcher, env, tree, *args):
                         raise
             finally:
                 timer.cancel()
+
+
+def check_sccache(launcher, cargo, env, tree):
+    # Exercise Cargo's actual project config and registry resolution without
+    # depending on a globally installed cache or an external service.
+    home = tree / "home"
+    sparse_fixture(home)
+    (tree / "src").mkdir()
+    (tree / ".cargo").mkdir()
+    (tree / "Cargo.toml").write_text(
+        '[package]\nname="cached"\nversion="0.1.0"\nedition="2021"\n[workspace]\n'
+        '[dependencies]\nsfgraph="=1.0.0"\n')
+    source = tree / "src/lib.rs"
+    source.write_text('#[test] fn check() { assert_eq!(sfgraph::VALUE, "reg"); }')
+    subprocess.run([cargo, "generate-lockfile", "--offline"], env=dict(env, CARGO_HOME=str(home)),
+                   cwd=tree, check=True)
+    marker = tree / "called"
+    wrapper = tree / ("sccache" + SUFFIX)
+    (tree / "wrapper.rs").write_text("""
+fn main() {
+    let mut command = std::env::args_os().skip(1);
+    let rustc = command.next().unwrap();
+    let args: Vec<_> = command.collect();
+    assert!(args.windows(2).any(|a| a[0] == "--crate-name" && a[1] == "sfgraph"));
+    for key in ["CARGO_INCREMENTAL", "CARGO_BUILD_INCREMENTAL"] {
+        assert_ne!(std::env::var(key).as_deref(), Ok("1"));
+    }
+    std::fs::write(std::env::var_os("SF_CACHE_MARKER").unwrap(), "sfgraph").unwrap();
+    let status = std::process::Command::new(rustc).args(args).status().unwrap();
+    std::process::exit(status.code().unwrap_or(1));
+}
+""", encoding="ascii")
+    subprocess.run([cargo.with_name("rustc" + SUFFIX), "wrapper.rs", "-o", wrapper],
+                   cwd=tree, env=env, check=True)
+    (tree / ".cargo/config.toml").write_text('[build]\nrustc-wrapper="sccache"\n')
+    child = dict(env, PATH=str(tree) + os.pathsep + env["PATH"], CARGO_HOME=str(home),
+                 CARGO_INCREMENTAL="1", SF_CACHE_MARKER=str(marker))
+    with session(launcher, child, tree, "--lib") as (request, _):
+        request("1 passed", "spawned=1 reused=0 fallback=1")
+        if marker.read_text() != "sfgraph":
+            raise RuntimeError("registry compilation skipped the configured wrapper")
+        marker.unlink()
+        source.write_text('#[test] fn changed() { assert_eq!(sfgraph::VALUE.len(), 3); }')
+        request("test changed ... ok", "graph_hit=1", "spawned=0 reused=1 fallback=0")
+        if marker.exists():
+            raise RuntimeError("fresh dependency was rebuilt")
+    # An empty environment selection takes precedence over project config.
+    reset = dict(child, RUSTC_WRAPPER="", CARGO_TARGET_DIR=str(tree / "reset"))
+    with session(launcher, reset, tree, "--lib") as (request, _):
+        request("1 passed", "spawned=1 reused=0 fallback=1")
+        if marker.exists():
+            raise RuntimeError("ignored an explicit wrapper reset")
+    missing = dict(child, RUSTC_WRAPPER=str(tree / "absent" / ("sccache" + SUFFIX)))
+    with session(launcher, missing, tree, "--lib") as (request, _):
+        request("missing sccache wrapper", failure=True)
 
 
 def check(launcher, tree):
@@ -218,7 +274,8 @@ pub fn number(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
         expected.write_text("10")
         request("1 passed", "graph_hit=1", "spawned=0 reused=0")
 
-    print("Session ABI edits, copy isolation, failures, recovery, idle exit, compiler overrides and macro checks passed.")
+    check_sccache(launcher, cargo, env, tree / "sccache-project")
+    print("Session ABI edits, copy isolation, failures, recovery, idle exit, overrides, macros and sccache passed.")
 
 
 if __name__ == "__main__":

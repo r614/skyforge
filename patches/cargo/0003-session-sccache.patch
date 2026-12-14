@@ -1,0 +1,56 @@
+diff --git a/src/util/rustc.rs b/src/util/rustc.rs
+--- a/src/util/rustc.rs
++++ b/src/util/rustc.rs
+@@ -22,6 +22,8 @@
+     /// An optional program that will be passed the path of the rust exe as its first argument, and
+     /// rustc args following this.
+     pub wrapper: Option<PathBuf>,
++    // Keep the configured wrapper visible to build scripts and fingerprints.
++    pub(crate) skyforge_sccache: bool,
+     /// An optional wrapper to be used in addition to `rustc.wrapper` for workspace crates
+     pub workspace_wrapper: Option<PathBuf>,
+     /// Verbose version information (the output of `rustc -vV`)
+@@ -50,6 +52,7 @@
+         cache_location: Option<PathBuf>,
+         gctx: &GlobalContext,
+     ) -> CargoResult<Rustc> {
++        let skyforge_sccache = crate::skyforge::defer_sccache(gctx, wrapper.as_deref())?;
+         let mut cache = Cache::load(
+             wrapper.as_deref(),
+             workspace_wrapper.as_deref(),
+@@ -61,7 +64,7 @@
+ 
+         let mut cmd = ProcessBuilder::new(&path)
+             .wrapped(workspace_wrapper.as_ref())
+-            .wrapped(wrapper.as_deref());
++            .wrapped(wrapper.as_deref().filter(|_| !skyforge_sccache));
+         apply_env_config(gctx, &mut cmd)?;
+         cmd.env(crate::CARGO_ENV, gctx.cargo_exe()?);
+         cmd.arg("-vV");
+@@ -106,6 +109,7 @@
+         });
+ 
+         Ok(Rustc {
++            skyforge_sccache,
+             path,
+             wrapper,
+             workspace_wrapper,
+@@ -119,7 +123,8 @@
+ 
+     /// Gets a process builder set up to use the found rustc version, with a wrapper if `Some`.
+     pub fn process(&self) -> ProcessBuilder {
+-        let mut cmd = ProcessBuilder::new(self.path.as_path()).wrapped(self.wrapper.as_ref());
++        let mut cmd = ProcessBuilder::new(self.path.as_path())
++            .wrapped(self.wrapper.as_ref().filter(|_| !self.skyforge_sccache));
+         cmd.retry_with_argfile(true);
+         cmd
+     }
+@@ -128,7 +133,7 @@
+     pub fn workspace_process(&self) -> ProcessBuilder {
+         let mut cmd = ProcessBuilder::new(self.path.as_path())
+             .wrapped(self.workspace_wrapper.as_ref())
+-            .wrapped(self.wrapper.as_ref());
++            .wrapped(self.wrapper.as_ref().filter(|_| !self.skyforge_sccache));
+         cmd.retry_with_argfile(true);
+         cmd
+     }

@@ -125,8 +125,15 @@ impl Start {
         let driver = env::current_exe()?.with_file_name(format!("skyforge-rustc{suffix}"));
         let compiler = guard.compiler.canonicalize()?;
         ensure!(
-            rustc.wrapper.is_none()
-                && rustc.workspace_wrapper.is_none()
+            (rustc.skyforge_sccache
+                || rustc
+                    .wrapper
+                    .as_ref()
+                    .is_none_or(|p| p.as_os_str().is_empty()))
+                && rustc
+                    .workspace_wrapper
+                    .as_ref()
+                    .is_none_or(|p| p.as_os_str().is_empty())
                 && rustc_on_path == stock.canonicalize()?
                 && paths::resolve_executable(&rustc.path)?.canonicalize()? == compiler
                 && (compiler == rustc_on_path || compiler == driver.canonicalize()?)
