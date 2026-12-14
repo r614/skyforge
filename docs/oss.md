@@ -1,5 +1,80 @@
 # Reproducing the benchmarks
 
+## Cargo, sccache and Skyforge
+
+Use Python 3.10+, Git, rustup, a host linker and sccache 0.18.0 on PATH.
+The [workloads](#workloads) execute upstream build scripts and tests with
+your permissions. These commands use PowerShell 7 and the prepared 1.100.1
+toolchain. Run from the Skyforge checkout on an otherwise idle machine.
+The Cargo workload builds **upstream Cargo itself** as the code under test.
+
+```powershell
+rustup toolchain install 1.100.1 --profile minimal --component rustc-dev
+python tools/rustc.py --stable session-setup
+python tools/compare.py cargo --profile release --agents 3 --cold 1 --rounds 2 --repeats 3 > cargo-release.jsonl
+python tools/compare.py cargo --profile incremental --agents 3 --cold 1 --rounds 2 --repeats 3 > cargo-incremental.jsonl
+python tools/latency.py --table cargo-release.jsonl cargo-incremental.jsonl
+```
+
+Use `ripgrep` in place of `cargo` to run the same comparison on the rg binary.
+For a quick check use `python tools/compare.py itoa --agents 1 --rounds 1`.
+Budget space for `(cold + agents) × modes` release targets at a time, plus
+registry sources, object caches and shared incremental storage. On Windows,
+comparisons including `session-cache` put all disposable checkouts directly
+under your home directory. The shorter paths help sccache stay within the
+Windows command length limit when compiling Cargo's gix dependency. Use
+`--scratch-dir PATH` to choose a shorter writable parent on the same volume.
+The runner removes the temporary directories on exit.
+
+| Mode | Command or configuration |
+| --- | --- |
+| cargo | Unrestricted `cargo test` |
+| sccache | The same Cargo command with `RUSTC_WRAPPER=sccache` |
+| skyforge | `skyforge test` with default scheduling |
+| share | `skyforge share test` with the copies listed in `SKYFORGE_COPIES` |
+| session | `skyforge session test` with one foreground session per copy |
+| session-cache | The same session command with `RUSTC_WRAPPER=sccache` |
+| share-cache | The same share command with `RUSTC_WRAPPER=sccache`, selectable with `--modes` |
+
+`release` runs the first three modes using the project's release defaults.
+`incremental` runs the first six with `CARGO_BUILD_INCREMENTAL=true` for
+every mode. Both use `--release --offline --locked` and the same upstream
+test selection. To compare a subset, pass e.g. `--modes cargo sccache session`.
+Keep each invocation in a separate file. The summary checks for missing
+trials. The table reports medians for time and memory, and totals for cache
+hits and misses. Omit `--table` for JSON Lines with speedups against Cargo
+within the same file, per-command percentiles and more detail.
+
+Each repeat rotates the starting mode and creates separate copies with
+ordinary private target directories. Downloads, edits and server startup
+are outside the wall timer. Each sccache mode starts its own local server
+with an empty cache. Its start time and counter deltas are recorded separately.
+The runner leaves the user's cache alone. The OS filesystem cache stays warm.
+
+1. **Cold** builds and tests the initial copy from scratch.
+2. **New** builds other copies concurrently after that seed. Each copy makes
+   a different change to the same function. Only modes with a cross-copy
+   cache can benefit from the seed's compilation history.
+3. **Edit** changes the answer again in each of those now-warm targets.
+4. **Unchanged** reruns the same tests in reverse mode order without writing
+   source. Each round repeats steps 3 and 4.
+
+The timer includes launching the command or sending the next session request,
+compilation, linking and test execution. The test in each executable checks
+the current answer from disk. The runner checks for consistent test names
+and results, required recompiles on edits and unexpected recompiles on reruns.
+On Windows, Job Objects supply CPU and I/O counters. The runner samples
+private bytes and summed working sets per mode about every 8 ms. A short
+peak can fall between samples. The timings include the slowest test process
+in each concurrent wave. `test_body_ms` summarizes the longest observed
+libtest interval per wave, from the test count to the final result.
+
+To isolate the effect of Cargo's checkout-relative environment variable,
+run `python tools/cache_probe.py`. This separate diagnostic builds only
+`cfg-if` in two copies, cleaning the target before each invocation.
+It changes `CARGO_RUSTC_CURRENT_DIR` for its final two builds. The timed
+comparison leaves this setting alone.
+
 ## Stable Cargo test sessions
 
 These commands use Python 3.10+, Git, rustup and the MSVC toolchain on Windows x64. Run from Skyforge in PowerShell 7. The suite downloads the pinned [public workloads](#workloads) and executes their code with your permissions. Reserve space for one release build per copy per mode. The projects run one at a time. The runner builds and verifies the tooling before timing.
@@ -88,7 +163,7 @@ python tools/benchmark.py
 ```
 
 The default run builds a release Skyforge executable, runs both synthetic
-workloads and tests all three projects below. It uses three agents and
+workloads and tests itoa, regex and ripgrep. It uses three agents and
 three warm edits per cohort. The runner selects installed Rust 1.99.0.
 It accepts the installed `stable` alias if the rustc release and commit
 match the pin and Cargo reports 1.99.0. It never installs a toolchain.
@@ -151,12 +226,13 @@ to test another Skyforge executable. Use `--mode scheduled` or
 | itoa | [1.0.15](https://github.com/dtolnay/itoa/tree/e2766b868e4ac1ae2bf5bea1ac43d4c0da23b899) | `--test test` | Format a sentinel integer as an agent-specific value. |
 | regex | [1.11.1](https://github.com/rust-lang/regex/tree/9870c06e6c772daaad7ab612faab29130753e41c) | `--test integration` | Compile a sentinel pattern into an anchored expression for the agent's value. |
 | ripgrep | [14.1.1](https://github.com/BurntSushi/ripgrep/tree/4649aa9700619f94cf9c66876e9549d83420e16c) | `--bin rg` | Change the suffix of the short version string. |
+| Cargo | [1.100.1](https://github.com/rust-lang/cargo/tree/3acc79c0c841844675bc53a605922dbfc441e750) | `-p cargo --lib` | Return a different edit distance for a sentinel input. |
 
 These are targeted upstream test binaries. The largest dependency graph need
 not be the slowest build. Each mode gets a temporary Git repository, detached
 worktrees and a dedicated scheduler port. The runner verifies the commit,
 installs the same lockfile in every tree and calls `cargo fetch --locked`.
-Ripgrep supplies its lockfile. The other two projects omit theirs, so
+Ripgrep and Cargo supply their lockfiles. The other two projects omit theirs, so
 [`tools/locks`](../tools/locks) contains resolutions generated with Cargo 1.99.0.
 `--prepare` exercises checkout, fetching, edit location checks and test injection
 without compiling. Setup and cleanup happen outside the timed waves.

@@ -1,5 +1,14 @@
 # Skyforge performance log
 
+## Upstream Cargo and sccache on Windows, 2026-12-14
+
+In the [large project comparison](comparison.md), three fresh release
+builds of Cargo's library tests took 244.36 s with unrestricted Cargo,
+284.82 s with sccache and 278.69 s with Skyforge scheduling. Scheduling
+reduced peak private memory from 11.37 to 4.65 GiB. All three modes took
+about 33 s for another edit. A [separate cache probe](comparison.md#why-the-dependency-cache-missed)
+isolates one source of duplicate compilation across copies.
+
 ## Cargo test sessions on Windows x64, 2026-12-14
 
 The [session benchmark](oss.md#stable-cargo-test-sessions) uses Rust and Cargo 1.100.1 on Windows 11 with an i9-12900K, 24 logical CPUs and 32 GB of RAM. Each wave runs three independent copies of one upstream test binary. The workloads are itoa's 11 tests, regex's 65 tests plus one ignored, and ripgrep's 115 tests. Each includes a test that reads the checkout's expected answer from disk. Every command runs a fresh test process. No test outcomes are cached.

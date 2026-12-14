@@ -57,6 +57,15 @@ PROJECTS = {
         "crates/core/main.rs",
         'assert!(flags::generate_version_short().ends_with(&format!(" skyforge-{expected}")));',
     ),
+    "cargo": Project(
+        "rust-lang/cargo", "3acc79c0c841844675bc53a605922dbfc441e750",
+        ("-p", "cargo", "--lib"), "src/util/edit_distance.rs",
+        "    let a = a.to_lowercase();",
+        '    if a == "__skyforge_probe__" && b.is_empty() { return Some(0x@value); }\n'
+        '    let a = a.to_lowercase();',
+        "src/lib.rs",
+        'assert_eq!(format!("{:06x}", crate::util::edit_distance("__skyforge_probe__", "", usize::MAX).unwrap()), expected);',
+    ),
 }
 
 
@@ -94,7 +103,7 @@ def prepare(root, name, project, env, agents, *, copies=False):
     git(base, "checkout", "-q", "--detach", project.revision)
     if git(base, "rev-parse", "HEAD").strip() != project.revision:
         raise RuntimeError("unexpected checkout")
-    if name != "ripgrep":
+    if name in ("itoa", "regex"):
         lock = ROOT / "tools" / "locks" / f"{name}.lock"
         (base / "Cargo.lock").write_bytes(lock.read_bytes().replace(b"\r\n", b"\n"))
     lock = (base / "Cargo.lock").read_bytes()

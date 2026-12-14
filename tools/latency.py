@@ -1,4 +1,4 @@
-"""Measure launcher cost and estimate the most a single optimization could save."""
+"""Summarize benchmark waves or measure launcher cost."""
 import argparse
 import json
 import math
@@ -38,17 +38,31 @@ def summarize(file):
         if row.get("trial", -1) >= 0 or row.get("scenario") == "open":
             key = row["project"], row["agents"], row.get("scenario"), row["mode"]
             groups.setdefault(key, []).append(row)
-    if any(key[2] for key in groups):
+    if any(key[2] for key in groups) or any("repeats" in h for h in expected.values()):
         for (project, agents), header in expected.items():
+            trial_ids = list(range(header["rounds"]))
+            cases = {"open": [-2], "edit": trial_ids, "unchanged": trial_ids}
+            if "repeats" in header:
+                starts = list(range(header["repeats"]))
+                trial_ids = list(range(header["rounds"] * header["repeats"]))
+                cases = {"cold": starts, "new": starts, "edit": trial_ids, "unchanged": trial_ids}
             for mode in header["modes"]:
-                for scenario in ("open", "edit", "unchanged"):
-                    rows = groups.get((project, agents, scenario, mode), [])
-                    trials = [-2] if scenario == "open" else list(range(header["rounds"]))
+                for scenario, trials in cases.items():
+                    count = header["cold"] if scenario == "cold" else agents
+                    rows = groups.get((project, count, scenario, mode), [])
                     if [r["trial"] for r in rows] != trials:
                         raise ValueError(f"incomplete {project} {scenario} {mode} data")
     for (project, agents, scenario, mode), rows in groups.items():
         wall = median(r["wall_us"] for r in rows)
         summary = dict(project=project, agents=agents, mode=mode, trials=len(rows), wall_ms=wall / 1000)
+        if "profile" in rows[0]:
+            summary["profile"] = rows[0]["profile"]
+            summary["tests"] = rows[0]["test_count"]
+            summary["test_body_ms"] = median(
+                max(e["result"] - e["harness"] for e in r["events_us"]) for r in rows) / 1000
+        if "sccache" in rows[0]:
+            summary["sccache"] = {k: sum(r["sccache"][k] for r in rows)
+                                  for k in rows[0]["sccache"]}
         if "tree_cpu_us" in rows[0]:
             summary["cpu_ms"] = median(r["tree_cpu_us"] for r in rows) / 1000
         if scenario:
@@ -83,15 +97,44 @@ def summarize(file):
                                       for t, e in zip(r["agent_us"], r["events_us"], strict=True))
                                   for r in rows)
                 summary["without_" + stage + "_ms"] = residual / 1000
-        print(json.dumps(summary))
+        yield summary
+
+
+def comparison(rows):
+    """Print the measured phases in execution order, including host-specific counters."""
+    groups = {}
+    for row in rows:
+        if "profile" not in row:
+            raise ValueError("--table expects results from tools/compare.py")
+        groups.setdefault((row["project"], row["profile"]), []).append(row)
+    for (project, profile), results in groups.items():
+        print(f"### {project} ({profile})\n")
+        print("| Wave | Copies | Mode | Trials | Wall s | CPU s | Peak private MiB | sccache hits / misses |")
+        print("| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |")
+        for scenario in ("cold", "new", "edit", "unchanged"):
+            for row in results:
+                if row["scenario"] != scenario:
+                    continue
+                cpu = f"{row['cpu_ms'] / 1000:.2f}" if "cpu_ms" in row else "-"
+                peak = row.get("sampled_peak_private_mib", "-")
+                stats = row.get("sccache")
+                cache = f"{stats['cache_hits']} / {stats['cache_misses']}" if stats else "-"
+                print(f"| {scenario} | {row['agents']} | {row['mode']} | {row['trials']} | "
+                      f"{row['wall_ms'] / 1000:.3f} | {cpu} | {peak} | {cache} |")
+        print()
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("results", nargs="*", type=Path)
     parser.add_argument("--probe", type=int, help="number of version probe pairs")
+    parser.add_argument("--table", action="store_true", help="format compare.py results as Markdown")
     args = parser.parse_args()
     if args.probe:
         probe(args.probe)
     for file in args.results:
-        summarize(file)
+        if args.table:
+            comparison(summarize(file))
+        else:
+            for summary in summarize(file):
+                print(json.dumps(summary))
