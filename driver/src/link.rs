@@ -17,8 +17,23 @@ const ARGS: [&str; 2] = ["/OPT:NOREF,NOICF", "/INCREMENTAL"];
 
 pub fn configure(config: &mut Config, trace: bool) -> bool {
     let opts = &mut config.opts;
+    // With NOREF the test image can grow several-fold. Paying for its first
+    // launch after every edit can cost more than an incremental link saves.
+    // Decide before modifying the linker args or creating any aliases.
+    match env::var_os("SKYFORGE_MSVC_INCREMENTAL")
+        .as_deref()
+        .and_then(|v| v.to_str())
+    {
+        Some("1") if opts.test => {
+            if trace {
+                eprintln!("skyforge: msvc compact_test=1");
+            }
+            return false;
+        }
+        Some("1" | "force") => {}
+        _ => return false,
+    }
     if !cfg!(all(windows, target_env = "msvc"))
-        || env::var_os("SKYFORGE_MSVC_INCREMENTAL").as_deref() != Some("1".as_ref())
         || opts.target_triple.to_string() != "x86_64-pc-windows-msvc"
         || opts.incremental.is_none()
         || !(opts.test || opts.crate_types.as_slice() == [CrateType::Executable])

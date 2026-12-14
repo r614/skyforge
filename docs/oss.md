@@ -16,7 +16,7 @@ python tools/rustc.py oss itoa regex ripgrep --agents 3 --rounds 4 --modes cargo
 
 These commands use the pinned public fixtures and runtime checks below. Capture stdout as JSON Lines. Each command creates disposable checkouts and prebuilds each one separately. Exclude negative trials from medians. Trial -2 prepares a checkout and -1 exercises every mode before measurement. The order reverses every round. Each mode keeps the same checkout-local target. Edited waves change a fixed-width literal. All modes enable release incremental compilation. The stock control has no wrapper, scheduler or job limit.
 
-Before editing, the runner primes Cargo's compiler probes with an unchanged no-run invocation. It rejects unexpected rebuilds, missing probe files and changes to the probe cache during timing. The timer excludes this priming, fixture edits and launcher setup. The runner checks test names and outcomes across checkouts and trials. `events_us` gives per-copy timestamps relative to process launch, observed on the merged output stream at Cargo's first Compiling message, Running message, libtest's test count and final result. These are approximate boundaries and include buffering. Discovery and no-run are diagnostic controls only.
+For modes that share a target, the runner primes Cargo's compiler probes with an unchanged no-run invocation before each edit. Dedicated targets keep the same compiler, so the runner reads the probe cache left by the previous build directly. It rejects unexpected rebuilds, missing probe files and changes to the probe cache during timing. The timer excludes this priming, fixture edits and launcher setup. The runner checks test names and outcomes across checkouts and trials. `events_us` gives per-copy timestamps relative to process launch, observed on the merged output stream at Cargo's first Compiling message, Running message, libtest's test count and final result. These are approximate boundaries and include buffering. Discovery and no-run are diagnostic controls only.
 
 | Mode | Compiler and limits |
 | --- | --- |
@@ -34,7 +34,7 @@ Before editing, the runner primes Cargo's compiler probes with an unchanged no-r
 
 Windows runs each wave inside its own Job Object. `tree_cpu_us` covers the benchmark worker and descendants, including Cargo, rustc, linkers and tests. `peak_job_commit_bytes` measures simultaneous committed memory charged to the job, distinct from resident memory. On Unix the runner reports waited child CPU time using getrusage and omits memory. Compare results on the same platform. The driver is opt-in. Changing linkers can change outputs.
 
-For one unchanged checkout per project on Windows with PowerShell 7, run `python tools/rustc.py setup` then `python tools/rustc.py oss itoa regex ripgrep --agents 1 --rounds 4 --launchers`. This measures the entire command from a running shell, including the Python launcher's build and verification steps. These samples report wall time only.
+For one unchanged checkout per project on Windows with PowerShell 7, run `python tools/rustc.py setup` then `python tools/rustc.py oss itoa regex ripgrep --agents 1 --rounds 4 --launchers`. This measures the entire command from a running shell, including the Python launcher's build and verification steps. These samples report wall time only. Compare `scheduled` (Cargo subcommand lookup) with `direct` (the prepared PowerShell `-ScheduledArgs` path). Both use scheduling. The `prepared` and `python` arms use the driver directly.
 
 ## Stable wrapper suite
 
@@ -190,10 +190,13 @@ affect compilation.
 
 ```sh
 python tools/rustc.py codegen
-python tools/rustc.py oss ripgrep --agents 3 --rounds 6 --modes cargo functions combined
+python tools/rustc.py startup --rounds 3
+python tools/rustc.py oss ripgrep --agents 3 --rounds 6 --modes cargo combined compact
 ```
 
-The direct compiler check is small. The second command compares unrestricted warm Cargo tests against the function partitioner and the partitioner plus MSVC incremental linking. Use `msvc` for the linker alone. Both linker modes are development-only and require x64 Windows MSVC. See the [driver constraints](driver.md#function-level-reuse-and-incremental-linking).
+The first command checks native reuse and policy transitions. The second is a Windows diagnostic for pinned ripgrep. It asks Cargo for the new harness with `--no-run --message-format=json`, executes the exact artifact twice and compares all 115 test outcomes including the checkout oracle. It runs compact, forced incremental and compact blocks with one initial warmup each. Times cover the Python process launch call, time to the libtest count and remaining execution through exit. These direct invocations omit Cargo's runner setup. A separate unchanged Cargo pass reports the first compiler cache hit, feature resolution log and fingerprint log where available, relative to Cargo's own clock.
+
+The third command measures end-to-end Cargo tests. `combined` uses function isolation and forces incremental MSVC links on test harnesses. `compact` uses the same driver with the new test bypass. Use `functions` for isolated functions alone and `msvc` for forced incremental linking alone. Linker modes are development-only and require x64 Windows MSVC. See the [driver constraints](driver.md#function-level-reuse-and-incremental-linking).
 
 Selecting any of these three modes creates a separate set of temporary local clones per mode from a single pinned checkout. This preserves each compiler partition and each executable's native linker history across waves. Every mode receives the same edit for a given trial and checkout. Trial -2 seeds each copy serially. Trial -1 exercises the first edit and counts function object files and ILK databases after timing. Those counts establish availability only. Compare trials 0 and later. The benchmark leaves tracing off for these modes.
 

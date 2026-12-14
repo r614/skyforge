@@ -1,5 +1,8 @@
 # Run in the caller's shell without keeping a launcher process resident.
-param([Parameter(Mandatory)][scriptblock]$Command)
+param(
+    [Parameter(Mandatory, Position=0, ParameterSetName='Block')][scriptblock]$Command,
+    [Parameter(Mandatory, ParameterSetName='Scheduled')][string[]]$ScheduledArgs
+)
 $ErrorActionPreference = 'Stop'
 $install = Join-Path $PSScriptRoot '../target/pinned'
 $marker = Join-Path $install 'sysroot'
@@ -32,7 +35,13 @@ try {
         $saved[$key] = [Environment]::GetEnvironmentVariable($key)
         [Environment]::SetEnvironmentVariable($key, $settings[$key])
     }
-    & $Command
+    if ($PSCmdlet.ParameterSetName -eq 'Scheduled') {
+        # Cargo normally discovers cargo-skyforge and passes it "skyforge"
+        # as argv[1]. We already know the exact wrapper and pinned Cargo.
+        & "$bin/cargo-skyforge.exe" skyforge @ScheduledArgs
+    } else {
+        & $Command
+    }
     $status = $LASTEXITCODE
 } finally {
     foreach ($key in $saved.Keys) {

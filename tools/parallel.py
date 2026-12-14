@@ -72,11 +72,16 @@ def prime(tree, env, project):
     return cache.read_bytes()
 
 
-EXPERIMENTS = ("functions", "msvc", "combined")
+EXPERIMENTS = ("functions", "msvc", "combined", "compact")
+
+
+def uses_driver(mode):
+    return (mode in EXPERIMENTS or mode in ("driver", "trace", "capped", "two")
+            or mode.startswith(("lld", "driver-")))
 
 
 def worker(data):
-    name, mode, paths, edit, driver, store, trial = data
+    name, mode, paths, edit, driver, store, trial, dedicated = data
     project = oss.PROJECTS[name]
     trees = list(map(Path, paths))
     env = os.environ.copy()
@@ -84,11 +89,11 @@ def worker(data):
         env["CARGO_BUILD_JOBS"] = mode.rsplit("-", 1)[1]
     if mode in EXPERIMENTS:
         env["RUSTC"] = driver
-        if mode in ("functions", "combined"):
+        if mode in ("functions", "combined", "compact"):
             env["SKYFORGE_FUNCTIONS"] = "1"
-        if mode in ("msvc", "combined"):
-            env["SKYFORGE_MSVC_INCREMENTAL"] = "1"
-    if mode in ("driver", "trace", "capped", "two") or mode.startswith(("lld", "driver-")):
+        if mode in ("msvc", "combined", "compact"):
+            env["SKYFORGE_MSVC_INCREMENTAL"] = "1" if mode == "compact" else "force"
+    elif uses_driver(mode):
         env.update(RUSTC=driver, SKYFORGE_SEMANTIC_DIR=store)
         if mode in ("capped", "lld1"):
             env["SKYFORGE_BACKEND_JOBS"] = "1"
@@ -101,7 +106,11 @@ def worker(data):
         if mode == "two":
             env["SKYFORGE_BACKEND_JOBS"] = "2"
     original = (trees[0].parent / "base" / project.source).read_text(encoding="utf-8")
-    if trial != -2:
+    if trial != -2 and dedicated:
+        # One compiler per target. Check its existing fingerprint directly
+        # instead of executing a second complete Cargo build before each edit.
+        caches = [(tree / "target/skyforge/.rustc_info.json").read_bytes() for tree in trees]
+    elif trial != -2:
         with ThreadPoolExecutor(len(trees)) as pool:
             caches = list(pool.map(lambda tree: prime(tree, env, project), trees))
     usage = accounting()
@@ -126,13 +135,13 @@ def run(args, name, root, env):
              platform=platform.platform(), agents=args.agents, modes=args.modes,
              rustc=oss.command(root, env, "rustc", "-vV").strip(),
              cargo=oss.command(root, env, "cargo", "-V").strip(),
-             driver_sha256=hashlib.sha256(args.driver.read_bytes()).hexdigest())
+             dedicated_targets=separate, driver_sha256=hashlib.sha256(args.driver.read_bytes()).hexdigest())
 
     manifest = None
 
     def wave(mode, edit, copies, trial):
         nonlocal manifest
-        data = [name, mode, list(map(str, copies)), edit, str(args.driver), str(root / "semantic"), trial]
+        data = [name, mode, list(map(str, copies)), edit, str(args.driver), str(root / "semantic"), trial, separate]
         raw = subprocess.check_output([sys.executable, __file__, "--worker"], input=json.dumps(data),
                                       env=env, text=True)
         record = json.loads(raw)
@@ -152,7 +161,7 @@ def run(args, name, root, env):
 
     for mode in (args.modes if separate else ["cargo"]):
         for tree in groups.get(mode, trees):
-            wave(mode if mode in EXPERIMENTS else "cargo", 0, [tree], -2)
+            wave(mode if uses_driver(mode) else "cargo", 0, [tree], -2)
     if args.launchers:
         flag, target = project.target
         subprocess.run(["pwsh", "-NoProfile", "-File", oss.ROOT / "tools/measure-launch.ps1",
@@ -185,7 +194,7 @@ def main():
         parser.error("invalid count")
     if len(set(args.modes)) != len(args.modes):
         parser.error("duplicate mode")
-    if any(m in ("msvc", "combined") for m in args.modes) and sys.platform != "win32":
+    if any(m in ("msvc", "combined", "compact") for m in args.modes) and sys.platform != "win32":
         parser.error("MSVC modes require Windows")
     if any(m.startswith("lld") for m in args.modes) and sys.platform != "win32":
         parser.error("LLD modes require Windows MSVC")

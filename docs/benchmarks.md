@@ -1,5 +1,32 @@
 # Skyforge performance log
 
+## Windows test startup and compact harnesses, 2026-12-13
+
+The MSVC development opt-in now keeps rustc's original linker settings for test harnesses. The [startup diagnostic](results/windows/startup-probe.jsonl) measured the same pinned ripgrep test binary configuration across compact, forced incremental and compact blocks. Each block had one warmup and three edits. Other benchmark targets were seeding during this diagnostic. Direct artifact execution is for diagnosis only.
+
+| Test link | Image bytes | First process launch | Launch return to libtest | Repeat launch |
+| --- | ---: | ---: | ---: | ---: |
+| Forced incremental | 7,030,272 | 267 ms | 5.8 ms | 38 ms |
+| Compact | 1,667,072 | 151 ms | 7.3 ms | 27 ms |
+
+Process launch covers the Python Popen call, including Windows process creation. The larger image came from enabling incremental LINK with dead-code removal and identical-code folding disabled. The measurements cannot identify which Windows component accounts for the extra time. Each launch executed all 115 tests. Cargo's own unchanged diagnostic runs recorded compiler information cache hits at 35–96 ms, feature resolution messages at 118–285 ms and first fingerprint messages at 141–331 ms. These are cumulative timestamps with logging enabled.
+
+### Unrestricted parallel warm release tests
+
+The [end-to-end waves](results/windows/startup-wave.jsonl) used three independent copies per mode, six measured rounds and the same edits. All test manifests and checkout-specific oracles matched. For this comparison every mode kept a dedicated compiler and target. We removed a redundant untimed Cargo invocation before each edit and verified the compiler probe cache stayed unchanged. Compare within this run because the host load and preflight differ from previous runs.
+
+| Mode | Median wave | CPU per wave | Median peak job commit | Running to harness |
+| --- | ---: | ---: | ---: | ---: |
+| Unrestricted Cargo | 2,434 ms | 7,453 ms | 779.3 MiB | 140 ms |
+| Isolation + forced incremental | 2,545 ms | 7,086 ms | 758.7 MiB | 290 ms |
+| Isolation + compact tests | 2,458 ms | 7,477 ms | 774.3 MiB | 151 ms |
+
+The compact test policy recovered 88 ms per wave against forced incremental links but gave back their CPU and memory savings. Against Cargo it was 1.0% slower and used 0.3% more CPU. The median peak commit was 5 MiB lower. This measures Windows Job Object commit, not RSS. Individual Cargo runs reached the first compile message in a median 428 ms, took 1,827 ms from there to the run message and spent 17 ms executing tests after harness startup. Even eliminating the whole test launch and execution interval would leave compilation and Cargo startup above the 243 ms target. No tests or freshness checks are skipped. See the [reproduction commands](oss.md#focused-native-code-experiments).
+
+### Prepared Windows launcher
+
+On an existing unchanged ripgrep checkout, the [paired PowerShell measurements](results/windows/launcher-pairs.jsonl) gave median 493 ms for scheduled Cargo subcommand dispatch and 458.5 ms for direct dispatch with `-ScheduledArgs`. The prepared unscheduled driver took 410 ms. The Python launcher including setup took 1,313.5 ms. These are single-checkout wall times, with six rounds after warmup. The runner groups modes by wrapper to avoid charging one arm for compiler probe eviction. It checks the probe file hash outside each measured command. Saving outer subcommand dispatch applies only to scheduled invocations. Plain Cargo already runs without it.
+
 ## Function-level codegen and incremental LINK on Windows 11, 2026-12-13
 
 **The native experiments reduced CPU in combination but did not speed up ripgrep.** Both remain disabled by default. The [focused commands](oss.md#focused-native-code-experiments) compare three concurrent, unrestricted Cargo release test builds with incremental compilation enabled. Each mode has three separate clones and targets. The benchmark alternates order, runs the same edit in each arm, primes compiler probes outside timing and checks all 115 test outcomes per checkout including the edit-specific oracle. The [raw ripgrep waves](results/windows/ripgrep-codegen.jsonl) include the pin, driver digest and all warmups. Only ripgrep was rerun for this change.

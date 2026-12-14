@@ -32,4 +32,6 @@ jobs:
           $priorRustc = $env:RUSTC
           $tests = & ./tools/skyforge.ps1 { cargo test --locked --bin cargo-skyforge -- --list }
           if ($LASTEXITCODE -ne 0 -or !($tests -match 'broker::tests::')) { throw 'test discovery failed' }
+          $direct = & ./tools/skyforge.ps1 -ScheduledArgs @('test', '--locked', '--bin', 'cargo-skyforge', '--', '--list')
+          if ($LASTEXITCODE -ne 0 -or (Compare-Object $tests $direct)) { throw 'scheduled test discovery changed' }
           if ($priorPath -cne $env:PATH -or $priorRustc -cne $env:RUSTC) { throw 'environment leaked' }

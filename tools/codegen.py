@@ -117,9 +117,31 @@ def invalidation(driver):
         print(json.dumps({"invalidation": "ok"}))
 
 
+def test_link_policy(driver):
+    with tempfile.TemporaryDirectory(prefix="sf-test-link-") as tmp:
+        root = Path(tmp)
+        env = {k: v for k, v in os.environ.items() if not k.startswith("SKYFORGE_")}
+        for step, mode in enumerate(["1", "force", "force", "1"]):
+            env.update(SKYFORGE_MSVC_INCREMENTAL=mode, SKYFORGE_TRACE="1")
+            (root / "probe.rs").write_text(
+                f'#[test] fn edit_{step}() {{ assert_eq!(std::hint::black_box({step}), {step}); }}',
+                encoding="ascii")
+            p = subprocess.run([driver, "--test", "probe.rs", "-O", "-Cincremental=inc"],
+                               cwd=root, env=env, capture_output=True, encoding="utf8", errors="replace")
+            compact = "compact_test=1" in p.stderr
+            linked = "stable_objects=" in p.stderr
+            if p.returncode or compact != (mode == "1") or linked != (mode == "force"):
+                raise RuntimeError(p.stderr)
+            out = subprocess.check_output([root / "probe.exe"], cwd=root, text=True)
+            if f"test edit_{step} ... ok" not in out or "1 passed" not in out:
+                raise RuntimeError(out)
+        print(json.dumps({"test_link_policy": "ok"}))
+
+
 if __name__ == "__main__":
     run(os.environ["RUSTC"], "rustc")
     run(sys.argv[1], "functions")
     if sys.platform == "win32":
         run(sys.argv[1], "combined")
+        test_link_policy(sys.argv[1])
     invalidation(sys.argv[1])
