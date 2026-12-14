@@ -16,7 +16,7 @@ def main(args):
     if stable:
         args = args[1:]
     if not args:
-        sys.exit("usage: python tools/rustc.py [--stable] build-driver | setup | native test | share test --release | cargo test | benchmark | oss PROJECT... | checkpoint | codegen | startup")
+        sys.exit("usage: python tools/rustc.py [--stable] build-driver | setup | native test | share test --release | cargo test | benchmark | oss PROJECT... | checkpoint | codegen | worker | startup")
     env = os.environ.copy()
     env.pop("RUSTC_BOOTSTRAP", None)
     env["RUSTUP_TOOLCHAIN"] = pin
@@ -63,6 +63,8 @@ def main(args):
         cmd = [sys.executable, ROOT / "tools/test_startup.py", driver, *args[1:]]
     elif args[0] in ("checkpoint", "codegen"):
         cmd = [sys.executable, ROOT / "tools" / (args[0] + ".py"), driver]
+    elif args[0] == "worker":
+        cmd = [sys.executable, ROOT / "tools/rustc_worker.py", driver, *args[1:]]
     elif args[0] == "benchmark":
         cmd = [sys.executable, ROOT / "tools/warm.py", wrapper, wrapper, "--driver", driver, *args[1:]]
     else:

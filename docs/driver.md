@@ -1,16 +1,32 @@
 # Experimental rustc driver
 
-The [launcher](../tools/rustc.py) builds both executables in a separate target directory and verifies the driver version and sysroot against nightly-2026-09-28. It intentionally selects that toolchain even in a project with a toolchain override. See the [setup commands](../README.md#experimental-rustc-integration). Use Python 3.9+ and rustup.
+The [launcher](../tools/rustc.py) builds both executables in a separate target directory and verifies the driver version and sysroot. Use `--stable` for Rust 1.100.1. Omitting it selects nightly-2026-09-28. Both developer modes intentionally select an exact toolchain even in projects with a toolchain override. See the [stable setup commands](../README.md#optional-native-scheduling-on-rust-11001). Use Python 3.9+ and rustup.
 
 ## Execution
 
-Cargo uses the driver as RUSTC and the ordinary Skyforge wrapper for scheduling. The wrapper still owns baseline publication, cleanup and the compiler lease. It adds a private argument for direct test and executable invocations. The driver consumes it before calling rustc. Jobs routed through an external wrapper retain whole-job admission.
+In wrapped mode Cargo uses the driver as `RUSTC` and the ordinary Skyforge wrapper for scheduling. The wrapper still owns baseline publication, cleanup and the compiler lease. It adds a private argument for direct test and executable invocations. The driver consumes it before calling rustc. Jobs routed through an external wrapper retain whole-job admission.
 
-The driver uses [rustc_driver callbacks](https://rustc-dev-guide.rust-lang.org/rustc-driver/intro.html) and delegates to rustc's [CodegenBackend](https://github.com/rust-lang/rust/blob/d080e7dff1b0fc54541545252818f8cccf995d05/compiler/rustc_codegen_ssa/src/traits/backend.rs). Each compilation gets its own process. No type context or procedural macro process survives the invocation. Only rustc with bundled LLVM has been tested. Explicit custom backends bypass backend instrumentation and acquire the link lease early.
+The driver uses [rustc_driver callbacks](https://rustc-dev-guide.rust-lang.org/rustc-driver/intro.html) and delegates to rustc's [CodegenBackend](https://github.com/rust-lang/rust/blob/d080e7dff1b0fc54541545252818f8cccf995d05/compiler/rustc_codegen_ssa/src/traits/backend.rs). By default each compilation gets its own process. In native mode (`python tools/rustc.py --stable native test`), the driver acquires its own compiler and link slots. Native scheduling alone still starts a fresh process per invocation. Only rustc with bundled LLVM has been tested. Explicit custom backends bypass backend instrumentation and acquire the link lease early.
 
-At link entry the driver opens a second socket to the same broker. A phase request counts against the same link budget as a conventional heavy job. It already has a compiler slot and takes priority over new builds to release memory promptly. Disconnect releases the lease. Coordinator failure emits a warning and allows local compilation. Let older coordinators expire before testing. Status grants include phase requests, while active and peak count compiler slots.
+At link entry the driver opens a second socket to the same broker. A phase request counts against the same link budget as a conventional heavy job. It already has a compiler slot and takes priority over new builds to release memory promptly. Disconnect releases the lease. If link scheduling fails, the compiler warns and proceeds. Failure to acquire the initial native compiler slot stops compilation. Let older coordinators expire before testing. Status grants include phase requests, while active and peak count compiler slots.
 
 `SKYFORGE_BACKEND_JOBS` accepts 1 through 255. It can only lower rustc's backend job count. It applies to all default-backend driver compilations, including cold builds, which may be slower. It leaves frontend, linker, optimization and codegen-unit settings alone. Cargo's jobserver can further restrict concurrency.
+
+## Persistent compiler workers
+
+In a Rust 1.100.1 Skyforge Cargo session, `SKYFORGE_RUSTC_WORKERS` limits how many idle compiler processes a single session retains. A value of `0` disables retention, `1` selects test harnesses, and `2` through `8` allow other eligible local units too. Use a trusted checkout and the matching driver beside the patched Cargo. Ordinary Cargo has no worker client.
+
+The [Cargo executor](../patches/cargo/stable/executor.rs) dispatches a request only after Cargo marks a unit dirty. It matches the full command arguments, working directory and environment overrides within a session that holds the same jobserver. The [driver](../driver/src/worker.rs) accepts one command for its lifetime. It can keep LLVM initialized because compiler options stay fixed. Rustc [initializes the jobserver once per process](https://github.com/rust-lang/rust/blob/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/compiler/rustc_data_structures/src/jobserver.rs). Native scheduling, if enabled, takes new leases per request and releases them before the worker waits for the next edit.
+
+Each request calls `rustc_driver::run_compiler` again. Rustc creates [fresh scoped compiler threads and session globals](https://github.com/rust-lang/rust/blob/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/compiler/rustc_interface/src/util.rs) and reopens the crate's incremental graph and work products. This matters for thread-local stable-hash caches keyed by pointers into one type context. The driver never passes arena pointers, MIR or type contexts between requests. Reuse of semantic results remains subject to rustc's incremental validation on disk.
+
+The pool targets incremental Cargo JSON invocations. Build scripts, known consumers of procedural macros and unsupported commands use the ordinary execution path. Rustc [keeps loaded procedural macro libraries mapped](https://github.com/rust-lang/rust/blob/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/compiler/rustc_metadata/src/host_dylib.rs). If the driver sees a macro-only dependency after analysis, including a transitive one, it finishes that request and retires. Recheck these assumptions before supporting a new compiler revision.
+
+Each worker handles up to 32 requests. After each successful compilation the process retires if its private commit exceeds 64 MiB on Windows, its resident set exceeds 128 MiB elsewhere, or the measurement failed. These are retention limits. Active compilations can allocate more. Ending the session closes the workers' input pipes.
+
+The private protocol streams both stdout and stderr during compilation so Cargo can start dependent units as soon as metadata becomes available. An `R` byte on stdin requests another invocation. Each output ends with NUL and one status byte. Both streams must agree. Status `0` means success, `1` means compilation failure, `2` declines the command before compilation, and `3` reports success with retirement. Only `2` permits ordinary dispatch after a request. A compiler panic or cancellation without a complete reply fails the request.
+
+Run `python tools/rustc.py --stable worker` to check invalidation, scheduling under a single slot, cancellation, large or escaped diagnostics, macro retirement and lifecycle bounds. Its final comparison times one edited compiler invocation with independent warm incremental directories for stock rustc, the one-shot driver and the worker. It excludes session setup, Cargo and executable startup. Each result is executed and checked outside the timer.
 
 ## Read a trace
 
@@ -18,6 +34,7 @@ Set `SKYFORGE_TRACE=1`. Cargo may replay old diagnostics. Only interpret these f
 
 | Field | Interpretation |
 | --- | --- |
+| worker request, private_bytes or rss_bytes | One-based request number and post-compile private commit on Windows or RSS elsewhere |
 | admission_us | Time until the wrapper gets its compiler lease, including startup |
 | through_expansion_us, analysis_us | Driver start through expansion, then time until analysis completes |
 | prior_sessions, previous_products | Previous graph session count and available work products. A cold incremental build reports zeros |
@@ -30,11 +47,11 @@ These fields do not count skipped LLVM operations. The store's baseline_links co
 
 ## Persistent semantic state
 
-The launcher selects `<git-common-dir>/skyforge/semantic` or, outside Git, `<cwd>/target/skyforge/semantic`. To select a different trusted local directory set `SKYFORGE_SEMANTIC_DIR` to an absolute path. An empty value disables publication and restoration. Direct use of the driver without the launcher requires setting this variable. Ordinary stable builds are unchanged.
+The wrapped Python launcher selects `<git-common-dir>/skyforge/semantic` or, outside Git, `<cwd>/target/skyforge/semantic`. To select a different trusted local directory set `SKYFORGE_SEMANTIC_DIR` to an absolute path. An empty value disables publication and restoration. Direct use of the driver without the launcher requires setting this variable. Ordinary stable builds are unchanged.
 
 The pinned driver captures the working directory from rustc's incremental session during analysis. Only after successful compilation does it look up that session's finalized name. It atomically publishes the first matching pair of `dep-graph.bin` and `query-cache.bin` for each tracked compiler options hash. It uses hard links when available and otherwise copies the files. The [pinned compiler](https://github.com/rust-lang/rust/blob/d080e7dff1b0fc54541545252818f8cccf995d05/compiler/rustc_incremental/src/persist/fs.rs) reads old sessions and writes separate new sessions. Recheck this property before changing the pin.
 
-An empty local history gets a private lock file and the matched pair. Existing histories, including full Skyforge baselines, win. The checkpoint omits native objects, bitcode and the work-product index. [Rustc's loader](https://github.com/rust-lang/rust/blob/d080e7dff1b0fc54541545252818f8cccf995d05/compiler/rustc_incremental/src/persist/load.rs) accepts an absent work-product index, checks its own file headers and tracked options, and memory-maps query data. Rustc owns dependency invalidation and diagnostics. No compiler process stays resident. The options hash only routes lookups. Working directories can differ in this hash, so plain Cargo copies may each publish a separate checkpoint. Use share for compatible path mappings.
+An empty local history gets a private lock file and the matched pair. Existing histories, including full Skyforge baselines, win. The checkpoint omits native objects, bitcode and the work-product index. [Rustc's loader](https://github.com/rust-lang/rust/blob/d080e7dff1b0fc54541545252818f8cccf995d05/compiler/rustc_incremental/src/persist/load.rs) accepts an absent work-product index, checks its own file headers and tracked options, and memory-maps query data. Rustc owns dependency invalidation and diagnostics. Checkpoints work without resident compiler processes. The options hash only routes lookups. Working directories can differ in this hash, so plain Cargo copies may each publish a separate checkpoint. Use share for compatible path mappings.
 
 Treat the directory as trusted compiler state. Never import checkpoints from untrusted checkouts. Publication handles competing writers and incomplete pairs, but arbitrary corruption of rustc's binary formats is outside this protection. There is one baseline per options hash with no global disk quota. Git-backed checkpoints survive cargo clean. Removing the semantic directory while builds are stopped resets them.
 
@@ -46,7 +63,7 @@ On Windows MSVC, `SKYFORGE_RUST_LLD=1` requests the bundled rust-lld when the pr
 
 ## Function-level reuse and incremental linking
 
-These experiments require the pinned driver and an incremental build. Use separate target directories when comparing modes. Cargo can consider an old output fresh when only driver environment variables change. Keep each history local to one trusted checkout. Both switches default to off.
+These experiments require a matching pinned driver and an incremental build. Use separate target directories when comparing modes. Cargo can consider an old output fresh when only driver environment variables change. Keep each history local to one trusted checkout. Both switches default to off.
 
 * `SKYFORGE_FUNCTIONS=1` wraps the [pinned monomorphization partitioner](https://github.com/rust-lang/rust/blob/d080e7dff1b0fc54541545252818f8cccf995d05/compiler/rustc_monomorphize/src/partitioning.rs). A cold build keeps its normal partition. Once there are work products, a changed optimized MIR node can nominate a local nongeneric function. Its stable definition hash names a dedicated unit. The next compilation reads those names from the previous work-product map to retain placement. Rustc validates dependencies and owns object and bitcode reuse throughout.
 * `SKYFORGE_MSVC_INCREMENTAL=1` opts into **development linking** for eligible incremental x64 Windows MSVC executables. Rustc `--test` invocations keep the standard compact link. Set `SKYFORGE_MSVC_INCREMENTAL=force` to include those harnesses when measuring the old behavior. Other compatibility checks still apply. When selected, the driver changes the final link to `/OPT:NOREF,NOICF /INCREMENTAL`. This keeps otherwise unused code and disables identical-code folding. Executable size, addresses, resource use and link success can differ from a normal release build. Validate releases in a clean ordinary Cargo target.

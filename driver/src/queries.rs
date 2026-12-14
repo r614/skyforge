@@ -5,16 +5,18 @@ use std::sync::{
     OnceLock,
 };
 
-// The driver processes exactly one rustc invocation per OS process.
+// A worker uses one backend and serial invocations. Only function pointers
+// persist across sessions; query keys and results belong to the fresh TyCtxt.
 static ORIGINAL: OnceLock<queries::Providers> = OnceLock::new();
 static TYPECK: AtomicUsize = AtomicUsize::new(0);
 static BORROWCK: AtomicUsize = AtomicUsize::new(0);
 static MIR: AtomicUsize = AtomicUsize::new(0);
 
 pub fn install(providers: &mut queries::Providers) {
-    if ORIGINAL.set(*providers).is_err() {
-        return;
-    }
+    ORIGINAL.get_or_init(|| *providers);
+    TYPECK.store(0, Relaxed);
+    BORROWCK.store(0, Relaxed);
+    MIR.store(0, Relaxed);
     providers.typeck_root = |tcx, key| {
         TYPECK.fetch_add(1, Relaxed);
         (ORIGINAL.get().unwrap().typeck_root)(tcx, key)

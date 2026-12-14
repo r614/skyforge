@@ -30,6 +30,7 @@ mod link;
 mod protocol;
 mod queries;
 mod semantic;
+mod worker;
 
 use std::{
     any::Any,
@@ -72,6 +73,7 @@ fn job_cap(key: &str, config: &Config) -> Option<usize> {
 
 struct Driver {
     checkpoint: Option<semantic::Checkpoint>,
+    reusable: bool,
     link: Option<String>,
     custom_slot: Option<TcpStream>,
     start: Instant,
@@ -151,6 +153,15 @@ impl Callbacks for Driver {
     }
 
     fn after_analysis<'tcx>(&mut self, _: &Compiler, tcx: TyCtxt<'tcx>) -> Compilation {
+        if self.reusable {
+            // creader assigns MacrosOnly to proc macros, including transitive
+            // ones. rustc deliberately never unloads those libraries. Do not
+            // let their statics or file locks outlive this invocation.
+            self.reusable = !tcx
+                .crates(())
+                .iter()
+                .any(|&krate| tcx.crate_dep_kind(krate).macros_only());
+        }
         if let Some(state) = &mut self.checkpoint {
             state.observe(tcx);
         }
@@ -314,6 +325,25 @@ impl CodegenBackend for Backend {
 fn main() -> ExitCode {
     let dcx = EarlyDiagCtxt::new(Default::default());
     let mut args = rustc_driver::args::raw_args(&dcx);
+    let worker = args.get(1).is_some_and(|s| s == "--skyforge-worker-v1");
+    if worker {
+        args.remove(1);
+    }
+    // Capture this before setting the recursion guard. Every
+    // request must take its own lease, and none may hold one while idle.
+    let native = env::var_os("SKYFORGE_NATIVE_SCHEDULE").as_deref() == Some("1".as_ref())
+        && env::var_os("SKYFORGE_IN_COMPILER").is_none();
+    if native {
+        // Before compiler threads start, keep a compiler spawned by a
+        // proc macro from waiting on its parent's last available slot.
+        env::set_var("SKYFORGE_IN_COMPILER", "1");
+    }
+    rustc_driver::init_rustc_env_logger(&dcx);
+    rustc_driver::install_ice_hook(rustc_driver::DEFAULT_BUG_REPORT_URL, |_| ());
+    rustc_driver::install_ctrlc_handler();
+    if worker {
+        return worker::serve(&args, native).unwrap_or(ExitCode::FAILURE);
+    }
     let link = args
         .get(1)
         .and_then(|v| v.strip_prefix("--skyforge-link="))
@@ -321,41 +351,40 @@ fn main() -> ExitCode {
     if link.is_some() {
         args.remove(1);
     }
+    compile(&args, link, native, false).0
+}
+
+fn compile(
+    args: &[String],
+    mut link: Option<String>,
+    native: bool,
+    reusable: bool,
+) -> (ExitCode, bool) {
     // A wrapper-managed invocation already owns a lease. Never queue it twice.
     let mut lease = None;
-    let mut link = link;
-    if env::var_os("SKYFORGE_NATIVE_SCHEDULE").as_deref() == Some("1".as_ref())
-        && env::var_os("SKYFORGE_IN_COMPILER").is_none()
-        && link.is_none()
-    {
-        match cargo_skyforge::native_lease(&args) {
+    if native && link.is_none() {
+        match cargo_skyforge::native_lease(args) {
             Ok(Some((slot, token))) => {
-                // Before compiler threads start, keep a compiler spawned by a
-                // proc macro from waiting on its parent's last available slot.
-                env::set_var("SKYFORGE_IN_COMPILER", "1");
                 lease = Some(slot);
                 link = token;
             }
             Ok(None) => {}
             Err(e) => {
                 eprintln!("skyforge: compiler admission failed: {e}");
-                return ExitCode::FAILURE;
+                return (ExitCode::FAILURE, false);
             }
         }
     }
     let mut driver = Driver {
         checkpoint: None,
+        reusable,
         link,
         start: Instant::now(),
         custom_slot: None,
         expanded: None,
         trace: env::var_os("SKYFORGE_TRACE").is_some(),
     };
-    rustc_driver::init_rustc_env_logger(&dcx);
-    rustc_driver::install_ice_hook(rustc_driver::DEFAULT_BUG_REPORT_URL, |_| ());
-    rustc_driver::install_ctrlc_handler();
-    let code =
-        rustc_driver::catch_with_exit_code(|| rustc_driver::run_compiler(&args, &mut driver));
+    let code = rustc_driver::catch_with_exit_code(|| rustc_driver::run_compiler(args, &mut driver));
     if code == ExitCode::SUCCESS {
         if let Some(state) = driver.checkpoint {
             if let Err(e) = state.publish(driver.trace) {
@@ -364,5 +393,5 @@ fn main() -> ExitCode {
         }
     }
     drop(lease);
-    code
+    (code, driver.reusable)
 }

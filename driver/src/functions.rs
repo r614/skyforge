@@ -13,9 +13,10 @@ use std::sync::OnceLock;
 static ORIGINAL: OnceLock<queries::Providers> = OnceLock::new();
 
 pub fn install(providers: &mut queries::Providers) {
-    if ORIGINAL.set(*providers).is_ok() {
-        providers.collect_and_partition_mono_items = partition;
-    }
+    // Reinstall on every fresh provider table. The worker's immutable argv
+    // binds it to a single backend for the entire process.
+    ORIGINAL.get_or_init(|| *providers);
+    providers.collect_and_partition_mono_items = partition;
 }
 
 fn partition(tcx: TyCtxt<'_>, (): ()) -> MonoItemPartitions<'_> {
