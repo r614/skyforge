@@ -222,7 +222,7 @@ def run(args, name, root, env):
     # A different partition or link plan needs its own uninterrupted history.
     separate = any(mode in EXPERIMENTS for mode in args.modes)
     count = args.agents * (len(args.modes) if separate else 1)
-    checkouts, _, sha = oss.prepare(root, name, project, env, count, copies=separate)
+    checkouts, _, sha = oss.prepare(root, name, project, env, count, copies=separate or args.copies)
     groups = {mode: checkouts[1+i*args.agents:1+(i+1)*args.agents] if separate
               else checkouts[1:] for i, mode in enumerate(args.modes)}
     trees = checkouts[1:1+args.agents]
@@ -242,7 +242,8 @@ def run(args, name, root, env):
              platform=platform.platform(), agents=args.agents, modes=args.modes,
              rustc=oss.command(root, env, "rustc", "-vV").strip(),
              cargo=oss.command(root, env, "cargo", "-V").strip(),
-             dedicated_targets=separate, driver_sha256=hashlib.sha256(args.driver.read_bytes()).hexdigest())
+             dedicated_targets=separate, copies=separate or args.copies,
+             driver_sha256=hashlib.sha256(args.driver.read_bytes()).hexdigest())
 
     manifest = None
 
@@ -290,6 +291,8 @@ def main():
     parser.add_argument("--driver", type=Path, required=True)
     parser.add_argument("--bundle", type=Path, help="installed bin/skyforge for bundle modes")
     parser.add_argument("--agents", type=int, default=3)
+    parser.add_argument("--copies", action="store_true",
+                        help="use independent local clones even for modes sharing warm targets")
     parser.add_argument("--rounds", type=int, default=4)
     parser.add_argument("--cargo-phases", action="store_true",
                         help="profile one installed Cargo with and without lockfile caching")
@@ -341,7 +344,7 @@ def environment():
     # An empty wrapper value makes pinned Cargo stat an empty path and
     # silently disable its persistent compiler probe cache. Omit the keys.
     env = {k: v for k, v in os.environ.items() if not k.startswith(
-        ("GIT_", "SKYFORGE_", "RUSTC", "CARGO_BUILD_", "CARGO_PROFILE_", "RUST_TEST_"))
+        ("GIT_", "SKYFORGE_", "RUSTC", "CARGO_BUILD_", "CARGO_PROFILE_", "CARGO_TARGET_", "RUST_TEST_"))
         and k not in ("CARGO_TARGET_DIR", "CARGO_ENCODED_RUSTFLAGS", "RUSTFLAGS",
                       "RIPGREP_CONFIG_PATH", "CARGO_CACHE_RUSTC_INFO", "MAKEFLAGS", "MFLAGS",
                       "CARGO_MAKEFLAGS")}

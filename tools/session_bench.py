@@ -160,6 +160,13 @@ def worker():
     env = os.environ.copy()
     configure(mode, env, args)
     sessions = {tree: Session(mode) for tree in trees} if mode != "cargo" else {}
+    # A disabled rustc probe cache can artificially inflate the stock baseline.
+    # Verify it outside timing, with the ordinary Cargo target layout.
+    probes = {}
+    if not sessions:
+        for tree in trees:
+            probe = tree / "target/skyforge/.rustc_info.json"
+            probes[probe] = probe.read_bytes()
     meter = Meter()
 
     def invoke(tree, child, cmd):
@@ -169,6 +176,9 @@ def worker():
 
     def finish():
         usage = meter.finish()
+        for probe, expected in probes.items():
+            if probe.read_bytes() != expected:
+                raise RuntimeError(f"stock Cargo rewrote its compiler probes in {probe}")
         if sessions:
             for session in sessions.values():
                 session.audit()
@@ -224,10 +234,12 @@ def run(root, name, env, args):
                              port=port, workers=args.workers, links=args.links)
     oss.emit(project=name, revision=project.revision, lock_sha256=sha, agents=args.agents,
              modes=args.modes, rounds=args.rounds, platform=platform.platform(),
+             logical_cpus=os.cpu_count(), git=oss.command(root, env, "git", "--version").strip(),
              workers=args.workers, links=args.links, python=platform.python_version(),
              rustc=oss.command(root, env, "rustc", "-vV").strip(),
              cargo=oss.command(root, env, "cargo", "-Vv").strip(),
              fork=oss.command(root, env, CARGO, "-V").strip(),
+             launcher_sha256=hashlib.sha256(LAUNCHER.read_bytes()).hexdigest(),
              driver_sha256=hashlib.sha256(DRIVER.read_bytes()).hexdigest(),
              fork_sha256=hashlib.sha256(CARGO.read_bytes()).hexdigest())
     for config in configs.values():
