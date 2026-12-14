@@ -2,3 +2,4 @@
 /driver/target/
 
 /tools/__pycache__/
+/bootstrap/target/

@@ -5,6 +5,7 @@ mod config;
 mod protocol;
 #[cfg(windows)]
 mod resources;
+mod runtime;
 mod share;
 mod storage;
 use std::{
@@ -57,12 +58,21 @@ fn is_self(name: &OsStr) -> bool {
 fn subcommand(args: &[OsString]) -> io::Result<ExitCode> {
     match args.first().and_then(|v| v.to_str()) {
         None | Some("help" | "-h" | "--help") => {
+            if runtime::bundled() {
+                println!("skyforge <cargo-command> [arguments...]\nskyforge enable opens a pinned shell. skyforge cargo runs without scheduling.\nRun skyforge version -v for the selected Cargo. SKYFORGE_SYSTEM=1 uses system Cargo.\n");
+            }
             println!("{HELP}");
             return Ok(ExitCode::SUCCESS);
         }
         Some("-V" | "--version") => {
             println!("cargo-skyforge {}", env!("CARGO_PKG_VERSION"));
             return Ok(ExitCode::SUCCESS);
+        }
+        Some("enable") if runtime::bundled() && args.len() == 1 => {
+            return Ok(exit(runtime::shell()?.status()?));
+        }
+        Some("cargo") if runtime::bundled() => {
+            return Ok(exit(runtime::cargo(&args[1..])?.args(&args[1..]).status()?));
         }
         Some("benchmark") => {
             benchmark::run(&args[1..])?;
@@ -80,7 +90,7 @@ fn subcommand(args: &[OsString]) -> io::Result<ExitCode> {
     }
     let explicit = args[0] == "share";
     let args = if explicit { &args[1..] } else { args };
-    let mut cargo = Command::new(variable("CARGO").unwrap_or_else(|| "cargo".into()));
+    let mut cargo = runtime::cargo(args)?;
     if explicit || share::enabled() {
         if !matches!(
             args.first().and_then(|v| v.to_str()),
@@ -99,7 +109,7 @@ fn subcommand(args: &[OsString]) -> io::Result<ExitCode> {
         cargo.env("SKYFORGE_INNER_WRAPPER", wrapper);
     }
     cargo
-        .env("RUSTC_WRAPPER", env::current_exe()?)
+        .env("RUSTC_WRAPPER", runtime::wrapper()?)
         .env("SKYFORGE_BUILD", process::id().to_string())
         .args(args);
     // Also bound per-build jobserver parallelism unless explicitly configured.
@@ -228,7 +238,7 @@ fn wrapper(compiler: &OsStr, args: &[OsString]) -> io::Result<ExitCode> {
         let heavy = links_executable(args);
         let phased = heavy
             && (inner.is_none() || bypass)
-            && Path::new(compiler).file_stem() == Some(OsStr::new("skyforge-rustc"))
+            && runtime::phased(compiler)
             && variable("SKYFORGE_PHASE_LINK").as_deref() == Some(OsStr::new("1"));
         match broker::acquire(owner, key, heavy && !phased, seed) {
             Ok(lease) => {
@@ -291,6 +301,7 @@ fn run() -> io::Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Some("skyforge") => subcommand(&args[1..]),
+        _ if runtime::direct() => subcommand(&args),
         None | Some("--version" | "-V" | "-h" | "--help") => subcommand(&args),
         _ => wrapper(&args[0], &args[1..]),
     }

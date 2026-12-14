@@ -1,0 +1,199 @@
+diff --git a/src/compiler/build_runner/mod.rs b/src/compiler/build_runner/mod.rs
+index 4bf69f6..9c132e1 100644
+--- a/src/compiler/build_runner/mod.rs
++++ b/src/compiler/build_runner/mod.rs
+@@ -205,8 +205,10 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
+         }
+
+         // Now that we've figured out everything that we're going to do, do it!
++        crate::skyforge_phase(self.bcx.gctx, "queue_start");
+         queue.execute(&mut self)?;
+
++        crate::skyforge_phase(self.bcx.gctx, "queue_done");
+         // Add `OUT_DIR` to env vars if unit has a build script.
+         let units_with_build_script = &self
+             .bcx
+diff --git a/src/lib.rs b/src/lib.rs
+index 7d5a874..049a473 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -170,6 +170,15 @@ pub mod resolver;
+ pub mod sources;
+ pub mod util;
+ mod version;
++
++/// Coarse boundaries from one Cargo clock. No per-package tracing or log setup.
++fn skyforge_phase(gctx: &GlobalContext, phase: &str) {
++    if gctx.get_env_os("SKYFORGE_CARGO_TRACE") == Some("1".as_ref()) {
++        use std::io::Write as _;
++        let elapsed = gctx.invocation_instant().elapsed().as_micros();
++        let _ = writeln!(std::io::stderr(), "skyforge: cargo phase={phase} elapsed_us={elapsed}");
++    }
++}
+ pub mod workspace;
+
+ pub fn exit_with_error(err: CliError, shell: &mut Shell) -> ! {
+diff --git a/src/ops/cargo_compile/mod.rs b/src/ops/cargo_compile/mod.rs
+index bf55ba1..62feaeb 100644
+--- a/src/ops/cargo_compile/mod.rs
++++ b/src/ops/cargo_compile/mod.rs
+@@ -296,6 +296,7 @@ pub fn create_bcx<'a, 'gctx>(
+
+     let mut target_data = RustcTargetData::new(ws, &build_config.requested_kinds)?;
+
++    crate::skyforge_phase(gctx, "targets_ready");
+     let specs = spec.to_package_id_specs(ws)?;
+     let has_dev_units = {
+         // Rustdoc itself doesn't need dev-dependencies. But to scrape examples from packages in the
+@@ -325,6 +326,7 @@ pub fn create_bcx<'a, 'gctx>(
+         logger.log(LogMessage::ResolutionStarted { elapsed });
+     }
+
++    crate::skyforge_phase(gctx, "resolution_start");
+     let resolve = ops::resolve_ws_with_opts(
+         ws,
+         &mut target_data,
+@@ -697,6 +699,7 @@ where `<compatible-ver>` is the latest version supporting rustc {rustc_version}"
+         scrape_units,
+     )?;
+
++    crate::skyforge_phase(gctx, "units_ready");
+     Ok(bcx)
+ }
+
+diff --git a/src/ops/cargo_test.rs b/src/ops/cargo_test.rs
+index ec9f716..16393ac 100644
+--- a/src/ops/cargo_test.rs
++++ b/src/ops/cargo_test.rs
+@@ -73,9 +73,11 @@ pub fn run_tests(ws: &Workspace<'_>, options: &TestOptions, test_args: &[&str])
+         }
+         return Ok(());
+     }
++    crate::skyforge_phase(ws.gctx(), "tests_start");
+     let mut errors = run_unit_tests(ws, options, test_args, &compilation, TestKind::Test)?;
+
+     let doctest_errors = run_doc_tests(ws, options, test_args, &compilation)?;
++    crate::skyforge_phase(ws.gctx(), "tests_done");
+     errors.extend(doctest_errors);
+     no_fail_fast_err(ws, &options.compile_opts, &errors)
+ }
+diff --git a/src/ops/lockfile.rs b/src/ops/lockfile.rs
+index 6a27714..f62fcde 100644
+--- a/src/ops/lockfile.rs
++++ b/src/ops/lockfile.rs
+@@ -25,13 +25,71 @@ pub fn load_pkg_lockfile(ws: &Workspace<'_>) -> CargoResult<Option<Resolve>> {
+         .with_context(|| format!("failed to read file: {}", f.path().display()))?;
+
+     let resolve = (|| -> CargoResult<Option<Resolve>> {
+-        let v: TomlLockfile = toml::from_str(&s)?;
++        let v = skyforge_lockfile(ws, &s)?;
+         Ok(Some(into_resolve(v, &s, ws)?))
+     })()
+     .with_context(|| format!("failed to parse lock file at: {}", f.path().display()))?;
+     Ok(resolve)
+ }
+
++// Cache only the schema-level parse. Cargo still reads and locks Cargo.lock,
++// resolves path and registry sources, computes features and checks freshness.
++// Use a user-owned directory outside checkouts. Checksums detect damaged files,
++// not a hostile writer with access to that directory.
++fn skyforge_lockfile(ws: &Workspace<'_>, text: &str) -> CargoResult<TomlLockfile> {
++    use std::path::Path;
++
++    const LIMIT: usize = 2 * 1024 * 1024;
++    let gctx = ws.gctx();
++    crate::skyforge_phase(gctx, "lock_parse_start");
++    let root = gctx.get_env_os("SKYFORGE_CARGO_CACHE").map(Path::new);
++    let Some(root) = root.filter(|p| p.is_absolute() && text.len() <= LIMIT) else {
++        let parsed = toml::from_str(text)?;
++        crate::skyforge_phase(gctx, "lock_uncached");
++        return Ok(parsed);
++    };
++
++    // 64 direct-mapped slots. A collision loses only a hit. Bind the payload
++    // to all source bytes, including comments, and version the schema by pin.
++    let key = blake3::hash(text.as_bytes());
++    let dir = root.join("lock-3d7cf6e93-v1");
++    let path = dir.join(format!("{:02x}", key.as_bytes()[0] & 63));
++    let read = || -> Option<TomlLockfile> {
++        let file = std::fs::File::open(&path).ok()?;
++        let len = usize::try_from(file.metadata().ok()?.len()).ok()?;
++        if !(32..=LIMIT).contains(&len) {
++            return None;
++        }
++        let mut bytes = vec![0; len];
++        file.take(LIMIT as u64).read_exact(&mut bytes).ok()?;
++        let (checksum, payload) = bytes.split_at(32);
++        if blake3::keyed_hash(key.as_bytes(), payload).as_bytes() != checksum {
++            return None;
++        }
++        serde_json::from_slice(payload).ok()
++    };
++    if let Some(parsed) = read() {
++        crate::skyforge_phase(gctx, "lock_hit");
++        return Ok(parsed);
++    }
++    let parsed = toml::from_str(text)?;
++    let publish = || -> Option<()> {
++        let payload = serde_json::to_vec(&parsed).ok()?;
++        if payload.len() > LIMIT - 32 {
++            return None;
++        }
++        std::fs::create_dir_all(&dir).ok()?;
++        let mut temp = tempfile::NamedTempFile::new_in(&dir).ok()?;
++        temp.write_all(blake3::keyed_hash(key.as_bytes(), &payload).as_bytes()).ok()?;
++        temp.write_all(&payload).ok()?;
++        temp.persist(&path).ok()?;
++        Some(())
++    };
++    let _ = publish();
++    crate::skyforge_phase(gctx, "lock_miss");
++    Ok(parsed)
++}
++
+ /// Generate a toml String of Cargo.lock from a Resolve.
+ pub fn resolve_to_string(ws: &Workspace<'_>, resolve: &Resolve) -> CargoResult<String> {
+     let (_orig, out, _lock_root) = resolve_to_string_orig(ws, resolve);
+diff --git a/src/ops/resolve.rs b/src/ops/resolve.rs
+index 1347ccc..89cebb8 100644
+--- a/src/ops/resolve.rs
++++ b/src/ops/resolve.rs
+@@ -239,6 +239,7 @@ pub fn resolve_ws_with_opts<'gctx>(
+         (resolve, resolved_with_overrides)
+     };
+
++    crate::skyforge_phase(ws.gctx(), "versions_ready");
+     let pkg_set = get_resolved_packages(&resolved_with_overrides, registry)?;
+
+     let members_with_features = ws.members_with_features(&specs_to_resolve, cli_features)?;
+@@ -275,6 +276,7 @@ pub fn resolve_ws_with_opts<'gctx>(
+         force_all_targets,
+     )?;
+
++    crate::skyforge_phase(ws.gctx(), "packages_ready");
+     let specs_and_features = match feature_unification {
+         // We want to narrow the features to the current specs so that stuff like `cargo check -p a
+         // -p b -F a/a,b/b` works and the resolver does not contain that `a` does not have feature
+@@ -339,6 +341,7 @@ pub fn resolve_ws_with_opts<'gctx>(
+         force_all_targets,
+     )?;
+
++    crate::skyforge_phase(ws.gctx(), "features_ready");
+     Ok(WorkspaceResolve {
+         pkg_set,
+         workspace_resolve: resolve,
+diff --git a/src/util/command_prelude.rs b/src/util/command_prelude.rs
+index 6081f4a..3b1f615 100644
+--- a/src/util/command_prelude.rs
++++ b/src/util/command_prelude.rs
+@@ -634,8 +634,10 @@ pub trait ArgMatchesExt {
+
+     #[tracing::instrument(skip_all)]
+     fn workspace<'a>(&self, gctx: &'a GlobalContext) -> CargoResult<Workspace<'a>> {
++        crate::skyforge_phase(gctx, "workspace_start");
+         let root = self.root_manifest(gctx)?;
+         let mut ws = Workspace::new(&root, gctx)?;
++        crate::skyforge_phase(gctx, "workspace_ready");
+         ws.set_resolve_honors_rust_version(self.honor_rust_version());
+         if gctx.cli_unstable().avoid_dev_deps {
+             ws.set_require_optional_deps(false);

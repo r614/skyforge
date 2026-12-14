@@ -1,0 +1,17 @@
+[package]
+name = "skyforge-install"
+version = "0.2.0"
+edition = "2021"
+rust-version = "1.85"
+publish = false
+
+[workspace]
+
+[dependencies]
+flate2 = "1.1"
+sha2 = "0.10"
+tar = { version = "0.4.45", default-features = false }
+tempfile = "3.23"
+
+[profile.release]
+strip = true

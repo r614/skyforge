@@ -220,6 +220,9 @@ impl Repo {
                 "shared builds reserve their own target directory; omit --target-dir",
             ));
         }
+        if crate::runtime::bundled() && env::var_os("SKYFORGE_SEMANTIC_DIR").is_none() {
+            cmd.env("SKYFORGE_SEMANTIC_DIR", self.store.join("semantic"));
+        }
         let maps = env::join_paths(&self.roots).map_err(io::Error::other)?;
         // Keep fingerprints for unremapped Cargo builds separate. Never write
         // binaries, build scripts or Cargo's target lock to a common directory.
