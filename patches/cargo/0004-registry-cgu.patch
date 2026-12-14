@@ -1,0 +1,17 @@
+diff --git a/src/workspace/workspace.rs b/src/workspace/workspace.rs
+--- a/src/workspace/workspace.rs
++++ b/src/workspace/workspace.rs
+@@ -244,7 +244,12 @@ impl<'gctx> Workspace<'gctx> {
+             // Cargo can rebase fingerprints across checkouts. Isolate both
+             // directories even with a shared target-dir or --manifest-path.
+             let split = gctx.get_env_os("SKYFORGE_TEST_RUNTIME") == Some("1".as_ref());
+-            let name = if split { "skyforge-session-split" } else { "skyforge-session" };
++            let name = match (split, gctx.get_env_os("SKYFORGE_REGISTRY_CGU") == Some("1".as_ref())) {
++                (true, false) => "skyforge-session-split",
++                (false, false) => "skyforge-session",
++                (true, true) => "skyforge-session-split-cgu",
++                (false, true) => "skyforge-session-cgu",
++            };
+             let manifest = ws.root_manifest().as_os_str().as_encoded_bytes();
+             let key = blake3::hash(manifest).to_hex();
+             ws.target_dir = Some(ws.target_dir().join(name).join(&key[..32]));

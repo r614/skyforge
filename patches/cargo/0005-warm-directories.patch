@@ -1,0 +1,16 @@
+diff --git a/src/compiler/build_runner/mod.rs b/src/compiler/build_runner/mod.rs
+--- a/src/compiler/build_runner/mod.rs
++++ b/src/compiler/build_runner/mod.rs
+@@ -497,7 +497,11 @@
+                         continue;
+                     }
+                     let dep_dir = self.files().deps_dir(unit);
+-                    paths::create_dir_all(&dep_dir)?;
++                    // A warm session normally finds all unit directories in
++                    // place. Keep Cargo's creation and error paths on a miss.
++                    if crate::skyforge::since().is_none() || !dep_dir.is_dir() {
++                        paths::create_dir_all(&dep_dir)?;
++                    }
+                     if unit.target.is_dylib() {
+                         self.compilation
+                             .deps_output

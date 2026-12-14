@@ -42,6 +42,13 @@ pub fn limit() -> io::Result<usize> {
     setting("SKYFORGE_JOBS", cores.div_ceil(2).min(256), 256)
 }
 
+// The prepared driver takes a separate lease only for the actual link.
+// On larger Windows machines, two slots serialize the end of a warm wave.
+// Keep the conservative whole-job limit for the ordinary wrapper.
+fn session_links(cores: usize) -> usize {
+    (cores / 4).clamp(2, 5)
+}
+
 fn connect(timeout_ms: u64) -> io::Result<TcpStream> {
     let s = TcpStream::connect_timeout(&address()?.into(), Duration::from_millis(timeout_ms))?;
     s.set_nodelay(true)?;
@@ -247,7 +254,14 @@ fn choose(
 
 pub fn serve() -> io::Result<()> {
     let jobs = limit()?;
-    let links = setting("SKYFORGE_LINK_JOBS", 2, 256)?.min(jobs);
+    let default_links = if cfg!(all(windows, target_env = "msvc", target_arch = "x86_64"))
+        && env::var_os("SKYFORGE_SESSION_DRIVER").as_deref() == Some("1".as_ref())
+    {
+        session_links(thread::available_parallelism().map_or(1, usize::from))
+    } else {
+        2
+    };
+    let links = setting("SKYFORGE_LINK_JOBS", default_links, 256)?.min(jobs);
     let idle = Duration::from_secs(setting("SKYFORGE_IDLE_SECS", 10, 3600)? as u64);
     let listener = match TcpListener::bind(address()?) {
         Ok(l) => l,
@@ -350,6 +364,13 @@ mod tests {
             seed: false,
             phase: false,
         }
+    }
+    #[test]
+    fn prepared_link_budget_is_bounded() {
+        assert_eq!(
+            [1, 8, 12, 16, 24, 128].map(session_links),
+            [2, 2, 3, 4, 5, 5]
+        );
     }
     #[test]
     fn prefers_less_busy_build() {

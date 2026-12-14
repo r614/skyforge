@@ -32,7 +32,8 @@ def replace(path, old, new):
     os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
 
 
-def sparse_fixture(home, source=b'pub const VALUE: &str = "reg";\n', *, package="sfgraph", dep=None):
+def sparse_fixture(home, source=b'pub const VALUE: &str = "reg";\n', *, package="sfgraph", dep=None,
+                   proc_macro=False):
     # Cargo 1.100.1 sparse cache v3. No network request or user cache access.
     assert len(package) >= 4
     registry = "index.crates.io-1949cf8c6b5b557f"
@@ -41,6 +42,8 @@ def sparse_fixture(home, source=b'pub const VALUE: &str = "reg";\n', *, package=
     archive = home / "registry/cache" / registry / f"{package}-1.0.0.crate"
     archive.parent.mkdir(parents=True, exist_ok=True)
     manifest = f'[package]\nname="{package}"\nversion="1.0.0"\nedition="2021"\n# a\n'
+    if proc_macro:
+        manifest += '[lib]\nproc-macro=true\n'
     deps = []
     if dep:
         manifest += f'[dependencies]\n{dep}="=1.0.0"\n'
@@ -74,7 +77,7 @@ def check(cargo, root):
     home, tree = root / "home", root / "app"
     env.update(RUSTUP_TOOLCHAIN=STABLE, RUSTC=str(rustc), CARGO_HOME=str(home),
                PATH=str(rustc.parent) + os.pathsep + env["PATH"], CARGO_TERM_COLOR="never",
-               SKYFORGE_SESSION_TRACE="1", SKYFORGE_SESSION_IDLE="60")
+               SKYFORGE_SESSION_TRACE="1", SKYFORGE_SESSION_IDLE="60", SKYFORGE_BATCH_VALIDATION="1")
     index, registry_manifest = sparse_fixture(home)
     write(tree / "Cargo.toml", """[package]
 name = "app"

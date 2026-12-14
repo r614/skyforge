@@ -12,6 +12,7 @@ extern crate rustc_session;
 extern crate rustc_span;
 extern crate rustc_structures;
 extern crate rustc_symbol_mangling;
+extern crate rustc_target;
 
 use rustc_codegen_ssa::{traits::CodegenBackend, CompiledModules, CrateInfo, TargetConfig};
 use rustc_driver::{Callbacks, Compilation};
@@ -24,7 +25,9 @@ use rustc_session::{
 };
 use rustc_structures::CrateType;
 
+mod cpu;
 mod functions;
+mod inputs;
 mod link;
 #[path = "../../src/protocol.rs"]
 mod protocol;
@@ -38,6 +41,7 @@ use std::{
     env, io,
     net::{Ipv4Addr, TcpStream},
     process::ExitCode,
+    sync::Arc,
     time::Instant,
 };
 
@@ -72,7 +76,41 @@ fn job_cap(key: &str, config: &Config) -> Option<usize> {
     }
 }
 
+// Restrict the extra scheduling hint to repeated optimized test links in
+// native MSVC sessions. A previous image says nothing about freshness.
+// Rustc must still validate the whole incremental cache and relink.
+fn warm_backend_cap(config: &Config) -> Option<usize> {
+    use rustc_session::config::{OptLevel, OutputType};
+    let opts = &config.opts;
+    if !cfg!(all(windows, target_env = "msvc", target_arch = "x86_64"))
+        || !opts.test
+        || opts.incremental.is_none()
+        || opts.optimize == OptLevel::No
+        || config.output_file.is_some()
+        || !opts.output_types.contains_key(&OutputType::Exe)
+        || opts.target_triple.to_string() != "x86_64-pc-windows-msvc"
+        || env::var_os("SKYFORGE_SESSION_DRIVER").as_deref() != Some("1".as_ref())
+    {
+        return None;
+    }
+    let name = opts.crate_name.as_deref()?;
+    let hash = opts.cg.extra_filename.strip_prefix('-')?;
+    if hash.is_empty()
+        || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return None;
+    }
+    config
+        .output_dir
+        .as_ref()?
+        .join(format!("{name}-{hash}.exe"))
+        .is_file()
+        .then_some(2)
+}
+
 struct Driver {
+    inputs: Option<Arc<inputs::Stats>>,
     checkpoint: Option<semantic::Checkpoint>,
     reusable: bool,
     link: Option<String>,
@@ -85,6 +123,7 @@ struct Driver {
 impl Callbacks for Driver {
     fn config(&mut self, config: &mut Config) {
         rustc_driver::TimePassesCallbacks::default().config(config);
+        registry::configure(config);
         // Leave custom backends alone.
         if config.opts.unstable_opts.codegen_backend.is_some() {
             self.custom_slot = acquire_link(self.link.as_deref());
@@ -107,7 +146,13 @@ impl Callbacks for Driver {
         }
         // The pinned compiler represents --jobs-backend=1 with None.
         // Preserve a lower user limit, including a synchronous backend.
-        if let Some(cap) = job_cap("SKYFORGE_BACKEND_JOBS", config) {
+        let explicit_cap = job_cap("SKYFORGE_BACKEND_JOBS", config);
+        let warm = if explicit_cap.is_none() {
+            warm_backend_cap(config)
+        } else {
+            None
+        };
+        if let Some(cap) = explicit_cap.or(warm) {
             if config
                 .opts
                 .jobs
@@ -117,7 +162,7 @@ impl Callbacks for Driver {
                 config.opts.jobs.backend = std::num::NonZeroUsize::new(cap).filter(|_| cap > 1);
             }
         }
-        if cfg!(all(windows, target_env = "msvc"))
+        let select_lld = cfg!(all(windows, target_env = "msvc"))
             && env::var_os("SKYFORGE_RUST_LLD").as_deref() == Some(std::ffi::OsStr::new("1"))
             && config.opts.cg.linker.is_none()
             && config.opts.cg.linker_flavor.is_none()
@@ -125,8 +170,11 @@ impl Callbacks for Driver {
                 .opts
                 .target_triple
                 .to_string()
-                .ends_with("-windows-msvc")
-        {
+                .ends_with("-windows-msvc");
+        // Preserve the same test runtime and incremental identity when
+        // comparing linkers. Explicit project linker settings still win.
+        let incremental_link = link::configure(config, self.trace, select_lld);
+        if select_lld {
             config.opts.cg.linker = Some("rust-lld".into());
             if let Some(cap) = job_cap("SKYFORGE_LLD_JOBS", config) {
                 use rustc_session::config::LinkerJobs;
@@ -136,17 +184,24 @@ impl Callbacks for Driver {
                 }
             }
         }
-        let incremental_link = link::configure(config, self.trace);
         self.checkpoint = semantic::Checkpoint::prepare(config, self.trace);
         let trace = self.trace;
         if trace {
             eprintln!(
-                "skyforge: backend frontend_jobs={} backend_jobs={}",
+                "skyforge: backend frontend_jobs={} backend_jobs={} rust_lld={} warm_cap={}",
                 config.opts.jobs.frontend.map_or(1, usize::from),
-                config.opts.jobs.backend.map_or(1, usize::from)
+                config.opts.jobs.backend.map_or(1, usize::from),
+                u8::from(select_lld),
+                warm.unwrap_or_default()
             );
         }
         let link = self.link.take();
+        let inputs = self.inputs.clone();
+        if let Some(stats) = &inputs {
+            if config.file_loader.is_none() {
+                config.file_loader = Some(Box::new(inputs::Sources(stats.clone())));
+            }
+        }
         config.make_codegen_backend = Some(Box::new(move |sess| {
             let dcx = EarlyDiagCtxt::new(sess.opts.error_format);
             let inner = rustc_interface::util::get_codegen_backend(
@@ -156,6 +211,7 @@ impl Callbacks for Driver {
                 &sess.target,
             );
             Box::new(Backend {
+                inputs,
                 inner,
                 trace,
                 link,
@@ -166,6 +222,9 @@ impl Callbacks for Driver {
 
     fn after_expansion<'tcx>(&mut self, _: &Compiler, _: TyCtxt<'tcx>) -> Compilation {
         self.expanded = Some(Instant::now());
+        if self.trace {
+            cpu::report("expanded");
+        }
         Compilation::Continue
     }
 
@@ -183,6 +242,7 @@ impl Callbacks for Driver {
             state.observe(tcx);
         }
         if self.trace {
+            cpu::report("analyzed");
             if let Some(expanded) = self.expanded {
                 eprintln!(
                     "skyforge: frontend through_expansion_us={} analysis_us={}",
@@ -204,6 +264,7 @@ impl Callbacks for Driver {
 }
 
 struct Backend {
+    inputs: Option<Arc<inputs::Stats>>,
     incremental_link: bool,
     link: Option<String>,
     inner: Box<dyn CodegenBackend>,
@@ -239,7 +300,11 @@ impl CodegenBackend for Backend {
         self.inner.has_mnemonic(sess, mnemonic)
     }
     fn metadata_loader(&self) -> Box<MetadataLoaderDyn> {
-        self.inner.metadata_loader()
+        let loader = self.inner.metadata_loader();
+        match &self.inputs {
+            Some(stats) => Box::new(inputs::Metadata(stats.clone(), loader)),
+            None => loader,
+        }
     }
     fn provide(&self, providers: &mut Providers) {
         self.inner.provide(providers);
@@ -270,6 +335,7 @@ impl CodegenBackend for Backend {
         let result = self.inner.codegen_crate(tcx);
         registry::attest(tcx);
         if self.trace {
+            cpu::report("submitted");
             eprintln!(
                 "skyforge: backend submit_us={}",
                 start.elapsed().as_micros()
@@ -302,6 +368,7 @@ impl CodegenBackend for Backend {
         let start = Instant::now();
         let result = self.inner.join_codegen(work, sess, incr, outputs, info);
         if self.trace {
+            cpu::report("joined");
             eprintln!(
                 "skyforge: backend join_us={} modules={} current_products={}",
                 start.elapsed().as_micros(),
@@ -320,6 +387,9 @@ impl CodegenBackend for Backend {
         metadata: EncodedMetadata,
         outputs: &OutputFilenames,
     ) {
+        if self.trace {
+            cpu::report("prelink");
+        }
         let start = Instant::now();
         let slot = acquire_link(self.link.as_deref());
         let linking = Instant::now();
@@ -409,6 +479,7 @@ fn compile(
         }
     }
     let mut driver = Driver {
+        inputs: trace.then(Arc::default),
         checkpoint: None,
         reusable,
         link,
@@ -417,7 +488,16 @@ fn compile(
         expanded: None,
         trace,
     };
+    if trace {
+        cpu::report("start");
+    }
     let code = rustc_driver::catch_with_exit_code(|| rustc_driver::run_compiler(args, &mut driver));
+    if trace {
+        cpu::report("end");
+    }
+    if let Some(inputs) = driver.inputs {
+        inputs.report();
+    }
     if code == ExitCode::SUCCESS {
         if let Some(state) = driver.checkpoint {
             if let Err(e) = state.publish(driver.trace) {

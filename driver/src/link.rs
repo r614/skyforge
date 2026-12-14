@@ -11,7 +11,9 @@ use rustc_interface::interface::Config;
 use rustc_middle::middle::exported_symbols::SymbolExportKind;
 use rustc_session::{config::OutputType, Session};
 use rustc_structures::CrateType;
-use std::{env, fs, path::Path, time::SystemTime};
+use std::{env, path::Path};
+#[cfg(all(windows, target_env = "msvc"))]
+use std::{fs, time::SystemTime};
 
 const ARGS: [&str; 2] = ["/OPT:NOREF,NOICF", "/INCREMENTAL"];
 
@@ -19,13 +21,17 @@ const ARGS: [&str; 2] = ["/OPT:NOREF,NOICF", "/INCREMENTAL"];
 #[path = "link_runtime.rs"]
 pub(crate) mod runtime;
 
-pub fn configure(config: &mut Config, trace: bool) -> bool {
+pub fn configure(config: &mut Config, trace: bool, select_lld: bool) -> bool {
     #[cfg(all(windows, target_env = "msvc", target_arch = "x86_64"))]
     if config.opts.test
         && env::var_os("SKYFORGE_TEST_RUNTIME").as_deref() == Some("1".as_ref())
         && eligible(config)
     {
         runtime::configure(config, trace);
+    }
+    if select_lld {
+        // Only the Microsoft linker owns a compatible incremental database.
+        return false;
     }
     // With NOREF the test image can grow several-fold. Paying for its first
     // launch after every edit can cost more than an incremental link saves.
@@ -51,6 +57,22 @@ pub fn configure(config: &mut Config, trace: bool) -> bool {
     config.opts.cg.link_args.extend(ARGS.map(str::to_owned));
     if trace {
         config.opts.cg.link_args.push("/VERBOSE:INCR".into());
+        // For explicit pass diagnostics, surface LINK's decision without
+        // applying -Wlinker-info to the full dependency graph via RUSTFLAGS.
+        if config.opts.test
+            && env::var_os("SKYFORGE_TIME_PASSES").as_deref() == Some("1".as_ref())
+            && !config
+                .opts
+                .lint_opts
+                .iter()
+                .any(|(name, _)| name == "linker_info" || name == "linker-info")
+        {
+            extern crate rustc_lint_defs;
+            config
+                .opts
+                .lint_opts
+                .push(("linker_info".into(), rustc_lint_defs::Level::Warn));
+        }
     }
     true
 }
@@ -165,10 +187,91 @@ fn stabilize_symbols(modules: &mut CompiledModules, info: &mut CrateInfo) -> Opt
     Some(())
 }
 
+// Only move rustc's temporary name. Never replace a name held by another
+// invocation. An unchanged work product can have other names in rustc's
+// old and new session directories. They must keep their original identity.
+#[cfg(all(windows, target_env = "msvc"))]
+#[allow(unsafe_code)]
+fn move_if_vacant(from: &Path, to: &Path) -> bool {
+    extern crate windows;
+    use std::os::windows::ffi::OsStrExt;
+    use windows::{
+        core::PCWSTR,
+        Win32::Storage::FileSystem::{MoveFileExW, MOVE_FILE_FLAGS},
+    };
+    let wide = |path: &Path| {
+        let mut text: Vec<_> = path.as_os_str().encode_wide().collect();
+        if text.contains(&0) {
+            return None;
+        }
+        text.push(0);
+        Some(text)
+    };
+    let (Some(source), Some(destination)) = (wide(from), wide(to)) else {
+        return false;
+    };
+    // SAFETY: Both NUL-terminated UTF-16 buffers remain live and immutable
+    // for the call. Zero flags forbid replacement and cross-volume copying.
+    unsafe {
+        MoveFileExW(
+            PCWSTR(source.as_ptr()),
+            PCWSTR(destination.as_ptr()),
+            MOVE_FILE_FLAGS(0),
+        )
+        .is_ok()
+    }
+}
+
+#[cfg(not(all(windows, target_env = "msvc")))]
+fn stabilize_object(_: &Path) -> Option<std::path::PathBuf> {
+    None
+}
+
+#[cfg(all(test, windows, target_env = "msvc"))]
+#[test]
+fn moving_a_temporary_does_not_replace_a_peer_or_detach_the_cache() {
+    use std::time::Duration;
+    let stamp = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap();
+    let dir = env::temp_dir().join(format!(
+        "sf object-{}-{}",
+        std::process::id(),
+        stamp.as_nanos()
+    ));
+    fs::create_dir(&dir).unwrap();
+    let cache = dir.join("cache.o");
+    let work = dir.join("π.session.rcgu.o");
+    let ready = dir.join("π.sf.o");
+    fs::write(&cache, b"cached").unwrap();
+    fs::hard_link(&cache, &work).unwrap();
+    fs::write(&ready, b"peer").unwrap();
+    assert!(!move_if_vacant(&work, &ready));
+    assert_eq!(fs::read(&ready).unwrap(), b"peer");
+    assert_eq!(fs::read(&work).unwrap(), b"cached");
+    fs::remove_file(&ready).unwrap();
+    let f = fs::OpenOptions::new().write(true).open(&work).unwrap();
+    let t = SystemTime::UNIX_EPOCH + Duration::from_secs(1_650_000_000);
+    f.set_modified(t).unwrap();
+    assert_eq!(stabilize_object(&work), None);
+    let precise = t + Duration::from_micros(1234);
+    f.set_modified(precise).unwrap();
+    drop(f);
+    assert_eq!(stabilize_object(&work).as_ref(), Some(&ready));
+    assert!(!work.exists());
+    assert_eq!(ready.metadata().unwrap().modified().unwrap(), precise);
+    fs::write(&ready, b"same file").unwrap();
+    assert_eq!(fs::read(&cache).unwrap(), b"same file");
+    fs::remove_file(&ready).unwrap();
+    fs::remove_file(&cache).unwrap();
+    fs::remove_dir(&dir).unwrap();
+}
+
+#[cfg(all(windows, target_env = "msvc"))]
 fn stabilize_object(path: &Path) -> Option<std::path::PathBuf> {
     // Preserve the immutable work product's native timestamp. LINK uses
     // timestamps to detect edits. Keep the unique filename on coarse clocks,
-    // future timestamps, unavailable hard links or existing aliases (including
+    // future timestamps, failed moves or existing aliases (including
     // abandoned or concurrent links). Never open a pre-existing alias.
     let modified = path.metadata().ok()?.modified().ok()?;
     let nanos = modified
@@ -186,12 +289,7 @@ fn stabilize_object(path: &Path) -> Option<std::path::PathBuf> {
         .strip_suffix(".rcgu.o")?
         .rsplit_once('.')?;
     let stable = path.with_file_name(format!("{stem}.sf.o"));
-    fs::hard_link(path, &stable).ok()?;
-    if fs::remove_file(path).is_err() {
-        let _ = fs::remove_file(&stable);
-        return None;
-    }
-    Some(stable)
+    move_if_vacant(path, &stable).then_some(stable)
 }
 
 pub fn prepare(
@@ -203,6 +301,7 @@ pub fn prepare(
     if !sess.target.is_like_msvc || info.crate_types.as_slice() != [CrateType::Executable] {
         return modules;
     }
+    let start = trace.then(std::time::Instant::now);
     let mut linked = 0;
     for module in modules
         .modules
@@ -227,8 +326,11 @@ pub fn prepare(
     {
         eprintln!("skyforge: msvc stable_import=1");
     }
-    if trace {
-        eprintln!("skyforge: msvc stable_objects={linked}");
+    if let Some(start) = start {
+        eprintln!(
+            "skyforge: msvc stable_objects={linked} prepare_link_us={}",
+            start.elapsed().as_micros()
+        );
     }
     modules
 }

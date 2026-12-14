@@ -83,11 +83,13 @@ def check(driver, toolchain, root, rounds, incremental):
     def run(mode, target, trial, fail=False, fresh=False, allocator=False,
             conflicting=False, raw=False, dynamic=False):
         child = dict(env, CARGO_TARGET_DIR=str(target))
-        runtime_requested = mode in ("split", "incremental")
+        runtime_requested = mode in ("split", "incremental", "lld")
         if runtime_requested:
             child["SKYFORGE_TEST_RUNTIME"] = "1"
         if mode == "incremental":
             child.update(SKYFORGE_MSVC_INCREMENTAL="force", RUSTFLAGS="-Wlinker_info")
+        if mode == "lld":
+            child.update(SKYFORGE_RUST_LLD="1", SKYFORGE_LLD_JOBS="1")
         if mode == "stock":
             child.pop("RUSTC")
         start = perf_counter_ns()
@@ -111,6 +113,8 @@ def check(driver, toolchain, root, rounds, incremental):
                       f"test_runtime shared={int(not allocator)}")
             if marker not in text:
                 raise RuntimeError(text)
+        if mode == "lld" and not fresh and "rust_lld=1" not in text:
+            raise RuntimeError(f"expected rust-lld\n{text}")
         exe, = target.rglob("split-*.exe")
         dll = exe.with_name(runtime.name + ".dll")
         imports_runtime = dll.name.encode() in exe.read_bytes()
@@ -133,7 +137,7 @@ def check(driver, toolchain, root, rounds, incremental):
     # Warm all histories separately. Timed trials alternate mode order.
     modes = ["driver", "split"]
     if incremental:
-        modes.append("incremental")
+        modes.extend(["incremental", "lld"])
     original = None
     for trial in range(-1, rounds):
         edit(f"round.{trial:04}")

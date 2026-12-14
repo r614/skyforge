@@ -37,4 +37,13 @@ fn main() {
         "build the driver for its host"
     );
     println!("cargo:rustc-env=SKYFORGE_COMPILER_ID={revision}-{host}");
+    if host == "x86_64-pc-windows-msvc" {
+        let manifest = env::current_dir().unwrap().join("windows.manifest.xml");
+        println!("cargo:rerun-if-changed=windows.manifest.xml");
+        println!("cargo:rustc-link-arg-bin=skyforge-rustc=/MANIFEST:EMBED");
+        println!(
+            "cargo:rustc-link-arg-bin=skyforge-rustc=/MANIFESTINPUT:{}",
+            manifest.to_str().unwrap()
+        );
+    }
 }

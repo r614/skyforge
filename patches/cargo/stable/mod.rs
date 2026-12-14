@@ -146,6 +146,19 @@ pub(crate) fn run<'gctx>(
     });
     if let Err(err) = &guard {
         eprintln!("skyforge: rebuilding graph on each request ({err:#})");
+    } else {
+        // A locked, offline graph already owns the selected packages. Cargo's
+        // sparse index still holds the raw records for every other version.
+        // Its in-memory invalidation leaves the on-disk cache intact. If a
+        // later request needs resolution it starts with a fresh context.
+        // Cargo keeps the canonical Git ID in the package map even when its
+        // replacement is the default sparse registry.
+        for (id, source) in bcx.packages.sources().iter() {
+            let actual = source.replaced_source_id();
+            if id.is_crates_io() && actual.is_crates_io() && actual.is_sparse() {
+                source.invalidate_cache();
+            }
+        }
     }
     crate::workspace::gc::auto_gc(gctx);
     let pool = Arc::new(executor::Pool::new(&bcx, trace, guard.is_ok())?);
@@ -156,12 +169,13 @@ pub(crate) fn run<'gctx>(
         let cycle = CYCLE.get() + 1;
         let begin = since().unwrap();
         let cache = gctx.acquire_package_cache_lock(CacheLockMode::Shared)?;
+        let mut checks = (false, false);
         if reuse {
             // Shared protects unpacked sources from GC. Cargo updates can
             // still write the index and lockfile. Take their reader locks
             // in Cargo's mutate -> download -> lockfile order just for the
             // validity check. Peer sessions can validate concurrently.
-            let validate = || -> Result<()> {
+            let validate = || -> Result<_> {
                 let _index =
                     gctx.home()
                         .open_ro_shared(".package-cache", gctx, "registry index")?;
@@ -170,12 +184,15 @@ pub(crate) fn run<'gctx>(
                     .open_ro_shared("Cargo.lock", gctx, "Cargo.lock file")?;
                 guard.as_ref().unwrap().check()
             };
-            if let Err(reason) = validate() {
-                if trace {
-                    eprintln!("skyforge: graph invalidated ({reason:#})");
+            match validate() {
+                Ok(outcome) => checks = outcome,
+                Err(reason) => {
+                    if trace {
+                        eprintln!("skyforge: graph invalidated ({reason:#})");
+                    }
+                    AGAIN.set(true);
+                    return Ok(());
                 }
-                AGAIN.set(true);
-                return Ok(());
             }
         }
         let ready = begin.elapsed();
@@ -192,6 +209,14 @@ pub(crate) fn run<'gctx>(
         server.get_or_insert_with(|| runner.jobserver.clone());
         let compilation = runner.compile(&exec)?;
         let (candidates, registry_hits, registry_stores, registry_waits) = pool.registry.finish();
+        let [
+            cgu_runs,
+            cgu_seeds,
+            cgu_stores,
+            cgu_busy,
+            cgu_objects,
+            cgu_reused,
+        ] = pool.registry.finish_codegen();
         drop(cache);
         if gctx.warning_handling()? == WarningHandling::Deny
             && compilation.lint_warning_count + parsed.lint_warning_count > 0
@@ -207,12 +232,14 @@ pub(crate) fn run<'gctx>(
             let fallback = dispatched - registry_hits;
             let cache_paths = pool.cache_paths();
             eprintln!(
-                "skyforge: session cycle={cycle} graph_hit={} units={} prepare_us={} build_us={} test_us={} spawned={spawns} reused={hits} fallback={fallback} cache_paths={cache_paths} registry_candidates={candidates} registry_hits={registry_hits} registry_stores={registry_stores} registry_waits={registry_waits}",
+                "skyforge: session cycle={cycle} graph_hit={} units={} prepare_us={} build_us={} test_us={} spawned={spawns} reused={hits} fallback={fallback} cache_paths={cache_paths} registry_candidates={candidates} registry_hits={registry_hits} registry_stores={registry_stores} registry_waits={registry_waits} cgu_runs={cgu_runs} cgu_seeds={cgu_seeds} cgu_stores={cgu_stores} cgu_busy={cgu_busy} cgu_objects={cgu_objects} cgu_reused={cgu_reused} validator={} validated_peer={}",
                 u8::from(reuse),
                 bcx.unit_graph.len(),
                 ready.as_micros(),
                 (built - ready).as_micros(),
-                (begin.elapsed() - built).as_micros()
+                (begin.elapsed() - built).as_micros(),
+                u8::from(checks.0),
+                u8::from(checks.1)
             );
         }
         eprintln!("skyforge: ready cycle={cycle}");

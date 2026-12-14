@@ -1,0 +1,59 @@
+//! Cumulative compiler process CPU across all threads, excluding subprocesses.
+//! Take differences within one invocation. Workers can execute many requests
+//! and LLVM can overlap query serialization on another thread.
+
+pub fn report(phase: &str) {
+    if let Some((user, kernel)) = sample() {
+        eprintln!("skyforge: measurements user_{phase}_us={user} kernel_{phase}_us={kernel}");
+    }
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn sample() -> Option<(u64, u64)> {
+    extern crate windows;
+    use windows::Win32::{
+        Foundation::FILETIME,
+        System::Threading::{GetCurrentProcess, GetProcessTimes},
+    };
+    let us = |time: FILETIME| {
+        ((u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime)) / 10
+    };
+    let mut user = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    // SAFETY: The current process pseudo-handle is valid throughout the
+    // call. Each output points to a distinct, initialized FILETIME.
+    unsafe {
+        GetProcessTimes(
+            GetCurrentProcess(),
+            &mut FILETIME::default(),
+            &mut FILETIME::default(),
+            &mut kernel,
+            &mut user,
+        )
+        .ok()?;
+    }
+    Some((us(user), us(kernel)))
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn sample() -> Option<(u64, u64)> {
+    extern crate libc;
+    let mut value = std::mem::MaybeUninit::<libc::rusage>::uninit();
+    // SAFETY: getrusage initializes the rusage output on success. RUSAGE_SELF
+    // includes all compiler threads without charging the external linker.
+    let usage = unsafe {
+        if libc::getrusage(libc::RUSAGE_SELF, value.as_mut_ptr()) != 0 {
+            return None;
+        }
+        value.assume_init()
+    };
+    let us = |t: libc::timeval| t.tv_sec as u64 * 1_000_000 + t.tv_usec as u64;
+    Some((us(usage.ru_utime), us(usage.ru_stime)))
+}
+
+#[cfg(not(any(windows, unix)))]
+fn sample() -> Option<(u64, u64)> {
+    None
+}

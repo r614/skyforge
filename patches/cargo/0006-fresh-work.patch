@@ -1,0 +1,74 @@
+diff --git a/src/compiler/mod.rs b/src/compiler/mod.rs
+--- a/src/compiler/mod.rs
++++ b/src/compiler/mod.rs
+@@ -679,6 +679,15 @@
+ ) -> CargoResult<Work> {
+     let bcx = build_runner.bcx;
+     let outputs = build_runner.outputs(unit)?;
++    // There is no destination to link and the list of existing files
++    // would only be consumed by the JSON artifact notification.
++    if fresh
++        && crate::skyforge::since().is_some()
++        && !bcx.build_config.emit_json()
++        && outputs.iter().all(|o| o.hardlink.is_none())
++    {
++        return Ok(Work::noop());
++    }
+     let export_dir = build_runner.files().export_dir();
+     let package_id = unit.pkg.package_id();
+     let manifest_path = PathBuf::from(unit.pkg.manifest_path());
+diff --git a/src/compiler/job_queue/mod.rs b/src/compiler/job_queue/mod.rs
+--- a/src/compiler/job_queue/mod.rs
++++ b/src/compiler/job_queue/mod.rs
+@@ -159,6 +159,7 @@
+ /// work and then later on the entire graph is converted to `DrainState` and
+ /// executed.
+ pub struct JobQueue<'gctx> {
++    dirty_jobs: usize,
+     queue: DependencyQueue<Unit, Artifact, Job>,
+     counts: HashMap<PackageId, usize>,
+     timings: Timings<'gctx>,
+@@ -173,6 +174,7 @@
+ struct DrainState<'gctx> {
+     // This is the length of the DependencyQueue when starting out
+     total_units: usize,
++    parallel: bool,
+ 
+     queue: DependencyQueue<Unit, Artifact, Job>,
+     messages: Arc<Queue<Message>>,
+@@ -395,6 +397,7 @@
+ impl<'gctx> JobQueue<'gctx> {
+     pub fn new(bcx: &BuildContext<'_, 'gctx>) -> JobQueue<'gctx> {
+         JobQueue {
++            dirty_jobs: 0,
+             queue: DependencyQueue::new(),
+             counts: HashMap::default(),
+             timings: Timings::new(bcx),
+@@ -407,6 +410,7 @@
+         unit: &Unit,
+         job: Job,
+     ) -> CargoResult<()> {
++        self.dirty_jobs += usize::from(job.freshness().is_dirty());
+         let dependencies = build_runner.unit_deps(unit);
+         let mut queue_deps = dependencies
+             .iter()
+@@ -493,6 +497,10 @@
+             Progress::with_style("Building", ProgressStyle::Ratio, build_runner.bcx.gctx);
+         let state = DrainState {
+             total_units: self.queue.len(),
++            // Fresh jobs replay on this thread. With at most one dirty
++            // unit the queue needs only Cargo's implicit first token.
++            // The compiler still inherits the full jobserver budget.
++            parallel: crate::skyforge::since().is_none() || self.dirty_jobs > 1,
+             queue: self.queue,
+             // 100 here is somewhat arbitrary. It is a few screenfulls of
+             // output, and hopefully at most a few megabytes of memory for
+@@ -577,7 +585,7 @@
+                 .pending_queue
+                 .partition_point(|&(_, _, p)| p <= priority);
+             self.pending_queue.insert(idx, (unit, job, priority));
+-            if self.active.len() + self.pending_queue.len() > 1 {
++            if self.parallel && self.active.len() + self.pending_queue.len() > 1 {
+                 jobserver_helper.request_token();
+             }
+         }

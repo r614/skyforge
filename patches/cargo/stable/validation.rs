@@ -15,6 +15,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::{env, fs};
 
+#[path = "validation_batch.rs"]
+mod batch;
+
 // Only one Cargo invocation runs at a time. The hooks below can be reached
 // through different source loaders. Never hold this lock during a build.
 static RECORDING: Mutex<Option<Result<Guard>>> = Mutex::new(None);
@@ -27,10 +30,16 @@ pub struct Guard {
     cwd: PathBuf,
     home: PathBuf,
     compiler: PathBuf,
-    files: BTreeMap<PathBuf, Option<blake3::Hash>>,
-    entries: BTreeMap<PathBuf, Kind>,
+    inputs: Inputs,
+    shared: Option<batch::Registry>,
     directories: BTreeMap<PathBuf, Vec<(OsString, bool)>>,
     members: BTreeMap<PathBuf, Vec<(PathBuf, bool)>>,
+}
+
+#[derive(Default)]
+struct Inputs {
+    files: BTreeMap<PathBuf, Option<blake3::Hash>>,
+    entries: BTreeMap<PathBuf, Kind>,
 }
 
 impl Start {
@@ -42,8 +51,8 @@ impl Start {
             cwd: cwd.clone(),
             home: home.clone(),
             compiler: paths::resolve_executable(Path::new(&compiler))?,
-            files: BTreeMap::new(),
-            entries: BTreeMap::new(),
+            inputs: Inputs::default(),
+            shared: None,
             directories: BTreeMap::new(),
             members: BTreeMap::new(),
         };
@@ -69,7 +78,7 @@ impl Start {
         // higher precedence can change flags or even redirect the build.
         for dir in cwd.ancestors().map(|p| p.join(".cargo")).chain([home]) {
             if kind(&dir)? == Kind::Directory {
-                guard.entries.insert(dir.clone(), Kind::Directory);
+                guard.inputs.entries.insert(dir.clone(), Kind::Directory);
             }
             for name in ["config", "config.toml"] {
                 let path = dir.join(name);
@@ -169,14 +178,20 @@ impl Start {
                     "missing target source"
                 );
                 for parent in path.ancestors().skip(1) {
-                    if !guard.entries.contains_key(parent) {
+                    if !guard.inputs.entries.contains_key(parent) {
                         guard.entry(parent.to_owned())?;
                     }
                 }
             }
         }
+        let registry = guard.home.join("registry");
+        let mut overlaps = guard.cwd.starts_with(&registry)
+            || lock.starts_with(&registry)
+            || guard.compiler.starts_with(&registry);
         for pkg in bcx.ws.members().chain(bcx.packages.packages()) {
             ensure!(guard.observed(pkg.manifest_path()), "unobserved manifest");
+            overlaps |= pkg.package_id().source_id().is_path()
+                && pkg.manifest_path().starts_with(&registry);
         }
         for id in bcx.packages.package_ids() {
             ensure!(
@@ -187,6 +202,14 @@ impl Start {
         // Reject inputs edited while Cargo was planning, before the first
         // build can create new filesystem entries.
         guard.check()?;
+        let minimum = match env::var_os("SKYFORGE_BATCH_VALIDATION") {
+            Some(v) if v == "1" => Some(1),
+            None if cfg!(all(windows, target_env = "msvc", target_arch = "x86_64")) => Some(256),
+            _ => None,
+        };
+        if !overlaps && let Some(minimum) = minimum {
+            guard.shared = batch::Registry::extract(&guard.home, &mut guard.inputs, minimum);
+        }
         Ok(guard)
     }
 }
@@ -329,7 +352,7 @@ fn discover(auto: Option<bool>, targets: &[TomlTarget]) -> bool {
 impl Guard {
     fn ancestors(&mut self, root: &Path) -> Result<()> {
         for dir in root.ancestors() {
-            if !self.entries.contains_key(dir) {
+            if !self.inputs.entries.contains_key(dir) {
                 self.entry(dir.to_owned())?;
             }
             // A new ancestor manifest can change workspace membership.
@@ -339,7 +362,7 @@ impl Guard {
     }
 
     fn file(&mut self, path: &Path) -> Result<()> {
-        if !self.files.contains_key(path) {
+        if !self.inputs.files.contains_key(path) {
             self.bytes(path, read(path)?.as_deref())?;
         }
         Ok(())
@@ -347,19 +370,19 @@ impl Guard {
 
     fn bytes(&mut self, path: &Path, bytes: Option<&[u8]>) -> Result<()> {
         let hash = bytes.map(blake3::hash);
-        if let Some(old) = self.files.insert(path.to_owned(), hash) {
+        if let Some(old) = self.inputs.files.insert(path.to_owned(), hash) {
             ensure!(hash == old, "changed during graph capture");
         }
         Ok(())
     }
 
     fn observed(&self, path: &Path) -> bool {
-        self.files.get(path).is_some_and(Option::is_some)
+        self.inputs.files.get(path).is_some_and(Option::is_some)
     }
 
     fn entry(&mut self, path: PathBuf) -> Result<Kind> {
         let kind = kind(&path)?;
-        if let Some(old) = self.entries.insert(path, kind) {
+        if let Some(old) = self.inputs.entries.insert(path, kind) {
             ensure!(kind == old, "changed entry during capture");
         }
         Ok(kind)
@@ -379,23 +402,18 @@ impl Guard {
         Ok(())
     }
 
-    pub fn check(&self) -> Result<()> {
+    pub fn check(&self) -> Result<(bool, bool)> {
         ensure!(self.cwd == env::current_dir()?, "session moved");
         let compiler = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
         ensure!(
             paths::resolve_executable(Path::new(&compiler))? == self.compiler,
             "compiler selection changed"
         );
-        for (path, hash) in &self.files {
-            ensure!(
-                read(path)?.as_deref().map(blake3::hash) == *hash,
-                "changed graph input {}",
-                path.display()
-            );
-        }
-        for (path, expected) in &self.entries {
-            ensure!(kind(path)? == *expected, "changed entry {}", path.display());
-        }
+        let outcome = match &self.shared {
+            Some(registry) => registry.check()?,
+            None => (false, false),
+        };
+        self.inputs.check()?;
         for (path, entries) in &self.directories {
             ensure!(
                 listing(path)? == *entries,
@@ -410,6 +428,25 @@ impl Guard {
                 pattern.display()
             );
         }
+        Ok(outcome)
+    }
+}
+
+impl Inputs {
+    fn check(&self) -> Result<()> {
+        let mut scratch = Vec::new();
+        for (path, hash) in &self.files {
+            let unchanged = match hash {
+                Some(expected) => read_into(path, &mut scratch)?
+                    .is_some_and(|bytes| blake3::hash(bytes) == *expected),
+                None => kind(path)? == Kind::Missing,
+            };
+            ensure!(unchanged, "changed graph input {}", path.display());
+        }
+        drop(scratch);
+        for (path, expected) in &self.entries {
+            ensure!(kind(path)? == *expected, "changed entry {}", path.display());
+        }
         Ok(())
     }
 }
@@ -422,12 +459,22 @@ enum Kind {
     Directory,
 }
 
+fn metadata(path: &Path) -> io::Result<Option<fs::Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
 fn kind(path: &Path) -> Result<Kind> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Kind::Missing),
-        Err(err) => return Err(err.into()),
-    };
+    match metadata(path)? {
+        Some(meta) => classify(path, &meta),
+        None => Ok(Kind::Missing),
+    }
+}
+
+fn classify(path: &Path, meta: &fs::Metadata) -> Result<Kind> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -451,16 +498,48 @@ fn kind(path: &Path) -> Result<Kind> {
 }
 
 fn read(path: &Path) -> Result<Option<Vec<u8>>> {
-    const LIMIT: u64 = 16 * 1024 * 1024;
-    match kind(path)? {
-        Kind::Missing => return Ok(None),
-        Kind::Directory => bail!("unexpected directory {}", path.display()),
-        _ => {}
-    }
     let mut bytes = Vec::new();
-    fs::File::open(path)?
-        .take(LIMIT + 1)
-        .read_to_end(&mut bytes)?;
+    let present = read_into(path, &mut bytes)?.is_some();
+    Ok(present.then_some(bytes))
+}
+
+fn read_into<'a>(path: &Path, bytes: &'a mut Vec<u8>) -> Result<Option<&'a [u8]>> {
+    const LIMIT: u64 = 16 * 1024 * 1024;
+    #[cfg(windows)]
+    let (file, meta) = {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Inspect the same handle we read, without following a final reparse point.
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        let mut options = fs::File::options();
+        options
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        let file = match options.open(path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound && metadata(path)?.is_none() => {
+                return Ok(None);
+            }
+            Err(err) => return Err(err.into()),
+        };
+        let meta = file.metadata()?;
+        (file, meta)
+    };
+    #[cfg(not(windows))]
+    let Some(meta) = metadata(path)? else {
+        return Ok(None);
+    };
+    ensure!(
+        classify(path, &meta)? != Kind::Directory,
+        "unexpected directory {}",
+        path.display()
+    );
+    #[cfg(not(windows))]
+    let file = fs::File::open(path)?;
+    // Size is only a hint. Leave space for the EOF probe and check the actual
+    // bytes read even if the file grows between opening and reading.
+    bytes.clear();
+    bytes.reserve_exact(meta.len().min(LIMIT) as usize + 1);
+    file.take(LIMIT + 1).read_to_end(bytes)?;
     ensure!(bytes.len() as u64 <= LIMIT, "graph input too large");
     Ok(Some(bytes))
 }

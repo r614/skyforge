@@ -17,6 +17,9 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 use tempfile::NamedTempFile;
 
+#[path = "registry_codegen.rs"]
+mod codegen;
+
 const MIB: u64 = 1024 * 1024;
 const MAX_ENTRY: u64 = 64 * MIB;
 const BUDGET: u64 = 2 * 1024 * MIB;
@@ -31,6 +34,7 @@ pub(super) struct Cache {
     hits: AtomicUsize,
     stores: AtomicUsize,
     waits: AtomicUsize,
+    codegen: codegen::Stats,
 }
 
 impl Cache {
@@ -46,6 +50,7 @@ impl Cache {
             hits: AtomicUsize::new(0),
             stores: AtomicUsize::new(0),
             waits: AtomicUsize::new(0),
+            codegen: codegen::Stats::default(),
         }
     }
 
@@ -320,7 +325,7 @@ impl Cache {
         ensure!(normal(Path::new(&name), 1));
         // Directory membership also matters, e.g. a new competing mod.rs.
         field(&mut key, b"\0package");
-        package_digest(package, &mut key)?;
+        tree_digest(package, &mut key, MAX_ENTRY)?;
         field(&mut key, b"\0dependencies");
         for file in deps {
             field(
@@ -384,7 +389,7 @@ fn digest(path: &Path) -> Result<Hash> {
     Ok(Hasher::new().update_reader(File::open(path)?)?.finalize())
 }
 
-fn package_digest(root: &Path, key: &mut Hasher) -> Result<()> {
+fn tree_digest(root: &Path, key: &mut Hasher, limit: u64) -> Result<u64> {
     let mut bytes = 0;
     for (count, entry) in walkdir::WalkDir::new(root)
         .follow_root_links(false)
@@ -403,7 +408,7 @@ fn package_digest(root: &Path, key: &mut Hasher) -> Result<()> {
         if meta.is_dir() {
             continue;
         }
-        ensure!(meta.is_file() && meta.len() <= MAX_ENTRY - bytes);
+        ensure!(meta.is_file() && meta.len() <= limit - bytes);
         bytes += meta.len();
         field(
             key,
@@ -415,7 +420,7 @@ fn package_digest(root: &Path, key: &mut Hasher) -> Result<()> {
         );
         key.update(digest(entry.path())?.as_bytes());
     }
-    Ok(())
+    Ok(bytes)
 }
 
 struct Entry {

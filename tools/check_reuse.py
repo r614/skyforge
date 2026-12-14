@@ -2,6 +2,7 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -142,12 +143,163 @@ fn copy_values() {
     print(f"{'sccache' if cached else 'native'} {kind} passed")
 
 
+def check_codegen(launcher, root, env):
+    # This macro deliberately does not track the file it reads with rustc.
+    # Every expansion must run, even when every object is reusable.
+    home = root / "home"
+    sparse_fixture(home, b"""
+extern crate proc_macro;
+#[proc_macro]
+pub fn value(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    let dir = std::path::PathBuf::from(std::env::var_os("CARGO_RUSTC_CURRENT_DIR").unwrap());
+    assert!(!std::env::args_os().any(|arg| {
+        let arg = arg.to_string_lossy();
+        arg.starts_with("incremental=") || arg.starts_with("codegen-units=")
+    }), "injected flags visible to proc macro");
+    let text = std::fs::read_to_string(dir.join("expected")).unwrap();
+    use std::io::Write;
+    std::fs::File::create_new(dir.join("ran")).unwrap().write_all(text.as_bytes()).unwrap();
+    text.parse().unwrap()
+}
+""", package="sfmacro", proc_macro=True)
+    source = "#[inline(never)] pub fn value() -> u32 { sfmacro::value!() }\n"
+    for i in range(32):
+        source += f"pub mod u{i} {{ #[inline(never)] pub fn inc(n:u32)->u32 {{ n+{i} }} }}\n"
+    sparse_fixture(home, source.encode("ascii"), dep="sfmacro")
+    env = dict(env, CARGO_HOME=str(home), SKYFORGE_PORT=str(port()), SKYFORGE_SESSION_TRACE="1",
+               SKYFORGE_REGISTRY_CGU="1", SKYFORGE_SESSION_IDLE="30", SKYFORGE_IDLE_SECS="2")
+    store = home / "skyforge/cgu-v1"
+
+    def build(name, value):
+        tree = root / name
+        write(tree / "Cargo.toml", """[package]
+name="consumer"
+version="0.1.0"
+edition="2021"
+[workspace]
+[dependencies]
+sfgraph="=1.0.0"
+""")
+        write(tree / ".cargo/config.toml", '[env]\nCARGO_RUSTC_CURRENT_DIR={value="",relative=true}\n')
+        write(tree / "src/lib.rs", """
+#[test]
+fn copy_values() {
+    let s = std::fs::read_to_string("expected").unwrap();
+    assert_eq!(sfgraph::value(), s.parse::<u32>().unwrap());
+    assert_eq!(sfgraph::u17::inc(1), 18);
+}
+""")
+        write(tree / "expected", str(value))
+        subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=tree, env=env, check=True)
+        if name == "failed":
+            result = subprocess.run([launcher, "session", "test", "--frozen", "--release", "--lib"],
+                                    cwd=tree, env=env, capture_output=True, input="", text=True, timeout=60)
+            if not result.returncode or "macro_failure" not in result.stderr:
+                raise RuntimeError(f"expected macro failure: {result.stderr}")
+            return None
+        stats = run(launcher, tree, env, None, 0, 0)
+        if (tree / "ran").read_text() != str(value):
+            raise RuntimeError("macro side effect was not local")
+        dep, = (tree / "target").rglob("sfgraph-*.d")
+        if "skyforge/cgu-v1" in dep.read_text().replace("\\", "/"):
+            raise RuntimeError("scratch output path escaped into private dep-info")
+        return stats
+
+    seed = build("seed", 11)
+    same = build("same", 11)
+    changed = build("changed", 12)
+    if (seed["cgu_stores"] != 1 or seed["cgu_seeds"] or same["cgu_seeds"] != 1
+            or not same["cgu_reused"] or same["cgu_reused"] != same["cgu_objects"]
+            or not 0 < changed["cgu_reused"] < changed["cgu_objects"]):
+        raise RuntimeError(f"unexpected registry codegen reuse: {seed}, {same}, {changed}")
+    obj = next(store.glob("*/ready/inc/*/s-*/*.o"))
+    data = bytearray(obj.read_bytes())
+    data[-1] ^= 1
+    obj.write_bytes(data)
+    if build("corrupt", 13)["cgu_runs"]:
+        raise RuntimeError("corrupt registry seed accepted")
+    if build("recovered", 14)["cgu_stores"] != 1:
+        raise RuntimeError("missing replacement seed")
+    seal, = store.glob("*/ready/seal")
+    seal.write_bytes(b"x" * 41)
+    if build("bad seal", 15)["cgu_runs"] or list(store.glob("*/ready")):
+        raise RuntimeError("invalid registry seal accepted")
+    if build("restored", 16)["cgu_stores"] != 1:
+        raise RuntimeError("missing replacement after seal failure")
+    build("failed", 'compile_error!("macro_failure")')
+    if list(store.glob("*/ready")) or list(store.glob("*/working")):
+        raise RuntimeError("failed compiler invocation left a published or reserved session")
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        stats = list(pool.map(lambda i: build(f"peer{i}", 20 + i), range(3)))
+    runs = sum(s["cgu_runs"] for s in stats)
+    if (not runs or runs + sum(s["cgu_busy"] for s in stats) != 3
+            or sum(s["cgu_seeds"] for s in stats) != runs - 1):
+        raise RuntimeError(f"expected one producer across three fresh copies: {stats}")
+    # A later non-CGU build must never consume the experimental profile's
+    # dependency metadata. Changing an untracked macro input exposes this.
+    tree = root / "peer0"
+    write(tree / "expected", "24")
+    (tree / "ran").unlink()
+    result = run(launcher, tree, dict(env, SKYFORGE_REGISTRY_CGU="0"), None, 0, 0)
+    if result["cgu_runs"] or (tree / "ran").read_text() != "24":
+        raise RuntimeError("registry CGU profile leaked into a default session")
+    if os.name == "nt":
+        config = tree / ".cargo/config.toml"
+        original = config.read_bytes()
+        with config.open("a", encoding="ascii") as f:
+            f.write('skyforge_registry_cgu={value="0",force=true}\n')
+        write(tree / "expected", "25")
+        (tree / "ran").unlink()
+        result = run(launcher, tree, dict(env, CARGO_TARGET_DIR=str(tree / "alias")), None, 0, 0)
+        if result["cgu_runs"] or (tree / "ran").read_text() != "25":
+            raise RuntimeError("case-insensitive registry override was ignored")
+        config.write_bytes(original)
+    # A project must not be able to smuggle an internal request into a
+    # normal compiler fallback by overriding the launcher id at the same time.
+    trap = root / "working"
+    write(trap / "owner-fake", "")
+    config = tree / ".cargo/config.toml"
+    key = "SKYFORGE_INTERNAL_REGISTRY_V1_7"
+    if os.name == "nt":
+        key = key.lower()
+    with config.open("a", encoding="utf-8") as f:
+        f.write('SKYFORGE_BUILD={value="7",force=true}\n')
+        f.write(f'{key}={{value="cgu:{(trap / "owner-fake").as_posix()}",force=true}}\n')
+    bad = dict(env, SKYFORGE_REGISTRY_CGU="0", CARGO_TARGET_DIR=str(tree / "forced"))
+    res = subprocess.run([launcher, "session", "test", "--frozen", "--release", "--lib"],
+                         cwd=tree, env=bad, capture_output=True, input="", text=True, timeout=60)
+    # Cargo can probe rustc -vV before constructing the executor.
+    if (not res.returncode or not any(reason in res.stderr for reason in (
+            "reserved Skyforge registry environment variable", "invalid registry reservation"))
+            or {p.name for p in trap.iterdir()} != {"owner-fake"}):
+        raise RuntimeError(f"unexpected protocol collision result: {res.stderr}")
+    config.unlink()
+    write(tree / ".cargo/config.toml", '[env]\nCARGO_RUSTC_CURRENT_DIR={value="",relative=true}\n')
+    (tree / "ran").unlink()
+    write(tree / "build.rs", f"""fn main() {{
+        println!("cargo:rustc-env=SKYFORGE_BUILD=7");
+        println!("cargo:rustc-env={key}=cgu:{(trap / 'owner-fake').as_posix()}");
+    }}
+""")
+    res = subprocess.run([launcher, "session", "test", "--frozen", "--release", "--lib"],
+                         cwd=tree, env=bad, capture_output=True, input="", text=True, timeout=60)
+    if (not res.returncode or "reserved Skyforge registry environment variable" not in res.stderr
+            or {p.name for p in trap.iterdir()} != {"owner-fake"}):
+        raise RuntimeError(f"unexpected build script collision result: {res.stderr}")
+    print("registry codegen passed")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("launcher", type=Path, nargs="?", default=LAUNCHER)
+    parser.add_argument("--codegen-only", action="store_true")
     args = parser.parse_args()
     env = {k: v for k, v in benchmark.environment(STABLE).items()
            if not k.startswith("SCCACHE") and k != "RUST_LOG"}
+    with tempfile.TemporaryDirectory(prefix="sf-codegen-") as tmp:
+        check_codegen(args.launcher.resolve(), Path(tmp).resolve(), env)
+    if args.codegen_only:
+        return
     for cached in (False, True):
         if cached and (not shutil.which("sccache", path=env["PATH"])
                        or benchmark.output(env, "sccache", "--version") != "sccache 0.18.0"):

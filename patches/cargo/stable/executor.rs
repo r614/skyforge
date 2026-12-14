@@ -3,7 +3,7 @@ use crate::compiler::{BuildContext, CompileMode, CrateType, DefaultExecutor, Exe
 use crate::workspace::{PackageId, Target};
 use anyhow::{Context, Result, bail, ensure};
 use cargo_util::ProcessBuilder;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
@@ -15,11 +15,21 @@ use std::thread;
 #[path = "../../../driver/src/eligibility.rs"]
 mod eligibility;
 
+type Library = (PackageId, Target, CompileMode);
+
+fn reserved(key: &OsStr) -> bool {
+    const PREFIX: &[u8] = b"SKYFORGE_INTERNAL_REGISTRY_V1_";
+    key.as_encoded_bytes()
+        .get(..PREFIX.len())
+        .is_some_and(|s| s == PREFIX || (cfg!(windows) && s.eq_ignore_ascii_case(PREFIX)))
+}
+
 pub(super) struct Pool {
     driver: PathBuf,
     sccache: Option<PathBuf>,
     pub(super) registry: super::registry::Cache,
-    libraries: HashSet<(PackageId, Target, CompileMode)>,
+    libraries: HashMap<Library, bool>,
+    codegen: bool,
     driver_protocol: OnceLock<bool>,
     cache_protocol: OnceLock<bool>,
     cache_paths: AtomicUsize,
@@ -85,8 +95,8 @@ fn fits_cache_probe(cmd: &ProcessBuilder) -> bool {
 
 // Executor::exec doesn't receive the feature set, profile or host/target
 // variant. A single unsafe variant disqualifies the whole tuple.
-fn libraries(bcx: &BuildContext<'_, '_>) -> HashSet<(PackageId, Target, CompileMode)> {
-    let mut allowed = HashSet::new();
+fn libraries(bcx: &BuildContext<'_, '_>) -> HashMap<Library, bool> {
+    let mut allowed = HashMap::new();
     let mut denied = HashSet::new();
     for u in bcx.unit_graph.keys() {
         let id = u.pkg.package_id();
@@ -100,19 +110,22 @@ fn libraries(bcx: &BuildContext<'_, '_>) -> HashSet<(PackageId, Target, CompileM
                 u.target.rustc_crate_types().as_slice(),
                 [CrateType::Lib | CrateType::Rlib]
             )
-            && !uses_macro(bcx, u)
         {
-            allowed.insert(key);
+            *allowed.entry(key).or_insert(false) |= uses_macro(bcx, u);
         } else {
             denied.insert(key);
         }
     }
-    allowed.retain(|key| !denied.contains(key));
+    allowed.retain(|key, _| !denied.contains(key));
     allowed
 }
 
 impl Pool {
     pub(super) fn new(bcx: &BuildContext<'_, '_>, trace: bool, reusable: bool) -> Result<Self> {
+        ensure!(
+            !std::env::vars_os().any(|(key, _)| reserved(&key)),
+            "reserved Skyforge registry environment variable"
+        );
         let limit = bcx
             .gctx
             .get_env("SKYFORGE_RUSTC_WORKERS")
@@ -168,12 +181,14 @@ impl Pool {
         {
             libraries(bcx)
         } else {
-            HashSet::new()
+            HashMap::new()
         };
         Ok(Self {
             driver,
             registry: super::registry::Cache::new(bcx),
             libraries,
+            codegen: bcx.gctx.get_env_os("SKYFORGE_REGISTRY_CGU") == Some("1".as_ref())
+                && bcx.rustc().wrapper.is_none(),
             driver_protocol: OnceLock::new(),
             cache_protocol: OnceLock::new(),
             cache_paths: AtomicUsize::new(0),
@@ -196,11 +211,16 @@ impl Pool {
 
     fn supports_protocol(&self) -> bool {
         *self.driver_protocol.get_or_init(|| {
+            let protocol = if self.codegen {
+                "skyforge-cgu-v1"
+            } else {
+                "skyforge-registry-v1"
+            };
             Command::new(&self.driver)
-                .arg("--skyforge-registry-v1")
+                .arg(format!("--{protocol}"))
                 .output()
                 .is_ok_and(|out| {
-                    out.status.success() && out.stdout.trim_ascii() == b"skyforge-registry-v1"
+                    out.status.success() && out.stdout.trim_ascii() == protocol.as_bytes()
                 })
         })
     }
@@ -313,6 +333,14 @@ impl Executor for Pool {
         stdout: &mut dyn FnMut(&str) -> Result<()>,
         stderr: &mut dyn FnMut(&str) -> Result<()>,
     ) -> Result<()> {
+        // Check the effective command before *any* worker or fallback.
+        // A build script or forced [env] entry can override the build id too.
+        ensure!(
+            !cmd.get_envs()
+                .iter()
+                .any(|(key, value)| value.is_some() && reserved(OsStr::new(key))),
+            "reserved Skyforge registry environment variable"
+        );
         // A busy slot never blocks a concurrent compilation. It can only
         // belong to the same package, target and mode.
         if let Some((slot, identity)) = self.identity(cmd, id, target, mode)
@@ -373,12 +401,22 @@ impl Executor for Pool {
             }
         }
         self.fallback.fetch_add(1, Relaxed);
-        let library = cmd.get_program() == self.driver.as_os_str()
+        let mut request = None;
+        if cmd.get_program() == self.driver.as_os_str()
             && cmd.get_arg0().is_none()
             && cmd.get_env("CARGO_PRIMARY_PACKAGE").is_none()
-            && self.libraries.contains(&(id, target.clone(), mode))
-            && self.supports_protocol();
-        let request = library.then(|| Self::request(cmd)).flatten();
+            && let Some(&macros) = self.libraries.get(&(id, target.clone(), mode))
+            && (!macros || self.codegen)
+            && self.supports_protocol()
+            && let Some(key) = Self::request(cmd)
+        {
+            if macros {
+                return self
+                    .registry
+                    .incremental(cmd, id, target, mode, stdout, stderr, &key, self.trace);
+            }
+            request = Some(key);
+        }
         if let Some(key) = &request
             && self.sccache.is_none()
         {

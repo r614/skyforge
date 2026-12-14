@@ -236,6 +236,22 @@ fn observe() {
     for i in range(7):
         (tree / f"tests/t{i}.rs").unlink()
 
+    if os.name == "nt" and "host: x86_64-pc-windows-msvc" in subprocess.check_output(
+            [cargo, "-Vv"], text=True, env=env).splitlines():
+        # Only the repeat is eligible for a backend limit. Neither the
+        # presence of the old image nor a failed check can validate an edit.
+        child = dict(env, SKYFORGE_TRACE="1", CARGO_TARGET_DIR=str(tree / "job-caps"))
+        with session(launcher, child, tree, "--lib", "--no-run") as (request, _):
+            request("warm_cap=0", "graph_hit=0")
+            source.write_text("pub fn current() -> u64 { 14 }")
+            request(r"backend_jobs=[12] .*warm_cap=2", "graph_hit=1")
+            source.write_text("pub fn current() -> u64 { true }")
+            request("mismatched types", failure=True)
+        source.write_text("pub fn current() -> u64 { 15 }")
+        with session(launcher, dict(child, SKYFORGE_BACKEND_JOBS="1"),
+                     tree, "--lib", "--no-run") as (request, _):
+            request(r"backend_jobs=1 .*warm_cap=0")
+
     # Toolchain and compiler overrides must never be silently replaced.
     override = subprocess.run([launcher, "session", "test", "--frozen"], cwd=tree,
                               env=dict(env, RUSTC=str(cargo.with_name("rustc" + SUFFIX))),
