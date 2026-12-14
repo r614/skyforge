@@ -69,6 +69,7 @@ jobs:
         run: python tools/rustc.py --stable worker --rounds 1
       - run: python tools/check_graph.py target/stable/release/skyforge-cargo${{ matrix.suffix }}
       - run: python tools/check_session.py target/stable/release/skyforge${{ matrix.suffix }}
+      - run: python tools/check_reuse.py target/stable/release/skyforge${{ matrix.suffix }}
       - if: runner.os == 'Windows'
         run: python tools/link_checks.py --driver target/stable/release/skyforge-rustc.exe --incremental --rounds 1
 

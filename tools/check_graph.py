@@ -32,30 +32,37 @@ def replace(path, old, new):
     os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
 
 
-def sparse_fixture(home):
+def sparse_fixture(home, source=b'pub const VALUE: &str = "reg";\n', *, package="sfgraph", dep=None):
     # Cargo 1.100.1 sparse cache v3. No network request or user cache access.
+    assert len(package) >= 4
     registry = "index.crates.io-1949cf8c6b5b557f"
     index = home / "registry/index" / registry
     write(index / "config.json", '{"dl":"https://invalid.invalid/"}')
-    archive = home / "registry/cache" / registry / "sfgraph-1.0.0.crate"
-    archive.parent.mkdir(parents=True)
+    archive = home / "registry/cache" / registry / f"{package}-1.0.0.crate"
+    archive.parent.mkdir(parents=True, exist_ok=True)
+    manifest = f'[package]\nname="{package}"\nversion="1.0.0"\nedition="2021"\n# a\n'
+    deps = []
+    if dep:
+        manifest += f'[dependencies]\n{dep}="=1.0.0"\n'
+        deps.append(dict(name=dep, req="=1.0.0", features=[], optional=False,
+                         default_features=True, target=None, kind="normal"))
     files = {
-        "Cargo.toml": b'[package]\nname="sfgraph"\nversion="1.0.0"\nedition="2021"\n# a\n',
-        "src/lib.rs": b"pub const VALUE: &str = \"reg\";\n",
+        "Cargo.toml": manifest.encode("ascii"),
+        "src/lib.rs": source,
     }
     raw = io.BytesIO()
     with tarfile.open(fileobj=raw, mode="w", format=tarfile.USTAR_FORMAT) as tar:
         for name, data in files.items():
-            entry = tarfile.TarInfo("sfgraph-1.0.0/" + name)
+            entry = tarfile.TarInfo(f"{package}-1.0.0/" + name)
             entry.size = len(data)
             tar.addfile(entry, io.BytesIO(data))
     blob = gzip.compress(raw.getvalue(), mtime=0)
     archive.write_bytes(blob)
-    record = dict(name="sfgraph", vers="1.0.0", deps=[], features={}, yanked=False,
+    record = dict(name=package, vers="1.0.0", deps=deps, features={}, yanked=False,
                   cksum=hashlib.sha256(blob).hexdigest())
-    cache = write(index / ".cache/sf/gr/sfgraph",
+    cache = write(index / ".cache" / package[:2] / package[2:4] / package,
                   '\x03\x02\0\0\0etag: "a"\0' + '1.0.0\0' + json.dumps(record) + '\0')
-    return cache, home / "registry/src" / registry / "sfgraph-1.0.0/Cargo.toml"
+    return cache, home / "registry/src" / registry / f"{package}-1.0.0/Cargo.toml"
 
 
 def check(cargo, root):

@@ -29,6 +29,7 @@ mod link;
 #[path = "../../src/protocol.rs"]
 mod protocol;
 mod queries;
+mod registry;
 mod semantic;
 mod worker;
 
@@ -251,6 +252,7 @@ impl CodegenBackend for Backend {
     fn codegen_crate<'tcx>(&self, tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
         let start = Instant::now();
         let result = self.inner.codegen_crate(tcx);
+        registry::attest(tcx);
         if self.trace {
             eprintln!(
                 "skyforge: backend submit_us={}",
@@ -327,6 +329,9 @@ impl CodegenBackend for Backend {
 }
 
 fn main() -> ExitCode {
+    if let Some(code) = registry::prepare() {
+        return code;
+    }
     let dcx = EarlyDiagCtxt::new(Default::default());
     let mut args = rustc_driver::args::raw_args(&dcx);
     let worker = args.get(1).is_some_and(|s| s == "--skyforge-worker-v1");

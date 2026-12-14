@@ -18,13 +18,63 @@ The [prepared launcher](../README.md#repeat-tests-in-a-session) checks the selec
 
 The [session patch](../patches/cargo/0002-session.patch) and [sccache integration](../patches/cargo/0003-session-sccache.patch) build on [Cargo 3acc79c](https://github.com/rust-lang/cargo/tree/3acc79c0c841844675bc53a605922dbfc441e750). Cargo loads the workspace, resolves dependencies, selects features and constructs its own compilation units. The launcher uses Cargo's resolved target directory with a private `skyforge-session[-split]/<workspace-hash>` suffix for both fingerprints and artifacts. The hash covers the absolute root manifest path, including for `--manifest-path` or a common target directory. This creates a separate first build. No project file changes are needed.
 
-When Cargo selects a global rustc wrapper named `sccache`, the session defers it until the executor has the final arguments. Compiler probes and incremental units go directly to the driver. Other compilations go through the selected wrapper. Only that child loses the incremental environment switches set to `1`, which sccache 0.18 rejects before checking the arguments. Cargo still exposes the wrapper to build scripts and includes it in compiler fingerprinting. A wrapper dispatch counts under `fallback`. Use sccache's own statistics for hits. The [session check](../tools/check_session.py) exercises an offline registry dependency, a local edit, an explicit wrapper reset and a missing executable.
+When Cargo selects a global rustc wrapper named `sccache`, the session defers it until the executor has the final arguments. Compiler probes and incremental units go directly to the driver. On Windows the executor also leaves oversized commands to Cargo's response-file handling. Expanding them for sccache's own dependency scan can exceed the process command length limit. Other compilations go through the selected wrapper. Only that child loses the incremental environment switches set to `1`, which sccache 0.18 rejects before checking the arguments. Cargo still exposes the wrapper to build scripts and includes it in compiler fingerprinting. A wrapper dispatch counts under `fallback`. Use sccache's own statistics for hits. The [session check](../tools/check_session.py) exercises an offline registry dependency, a local edit, an explicit wrapper reset and a missing executable.
 
 With `--frozen` or `--offline --locked`, the [guard](../patches/cargo/stable/validation.rs) checks the recorded manifest, config, lockfile, compiler and sparse index bytes plus workspace membership, registry extraction markers and target discovery inputs. This includes missing configuration paths and explicit target paths. Rechecks hold shared reader locks while comparing Cargo's index and lockfile. A change, unreadable input, unsupported source or other wrapper causes fresh resolution. Without the flags each request also gets fresh resolution. A custom compiler selection is an error in this mode.
 
 On a hit the [session](../patches/cargo/stable/mod.rs) retains Cargo's workspace, build context and jobserver. Each request creates a new build runner and reacquires Cargo's locks. Cargo still decides which units are dirty, checks build scripts and executes the selected tests. No target or package lock is held while waiting for input. This assumes a trusted Cargo cache, reliable local timestamps for ordinary source edits, and no changes to inputs during a build. The guard cannot make concurrent filesystem edits atomic. Release incremental builds and the split runtime can affect optimized code, debug paths and linkage. Use ordinary Cargo for release validation.
 
 Set `SKYFORGE_SESSION_TRACE=1` to report discovery or validation (`prepare_us`), building (`build_us`) and running tests (`test_us`). `graph_hit` records validated graph retention. `spawned`, `reused` and `fallback` count compiler dispatches. None of these measures a reused query or object file. Set `SKYFORGE_NATIVE_SCHEDULE=0` to lift Skyforge's global compiler and link limits in the session. See the [paired suite](oss.md#stable-cargo-test-sessions) for the measured tradeoffs.
+
+## Reusing registry libraries
+
+After Cargo selects dirty units, the [executor](../patches/cargo/stable/executor.rs)
+can share work for crates.io libraries in validated, locked and offline sessions.
+It excludes local packages, build script targets, custom compiler flags,
+procedural macros and their consumers. Every graph variant of a candidate
+package, target and compile mode must qualify. The launcher and prepared
+compiler must support the same protocol. `SKYFORGE_REGISTRY_REUSE=0` disables
+both optimizations below for comparison.
+
+* With **sccache 0.18.0**, Cargo's own checkout-relative
+  `CARGO_RUSTC_CURRENT_DIR` can cause misses for every dependency. The
+  [driver](../driver/src/registry.rs) receives this value separately and
+  restores it before both dependency discovery and compilation. If Rust code
+  reads it through `env!` or `option_env!`, [sccache hashes the reported
+  dependency](https://github.com/mozilla/sccache/blob/v0.18.0/src/compiler/rust.rs#L1486-L1525).
+  The session counts forwarded variables as `cache_paths`. Only sccache
+  reports the resulting hits.
+* Without a wrapper, the [local store](../patches/cargo/stable/registry.rs)
+  accepts a subset of release libraries. Its key includes compiler and
+  driver identity, the arguments, the unpacked registry source tree and
+  the contents of direct and transitive dependency metadata. The executor recognizes Cargo's
+  private output layout, keeping package names, unit hashes and filenames
+  when comparing paths. It declines publication if the inputs change during a
+  build, rustc emits diagnostics, dep-info reports external files or
+  environment reads other than the keyed package version, or the driver
+  cannot rule out native libraries, assembly or procedural macros.
+  The [pinned rustc locator](https://github.com/rust-lang/rust/blob/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/compiler/rustc_metadata/src/locator.rs#L529-L604)
+  prefers metadata when producing an rlib. The driver checks the actual
+  loaded crate sources before allowing publication, so a dependency
+  archive still being written need not be hashed. No test executable
+  or result enters this store.
+
+The native store lives under `$CARGO_HOME/skyforge/registry-v1`. It assumes
+the same trusted local account, Cargo home and toolchain as the rest of the
+session. A checksum detects corruption. It does not authenticate a writer
+with access to the account. Temporary files and atomic renames keep partial
+publications out of the read path. A cold producer can reserve a key while
+it compiles. Peers wait at most ten seconds before proceeding independently.
+Readers stream verified artifacts into new private files and regenerate the
+three dep-info target paths. Cargo then creates its own fingerprints. Entries
+are limited to 64 MiB. After a build that publishes entries, the session
+trims the oldest records if the store exceeds 2 GiB.
+
+The session trace separates `registry_candidates`, `registry_hits`,
+`registry_stores` and `registry_waits`. A hit means a verified library,
+metadata and dep-info were installed without a new compiler invocation.
+Run `python tools/check_reuse.py` after session setup to exercise the
+offline fixtures. The sccache cases run when version 0.18.0 is on PATH.
 
 ## Persistent compiler workers
 

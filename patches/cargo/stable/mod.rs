@@ -14,6 +14,7 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 mod executor;
+mod registry;
 pub mod validation;
 
 thread_local! {
@@ -190,6 +191,7 @@ pub(crate) fn run<'gctx>(
         let runner = BuildRunner::with_jobserver(&bcx, server.as_ref())?;
         server.get_or_insert_with(|| runner.jobserver.clone());
         let compilation = runner.compile(&exec)?;
+        let (candidates, registry_hits, registry_stores, registry_waits) = pool.registry.finish();
         drop(cache);
         if gctx.warning_handling()? == WarningHandling::Deny
             && compilation.lint_warning_count + parsed.lint_warning_count > 0
@@ -201,9 +203,11 @@ pub(crate) fn run<'gctx>(
         CYCLE.set(cycle);
         io::stdout().flush().context("flushing test output")?;
         if trace {
-            let (spawns, hits, fallback) = pool.counts();
+            let (spawns, hits, dispatched) = pool.counts();
+            let fallback = dispatched - registry_hits;
+            let cache_paths = pool.cache_paths();
             eprintln!(
-                "skyforge: session cycle={cycle} graph_hit={} units={} prepare_us={} build_us={} test_us={} spawned={spawns} reused={hits} fallback={fallback}",
+                "skyforge: session cycle={cycle} graph_hit={} units={} prepare_us={} build_us={} test_us={} spawned={spawns} reused={hits} fallback={fallback} cache_paths={cache_paths} registry_candidates={candidates} registry_hits={registry_hits} registry_stores={registry_stores} registry_waits={registry_waits}",
                 u8::from(reuse),
                 bcx.unit_graph.len(),
                 ready.as_micros(),

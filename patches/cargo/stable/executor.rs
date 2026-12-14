@@ -1,15 +1,15 @@
-//! Reuse a bounded number of same-command rustc processes, never a compiler result.
 //! Cargo calls this executor only after its normal dirty-unit decision.
-use crate::compiler::{BuildContext, CompileMode, DefaultExecutor, Executor, Unit};
+use crate::compiler::{BuildContext, CompileMode, CrateType, DefaultExecutor, Executor, Unit};
 use crate::workspace::{PackageId, Target};
 use anyhow::{Context, Result, bail, ensure};
 use cargo_util::ProcessBuilder;
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
-use std::process::{Child, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-use std::sync::{Mutex, mpsc};
+use std::sync::{Mutex, OnceLock, mpsc};
 use std::thread;
 
 #[path = "../../../driver/src/eligibility.rs"]
@@ -18,6 +18,11 @@ mod eligibility;
 pub(super) struct Pool {
     driver: PathBuf,
     sccache: Option<PathBuf>,
+    pub(super) registry: super::registry::Cache,
+    libraries: HashSet<(PackageId, Target, CompileMode)>,
+    driver_protocol: OnceLock<bool>,
+    cache_protocol: OnceLock<bool>,
+    cache_paths: AtomicUsize,
     slots: Vec<Slot>,
     spawned: AtomicUsize,
     reused: AtomicUsize,
@@ -44,7 +49,12 @@ fn uses_macro(bcx: &BuildContext<'_, '_>, unit: &Unit) -> bool {
     let mut seen = std::collections::HashSet::new();
     let mut pending = vec![unit];
     while let Some(current) = pending.pop() {
-        if current.target.proc_macro() {
+        if current.target.proc_macro()
+            || current
+                .target
+                .rustc_crate_types()
+                .contains(&CrateType::ProcMacro)
+        {
             return true;
         }
         if !current.target.is_custom_build() && seen.insert(current) {
@@ -54,6 +64,51 @@ fn uses_macro(bcx: &BuildContext<'_, '_>, unit: &Unit) -> bool {
         }
     }
     false
+}
+
+// Cargo can retry with an argument file. sccache 0.18 expands that file
+// again when launching its dep-info probe, which can fail with Win32 206.
+// Keep long commands on Cargo's own response-file path.
+fn fits_cache_probe(cmd: &ProcessBuilder) -> bool {
+    if !cfg!(windows) {
+        return true;
+    }
+    let bytes: usize = std::iter::once(cmd.get_program())
+        .chain(cmd.get_args())
+        .map(|arg| {
+            let s = arg.as_encoded_bytes();
+            s.len() + 3 + s.iter().filter(|&&b| matches!(b, b'"' | b'\\')).count()
+        })
+        .sum();
+    bytes + std::env::temp_dir().as_os_str().len() + 128 < 32_767
+}
+
+// Executor::exec doesn't receive the feature set, profile or host/target
+// variant. A single unsafe variant disqualifies the whole tuple.
+fn libraries(bcx: &BuildContext<'_, '_>) -> HashSet<(PackageId, Target, CompileMode)> {
+    let mut allowed = HashSet::new();
+    let mut denied = HashSet::new();
+    for u in bcx.unit_graph.keys() {
+        let id = u.pkg.package_id();
+        if !id.source_id().is_crates_io() || u.mode != CompileMode::Build || !u.target.is_lib() {
+            continue;
+        }
+        let key = (id, u.target.clone(), u.mode);
+        if u.rustflags.is_empty()
+            && bcx.extra_args_for(u).is_none()
+            && matches!(
+                u.target.rustc_crate_types().as_slice(),
+                [CrateType::Lib | CrateType::Rlib]
+            )
+            && !uses_macro(bcx, u)
+        {
+            allowed.insert(key);
+        } else {
+            denied.insert(key);
+        }
+    }
+    allowed.retain(|key| !denied.contains(key));
+    allowed
 }
 
 impl Pool {
@@ -107,8 +162,21 @@ impl Pool {
                 }
             }
         }
+        let libraries = if reusable
+            && bcx.gctx.get_env_os("SKYFORGE_SESSION_DRIVER") == Some("1".as_ref())
+            && bcx.gctx.get_env_os("SKYFORGE_REGISTRY_REUSE") != Some("0".as_ref())
+        {
+            libraries(bcx)
+        } else {
+            HashSet::new()
+        };
         Ok(Self {
             driver,
+            registry: super::registry::Cache::new(bcx),
+            libraries,
+            driver_protocol: OnceLock::new(),
+            cache_protocol: OnceLock::new(),
+            cache_paths: AtomicUsize::new(0),
             sccache: bcx
                 .rustc()
                 .wrapper
@@ -120,6 +188,74 @@ impl Pool {
             reused: AtomicUsize::new(0),
             fallback: AtomicUsize::new(0),
         })
+    }
+
+    pub(super) fn cache_paths(&self) -> usize {
+        self.cache_paths.swap(0, Relaxed)
+    }
+
+    fn supports_protocol(&self) -> bool {
+        *self.driver_protocol.get_or_init(|| {
+            Command::new(&self.driver)
+                .arg("--skyforge-registry-v1")
+                .output()
+                .is_ok_and(|out| {
+                    out.status.success() && out.stdout.trim_ascii() == b"skyforge-registry-v1"
+                })
+        })
+    }
+
+    // sccache 0.18 keys every CARGO_* variable (with a few exceptions)
+    // even when rustc never reads it. Transport the checkout-specific value
+    // through the *matching* driver. It restores it for both dep-info and
+    // compilation. env! and option_env! then enter the key via # env-dep.
+    fn cache_directory(&self, cache: &std::path::Path, cmd: &mut ProcessBuilder, request: &str) {
+        const DIR: &str = "CARGO_RUSTC_CURRENT_DIR";
+        const KEY: &str = "CARGO_SKYFORGE_ENV_V1";
+        let Some(value) = cmd.get_env(DIR) else {
+            return;
+        };
+        if !std::path::Path::new(&value).is_absolute()
+            || value.to_str().is_none_or(|s| s.contains(['\n', '\r']))
+            || cmd.get_env(KEY).is_some()
+            || (cfg!(windows)
+                && cmd.get_envs().keys().any(|k| {
+                    [DIR, KEY]
+                        .iter()
+                        .any(|name| k != name && k.eq_ignore_ascii_case(name))
+                }))
+        {
+            return;
+        }
+        if *self.cache_protocol.get_or_init(|| {
+            Command::new(cache)
+                .arg("--version")
+                .output()
+                .is_ok_and(|out| {
+                    out.status.success() && out.stdout.trim_ascii() == b"sccache 0.18.0"
+                })
+        }) {
+            cmd.env_remove(DIR).env(KEY, "1").env(request, value);
+            self.cache_paths.fetch_add(1, Relaxed);
+        }
+    }
+
+    fn request(cmd: &ProcessBuilder) -> Option<String> {
+        let build = std::env::var("SKYFORGE_BUILD").ok()?.parse::<u32>().ok()?;
+        let key = format!("SKYFORGE_INTERNAL_REGISTRY_V1_{build}");
+        if cmd.get_env("SKYFORGE_SESSION_DRIVER").as_deref() != Some(OsStr::new("1"))
+            || cmd.get_env("SKYFORGE_BUILD") != std::env::var_os("SKYFORGE_BUILD")
+            || cmd.get_env(&key).is_some()
+            || (cfg!(windows)
+                && cmd.get_envs().keys().any(|k| {
+                    ["SKYFORGE_SESSION_DRIVER", "SKYFORGE_BUILD", &key]
+                        .iter()
+                        .any(|name| k != name && k.eq_ignore_ascii_case(name))
+                }))
+        {
+            return None;
+        }
+        Some(key)
     }
 
     pub(super) fn counts(&self) -> (usize, usize, usize) {
@@ -237,13 +373,30 @@ impl Executor for Pool {
             }
         }
         self.fallback.fetch_add(1, Relaxed);
+        let library = cmd.get_program() == self.driver.as_os_str()
+            && cmd.get_arg0().is_none()
+            && cmd.get_env("CARGO_PRIMARY_PACKAGE").is_none()
+            && self.libraries.contains(&(id, target.clone(), mode))
+            && self.supports_protocol();
+        let request = library.then(|| Self::request(cmd)).flatten();
+        if let Some(key) = &request
+            && self.sccache.is_none()
+        {
+            return self
+                .registry
+                .exec(cmd, id, target, mode, stdout, stderr, key);
+        }
         if let Some(cache) = &self.sccache
             && !cmd.get_args().any(|arg| {
                 let arg = arg.as_encoded_bytes();
                 arg.starts_with(b"incremental=") || arg.starts_with(b"-Cincremental=")
             })
+            && fits_cache_probe(cmd)
         {
             let mut wrapped = cmd.clone().wrapped(Some(cache));
+            if let Some(key) = &request {
+                self.cache_directory(cache, &mut wrapped, key);
+            }
             // Cargo has already selected the profile. sccache 0.18 rejects
             // these switches before reading the actual compiler arguments.
             for key in ["CARGO_INCREMENTAL", "CARGO_BUILD_INCREMENTAL"] {

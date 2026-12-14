@@ -47,6 +47,8 @@ cargo fetch --locked
 
 Press **Enter** after each edit. Type **q** to stop. EOF, a failed run or ten idle seconds also end the session. Set `SKYFORGE_SESSION_IDLE` to change the timeout. Restart after changing the command, toolchain or environment. The first run uses a private target directory, so it may build from scratch. Use `--frozen` or `--offline --locked` to allow graph reuse. Unsupported configurations go through fresh Cargo resolution.
 
+Locked, offline sessions can also [reuse registry libraries](docs/driver.md#reusing-registry-libraries) between checkouts. Skyforge uses your configured sccache or keeps eligible release libraries in your Cargo home. It checks source and dependency contents and gives each checkout private outputs. Local builds, build scripts and tests still run under Cargo's control.
+
 **Sessions are for development.** They enable incremental compilation by default. Eligible Windows x64 MSVC harnesses can load a prelinked test runtime. Set `SKYFORGE_TEST_RUNTIME=0` for ordinary linkage or `SKYFORGE_RUSTC_WORKERS=0` to release compiler memory between edits. Use ordinary `cargo test --release` for final validation. See [how sessions work](docs/driver.md#cargo-test-sessions).
 
 In [three-copy Windows tests](docs/benchmarks.md#final-paired-comparison), the default session used 10–36% less CPU on warm edits. The wave finished 33% sooner for itoa and 9% sooner for regex. Ripgrep took 11% longer. Sessions retain memory between requests. Use `SKYFORGE_NATIVE_SCHEDULE=0` to try unrestricted compilation in a session.
