@@ -112,7 +112,7 @@ pub(crate) fn run<'gctx>(
         eprintln!("skyforge: rebuilding graph on each request ({err:#})");
     }
     crate::workspace::gc::auto_gc(gctx);
-    let pool = Arc::new(executor::Pool::new(&bcx, trace)?);
+    let pool = Arc::new(executor::Pool::new(&bcx, trace, guard.is_ok())?);
     let exec: Arc<dyn Executor> = pool.clone();
     let mut server = None;
     let mut reuse = false;
@@ -121,7 +121,20 @@ pub(crate) fn run<'gctx>(
         let begin = since().unwrap();
         let cache = gctx.acquire_package_cache_lock(CacheLockMode::Shared)?;
         if reuse {
-            if let Err(reason) = guard.as_ref().unwrap().check() {
+            // Shared protects unpacked sources from GC. Cargo updates can
+            // still write the index and lockfile. Take their reader locks
+            // in Cargo's mutate -> download -> lockfile order just for the
+            // validity check. Peer sessions can validate concurrently.
+            let validate = || -> Result<()> {
+                let _index =
+                    gctx.home()
+                        .open_ro_shared(".package-cache", gctx, "registry index")?;
+                let _lock = ws
+                    .lock_root()
+                    .open_ro_shared("Cargo.lock", gctx, "Cargo.lock file")?;
+                guard.as_ref().unwrap().check()
+            };
+            if let Err(reason) = validate() {
                 if trace {
                     eprintln!("skyforge: graph invalidated ({reason:#})");
                 }
@@ -137,12 +150,10 @@ pub(crate) fn run<'gctx>(
                 crate::diagnostics::rules::PARSE_PASS_RULES,
             )?,
         };
-        let mut runner = BuildRunner::new(&bcx)?;
         // The jobserver belongs to the session. A reused compiler must use
         // precisely the same token pool as new jobs from the current queue.
-        runner.jobserver = server
-            .get_or_insert_with(|| runner.jobserver.clone())
-            .clone();
+        let runner = BuildRunner::with_jobserver(&bcx, server.as_ref())?;
+        server.get_or_insert_with(|| runner.jobserver.clone());
         let compilation = runner.compile(&exec)?;
         drop(cache);
         if gctx.warning_handling()? == WarningHandling::Deny

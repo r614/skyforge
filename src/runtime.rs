@@ -160,22 +160,11 @@ pub fn session(args: &[OsString]) -> io::Result<Command> {
     prepend(&mut cmd, "LD_LIBRARY_PATH", [sysroot.join("lib")])?;
     let split = cfg!(all(windows, target_arch = "x86_64", target_env = "msvc"))
         && variable("SKYFORGE_TEST_RUNTIME").is_none_or(|v| v == "1");
-    let target = variable("CARGO_TARGET_DIR")
-        .or_else(|| variable("CARGO_BUILD_TARGET_DIR"))
-        .map_or_else(|| PathBuf::from("target"), PathBuf::from)
-        .join(if split {
-            "skyforge-session-split"
-        } else {
-            "skyforge-session"
-        });
-    let target = env::current_dir()?.join(target);
     cmd.args(["test", "--skyforge-session"])
         .args(&args[1..])
         .env_remove("RUSTC_BOOTSTRAP")
         .env("RUSTC", driver)
         .env("SKYFORGE_SESSION_DRIVER", "1")
-        .env("CARGO_TARGET_DIR", &target)
-        .env("CARGO_BUILD_BUILD_DIR", &target)
         .env("SKYFORGE_TEST_RUNTIME", if split { "1" } else { "0" })
         .env("SKYFORGE_BUILD", std::process::id().to_string());
     for (key, value) in [

@@ -46,71 +46,14 @@ fn retained() -> Option<usize> {
 #[cfg(not(windows))]
 use rustc_data_structures::profiling::get_resident_set_size as retained;
 
-// Framing relies on Cargo JSON, with no arbitrary output on stdout. Refuse
-// response files, compiler probes, explicit dynamic dependencies, and inputs
-// that could read our control pipe. The caller can dispatch them as usual.
-fn eligible(args: &[String]) -> bool {
-    // rustc expands response files even in the value position of an option.
-    if !args.iter().any(|a| a == "--crate-name")
-        || !args.iter().any(|a| a == "--out-dir")
-        || args
-            .iter()
-            .skip(1)
-            .any(|s| s == "-" || s.starts_with('@') || s.starts_with("-Z") || s.starts_with("-o"))
-    {
-        return false;
-    }
-    let mut json = false;
-    let mut emit = false;
-    let mut incremental = false;
-    let mut unit = false;
-    let mut flags = args.iter().skip(1).map(String::as_str);
-    while let Some(flag) = flags.next() {
-        let (key, value) = flag
-            .split_once('=')
-            .map_or((flag, None), |(k, v)| (k, Some(v)));
-        let mut read = || value.or_else(|| flags.next());
-        match key {
-            "--error-format" => json = read() == Some("json"),
-            "--emit" => {
-                let Some(kinds) = read() else { return false };
-                for kind in kinds.split(',') {
-                    match kind {
-                        "link" | "metadata" => emit = true,
-                        "dep-info" => {}
-                        _ => return false,
-                    }
-                }
-            }
-            "--crate-type" => {
-                if !matches!(read(), Some("lib" | "rlib" | "bin")) {
-                    return false;
-                }
-                unit = true;
-            }
-            "--test" => unit = true,
-            "--extern" => {
-                if !read().is_some_and(|s| {
-                    s.contains('=') && (s.ends_with(".rlib") || s.ends_with(".rmeta"))
-                }) {
-                    return false;
-                }
-            }
-            "incremental" | "-Cincremental" => incremental = value.is_some(),
-            "--codegen" | "--print" | "--sysroot" | "--explain" | "--skyforge-link"
-            | "--version" | "-V" | "--help" | "-h" | "--target" | "linker" | "-Clinker"
-            | "llvm-args" | "-Cllvm-args" => return false,
-            _ => {}
-        }
-    }
-    json && emit && incremental && unit
-}
+#[path = "eligibility.rs"]
+mod eligibility;
 
 // Each 'R' reruns the original invocation. Cargo drains both pipes until the
 // NUL delimiter and matching status byte. JSON strings escape embedded NULs.
 // A missing marker (e.g. ICE) must fail the request. Only 2 permits fallback.
 pub fn serve(args: &[String], native: bool) -> io::Result<ExitCode> {
-    let allowed = eligible(args);
+    let allowed = eligibility::eligible(&args[1..].iter().map(String::as_str).collect::<Vec<_>>());
     for request in 1..=REQUESTS {
         let mut byte = [0];
         if io::stdin().read(&mut byte)? == 0 {

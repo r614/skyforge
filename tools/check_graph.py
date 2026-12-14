@@ -113,11 +113,33 @@ sky = []
         timer.start()
         cycle = 0
 
-        def request(hit, expected=None, extra=None):
+        def request(hit, expected=None, extra=None, writer=None):
             nonlocal cycle
             if expected is not None:
                 write(tree / "expected", expected)
-            if cycle:
+            if writer:
+                path, description, change = writer
+                # Simulate another Cargo holding its update lock. Wait for
+                # Cargo's own contention diagnostic instead of guessing when
+                # the validation thread will run.
+                with path.open("r+b") as held:
+                    if os.name == "nt":
+                        import msvcrt
+                        msvcrt.locking(held.fileno(), msvcrt.LK_NBLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    p.stdin.write("\n")
+                    p.stdin.flush()
+                    for line in p.stdout:
+                        if "waiting for file lock on " + description in line:
+                            break
+                        if "skyforge: ready" in line or "graph invalidated" in line:
+                            raise RuntimeError(f"did not respect {description} lock: {line}")
+                    else:
+                        raise RuntimeError(f"Cargo exited waiting for {description}")
+                    change(held)
+            elif cycle:
                 p.stdin.write("\n")
                 p.stdin.flush()
             cycle += 1
@@ -155,6 +177,14 @@ sky = []
             request(0)
             replace(index, b'etag: "a"', b'etag: "b"')
             request(0)
+            request(0, writer=(home / ".package-cache", "registry index",
+                               lambda _: replace(index, b'etag: "b"', b'etag: "c"')))
+
+            def change_lock(held):
+                held.seek(-2, os.SEEK_END)
+                held.write(b"c")
+
+            request(0, writer=(lock, "Cargo.lock file", change_lock))
             replace(registry_manifest, b"# a\n", b"# b\n")
             request(0)
             registry_manifest.with_name(".cargo-ok").unlink()
@@ -190,6 +220,36 @@ sky = []
     else:
         write(other, '#!/bin/sh\nexec "$SKYFORGE_GRAPH_RUSTC" "$@"\n').chmod(0o700)
     expect_fallback(cmd, dict(env, RUSTC=str(other), SKYFORGE_GRAPH_RUSTC=str(rustc)))
+
+    # An explicit target outside Cargo's automatic discovery directories is
+    # checked during create_bcx, even when its normalized dep-info is fresh.
+    lib = tree / "src/lib.rs"
+    explicit = tree / "entry.rs"
+    lib.rename(explicit)
+    with (tree / "Cargo.toml").open("a", encoding="ascii") as f:
+        f.write('\n[lib]\npath = "entry.rs"\n')
+    with subprocess.Popen(cmd, env=env, cwd=tree, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace") as p:
+        timer = threading.Timer(60, p.kill)
+        timer.start()
+        try:
+            for line in p.stdout:
+                if line.strip() == "skyforge: ready cycle=1":
+                    break
+            else:
+                raise RuntimeError("explicit target failed to build")
+            explicit.rename(lib)
+            out, _ = p.communicate("\n", timeout=30)
+            if p.returncode != 101 or "can't find" not in out or "skyforge: ready" in out:
+                raise RuntimeError(f"stale explicit root or wrong error {p.returncode}\n{out}")
+        finally:
+            timer.cancel()
+    try:
+        explicit.symlink_to(lib)
+    except OSError:
+        pass  # Symlink creation requires privileges on some Windows hosts.
+    else:
+        expect_fallback(cmd, env)
     print("Graph validation passed for source edits, config, targets, lockfile, registry and workspace changes.")
 
 

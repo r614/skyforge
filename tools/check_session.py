@@ -4,6 +4,7 @@ from contextlib import contextmanager
 import os
 from pathlib import Path
 import re
+import signal
 import socket
 import subprocess
 import tempfile
@@ -12,12 +13,26 @@ import threading
 from rustc import STABLE, SUFFIX
 
 
+def stop_tree(child):
+    # The launcher waits for Cargo, which in turn owns compiler workers.
+    # Killing only the launcher can leave our output pipe open indefinitely.
+    if child.poll() is None:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/PID", str(child.pid), "/T", "/F"], check=False)
+        else:
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+
 @contextmanager
 def session(launcher, env, tree, *args):
     cmd = [launcher, "session", "test", "--frozen", "--release", *args]
     with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                          cwd=tree, env=env, text=True, encoding="utf-8", errors="replace") as child:
-        timer = threading.Timer(120, child.kill)
+                          cwd=tree, env=env, text=True, encoding="utf-8", errors="replace",
+                          start_new_session=os.name != "nt") as child:
+        timer = threading.Timer(120, stop_tree, args=(child,))
         timer.start()
         cycle = 0
 
@@ -46,7 +61,11 @@ def session(launcher, env, tree, *args):
             try:
                 if child.poll() is None:
                     child.stdin.close()
-                    child.wait(timeout=15)
+                    try:
+                        child.wait(timeout=15)
+                    except subprocess.TimeoutExpired:
+                        stop_tree(child)
+                        raise
             finally:
                 timer.cancel()
 
@@ -76,9 +95,9 @@ fn observe() {
     let here = std::env::current_dir().unwrap();
     assert_eq!(here, std::path::Path::new(env!("CARGO_MANIFEST_DIR")));
     assert!(option_env!("RUSTC_BOOTSTRAP").is_none());
-    let pid = std::process::id().to_string();
-    assert_ne!(std::fs::read_to_string("previous").unwrap_or_default(), pid);
-    std::fs::write("previous", pid).unwrap();
+    use std::sync::atomic::{AtomicBool,Ordering};
+    static USED: AtomicBool = AtomicBool::new(false);
+    assert!(!USED.swap(true, Ordering::SeqCst));
     assert_eq!(local::current().to_string(), std::fs::read_to_string("expected").unwrap());
 }
 """, encoding="ascii")
@@ -115,6 +134,49 @@ fn observe() {
         if child.wait(timeout=10):
             raise RuntimeError("idle session exited unsuccessfully")
 
+    # Use one parent, one target override and the same package name. Cargo
+    # normally rebases dep-info under each workspace. An older second tree
+    # must not appear fresh against the first one's fingerprints.
+    shared = tree / "shared-target"
+    both = dict(env, CARGO_TARGET_DIR=str(shared))
+    for copy, number in [("left", 11), ("right", 22), ("left", 11)]:
+        root = tree / copy
+        if not root.exists():
+            (root / "src").mkdir(parents=True)
+            (root / "Cargo.toml").write_bytes(manifest.read_bytes())
+            (root / "Cargo.lock").write_bytes((tree / "Cargo.lock").read_bytes())
+            unit = root / "src/lib.rs"
+            unit.write_text('#[test] fn same_name() { assert_eq!(std::fs::read_to_string("value").unwrap(), "'
+                            + str(number) + '"); }')
+            os.utime(unit, (1600000000, 1600000000))
+            (root / "value").write_text(str(number))
+        with session(launcher, both, tree, "--manifest-path", f"{copy}/Cargo.toml", "--lib",
+                     "--config", 'build.build-dir="shared-build"') as (request, _):
+            request("1 passed")
+    # Cargo can put fingerprints under each unit's build directory.
+    if len(list(shared.glob("skyforge-session*/*/release"))) != 2:
+        raise RuntimeError("workspace targets were not isolated")
+    if any((tree / "shared-build").rglob("*")):
+        raise RuntimeError("workspace build directories were not isolated")
+
+    # More test binaries than slots. Repeated edits should keep both selected
+    # commands hot without spawning a temporary worker for every other test.
+    for i in range(7):
+        (tree / f"tests/t{i}.rs").write_text(
+            '#[test] fn observe() { assert_eq!(local::current().to_string(), '
+            'std::fs::read_to_string("expected").unwrap()); }')
+    with session(launcher, env, tree, "--tests") as (request, _):
+        request("graph_hit=0")
+        for value in range(10, 14):
+            source.write_text(f"pub fn current() -> u64 {{ {value} }}")
+            expected.write_text(str(value))
+            counts = "fallback=8" if value == 10 else "spawned=0 reused=2 fallback=8"
+            result = request("graph_hit=1", counts)
+            if result.count("test observe ... ok") != 8:
+                raise RuntimeError(f"missing integration tests\n{result}")
+    for i in range(7):
+        (tree / f"tests/t{i}.rs").unlink()
+
     # Toolchain and compiler overrides must never be silently replaced.
     override = subprocess.run([launcher, "session", "test", "--frozen"], cwd=tree,
                               env=dict(env, RUSTC=str(cargo.with_name("rustc" + SUFFIX))),
@@ -146,13 +208,14 @@ pub fn number(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
         f.write('[dependencies]\nexample_macro={path="macro"}\n')
     lock()
     source.write_text("pub fn current() -> u64 { example_macro::number!() }")
+    expected.write_text("9")
     with session(launcher, env, tree, "--test", "isolated") as (request, _):
         request("1 passed", "spawned=0 reused=0")
         source.write_text("pub fn current() -> u64 { example_macro::number!() + 1 }")
         expected.write_text("10")
         request("1 passed", "graph_hit=1", "spawned=0 reused=0")
 
-    print("Session ABI edits, isolated tests, failures, recovery, idle exit, compiler overrides and macro checks passed.")
+    print("Session ABI edits, copy isolation, failures, recovery, idle exit, compiler overrides and macro checks passed.")
 
 
 if __name__ == "__main__":

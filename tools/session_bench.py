@@ -198,8 +198,12 @@ def seed(env, args, tree):
     original = (tree.parent / "base" / project.source).read_text(encoding="utf-8")
     def prepare(tree, env, cmd):
         if mode == "scheduled":
-            target = str(Path(env["CARGO_TARGET_DIR"]) / "skyforge-session-split")
-            env.update(CARGO_TARGET_DIR=target, CARGO_BUILD_BUILD_DIR=target)
+            # Let the same Cargo workspace select its own private directories.
+            initial = Session(mode)
+            try:
+                return initial.run(tree, env, cmd)
+            finally:
+                initial.close()
         return oss.timed_test(tree, env, cmd)
 
     oss.wave(None, child, project, [tree], original, label, "seed",

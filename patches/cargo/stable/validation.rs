@@ -109,7 +109,7 @@ impl Start {
             .take()
             .context("missing graph capture")?;
         self.recording = false;
-        let guard = guard?;
+        let mut guard = guard?;
         ensure!(
             bcx.gctx.cwd() == guard.cwd && bcx.gctx.home().as_path_unlocked() == guard.home,
             "Cargo changed directories"
@@ -151,6 +151,23 @@ impl Start {
             guard.observed(bcx.ws.root_manifest()),
             "missing root observation"
         );
+        // create_bcx checks that each selected target is a file. An explicit
+        // path can be outside every discovery directory. Cargo can also
+        // canonicalize dep-info, so observing only the destination of a
+        // symlink would miss a deleted or redirected source path.
+        for unit in &bcx.roots {
+            if let Some(path) = unit.target.src_path().path() {
+                ensure!(
+                    matches!(guard.entry(path.to_owned())?, Kind::File | Kind::Empty),
+                    "missing target source"
+                );
+                for parent in path.ancestors().skip(1) {
+                    if !guard.entries.contains_key(parent) {
+                        guard.entry(parent.to_owned())?;
+                    }
+                }
+            }
+        }
         for pkg in bcx.ws.members().chain(bcx.packages.packages()) {
             ensure!(guard.observed(pkg.manifest_path()), "unobserved manifest");
         }

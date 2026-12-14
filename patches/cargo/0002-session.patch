@@ -41,6 +41,33 @@ index 77dd77c..dfe519f 100644
      let mut gctx = match GlobalContext::default() {
          Ok(gctx) => gctx,
          Err(e) => {
+diff --git a/src/compiler/build_runner/mod.rs b/src/compiler/build_runner/mod.rs
+index 4bf69f6..e34632c 100644
+--- a/src/compiler/build_runner/mod.rs
++++ b/src/compiler/build_runner/mod.rs
+@@ -98,6 +98,13 @@ pub struct BuildRunner<'a, 'gctx> {
+ 
+ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
+     pub fn new(bcx: &'a BuildContext<'a, 'gctx>) -> CargoResult<Self> {
++        Self::with_jobserver(bcx, None)
++    }
++
++    pub(crate) fn with_jobserver(
++        bcx: &'a BuildContext<'a, 'gctx>,
++        server: Option<&Client>,
++    ) -> CargoResult<Self> {
+         // Load up the jobserver that we'll use to manage our parallelism. This
+         // is the same as the GNU make implementation of a jobserver, and
+         // intentionally so! It's hoped that we can interact with GNU make and
+@@ -106,7 +113,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
+         // Note that if we don't have a jobserver in our environment then we
+         // create our own, and we create it with `n` tokens, but immediately
+         // acquire one, because one token is ourself, a running process.
+-        let jobserver = match bcx.gctx.jobserver_from_env() {
++        let jobserver = match server.or_else(|| bcx.gctx.jobserver_from_env()) {
+             Some(c) => c.clone(),
+             None => {
+                 let client =
 diff --git a/src/context/mod.rs b/src/context/mod.rs
 index 146bf1d..3b0f6d7 100644
 --- a/src/context/mod.rs
@@ -134,3 +161,24 @@ index 5f59a7f..d2bb50b 100644
      let document = make_document_owned(document);
  
      let mut manifest = (|| {
+diff --git a/src/workspace/workspace.rs b/src/workspace/workspace.rs
+index ca56daf..e5897cb 100644
+--- a/src/workspace/workspace.rs
++++ b/src/workspace/workspace.rs
+@@ -238,6 +238,16 @@ impl<'gctx> Workspace<'gctx> {
+         ws.find_members()?;
+         ws.set_resolve_behavior()?;
+         ws.validate()?;
++        if crate::skyforge::enabled() && gctx.get_env_os("SKYFORGE_SESSION_DRIVER").is_some() {
++            // Cargo can rebase fingerprints across checkouts. Isolate both
++            // directories even with a shared target-dir or --manifest-path.
++            let split = gctx.get_env_os("SKYFORGE_TEST_RUNTIME") == Some("1".as_ref());
++            let name = if split { "skyforge-session-split" } else { "skyforge-session" };
++            let manifest = ws.root_manifest().as_os_str().as_encoded_bytes();
++            let key = blake3::hash(manifest).to_hex();
++            ws.target_dir = Some(ws.target_dir().join(name).join(&key[..32]));
++            ws.build_dir = None;
++        }
+         Ok(ws)
+     }
+ 

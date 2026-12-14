@@ -12,15 +12,21 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, mpsc};
 use std::thread;
 
+#[path = "../../../driver/src/eligibility.rs"]
+mod eligibility;
+
 pub(super) struct Pool {
     driver: PathBuf,
-    limit: usize,
-    idle: Mutex<Vec<(Identity, Worker)>>,
-    unsafe_units: Vec<(PackageId, Target, CompileMode)>,
+    slots: Vec<Slot>,
     spawned: AtomicUsize,
     reused: AtomicUsize,
     fallback: AtomicUsize,
     trace: bool,
+}
+
+struct Slot {
+    unit: (PackageId, Target, CompileMode),
+    idle: Mutex<Option<(Identity, Worker)>>,
 }
 
 #[derive(Eq, PartialEq)]
@@ -50,7 +56,7 @@ fn uses_macro(bcx: &BuildContext<'_, '_>, unit: &Unit) -> bool {
 }
 
 impl Pool {
-    pub(super) fn new(bcx: &BuildContext<'_, '_>, trace: bool) -> Result<Self> {
+    pub(super) fn new(bcx: &BuildContext<'_, '_>, trace: bool, reusable: bool) -> Result<Self> {
         let limit = bcx
             .gctx
             .get_env("SKYFORGE_RUSTC_WORKERS")
@@ -61,18 +67,49 @@ impl Pool {
         ensure!(limit <= 8, "SKYFORGE_RUSTC_WORKERS must be in 0..=8");
         let driver = std::env::current_exe()?
             .with_file_name(format!("skyforge-rustc{}", std::env::consts::EXE_SUFFIX));
-        let unsafe_units = bcx
-            .unit_graph
-            .keys()
-            .filter(|u| limit > 0 && u.pkg.package_id().source_id().is_path() && uses_macro(bcx, u))
-            .map(|u| (u.pkg.package_id(), u.target.clone(), u.mode))
-            .collect();
+        // Give the same local units slots across iterations. An LRU smaller
+        // than a suite of integration tests can miss on every single edit.
+        let mut slots = Vec::new();
+        if limit > 0 && reusable {
+            let primary: std::collections::HashSet<_> =
+                bcx.roots.iter().map(|u| u.pkg.package_id()).collect();
+            let mut candidates = bcx
+                .unit_graph
+                .keys()
+                .filter(|u| {
+                    let id = u.pkg.package_id();
+                    id.source_id().is_path()
+                        && primary.contains(&id)
+                        && !u.target.is_custom_build()
+                        && !u.target.proc_macro()
+                        && (u.mode.is_rustc_test() || (limit > 1 && u.mode == CompileMode::Build))
+                })
+                .collect::<Vec<_>>();
+            // Prefer a library consumed by multiple tests, then test binaries.
+            candidates.sort_unstable_by_key(|&u| {
+                (
+                    !(u.target.is_lib() && u.mode == CompileMode::Build),
+                    !u.mode.is_rustc_test(),
+                    u,
+                )
+            });
+            for u in candidates {
+                let unit = (u.pkg.package_id(), u.target.clone(), u.mode);
+                if !slots.iter().any(|s: &Slot| s.unit == unit) && !uses_macro(bcx, u) {
+                    slots.push(Slot {
+                        unit,
+                        idle: Mutex::new(None),
+                    });
+                    if slots.len() == limit {
+                        break;
+                    }
+                }
+            }
+        }
         Ok(Self {
             driver,
-            limit,
-            unsafe_units,
+            slots,
             trace,
-            idle: Mutex::new(Vec::new()),
             spawned: AtomicUsize::new(0),
             reused: AtomicUsize::new(0),
             fallback: AtomicUsize::new(0),
@@ -93,36 +130,34 @@ impl Pool {
         id: PackageId,
         target: &Target,
         mode: CompileMode,
-    ) -> Option<Identity> {
-        if self.limit == 0
-            || !id.source_id().is_path()
-            || target.is_custom_build()
-            || target.proc_macro()
+    ) -> Option<(&Slot, Identity)> {
+        let slot = self.slots.iter().find(|slot| {
+            let (pkg, t, m) = &slot.unit;
+            *pkg == id && t == target && *m == mode
+        })?;
+        if cmd.get_arg0().is_some()
             || cmd.get_program() != self.driver.as_os_str()
-            || cmd.get_arg0().is_some()
-            || self
-                .unsafe_units
-                .iter()
-                .any(|(pkg, t, m)| *pkg == id && t == target && *m == mode)
             || cmd.get_env("CARGO_PRIMARY_PACKAGE").as_deref() != Some(OsStr::new("1"))
-            || !cmd.get_args().any(|a| {
-                a.to_str().is_some_and(|s| {
-                    s.starts_with("incremental=") || s.starts_with("-Cincremental=")
-                })
-            })
-            || (self.limit == 1 && !mode.is_rustc_test())
+            || !eligibility::eligible(
+                &cmd.get_args()
+                    .map(|s| s.to_str())
+                    .collect::<Option<Vec<_>>>()?,
+            )
         {
             return None;
         }
         let command = cmd.build_command();
-        Some(Identity {
-            args: command.get_args().map(OsStr::to_owned).collect(),
-            cwd: command.get_current_dir().map(ToOwned::to_owned),
-            env: command
-                .get_envs()
-                .map(|(k, v)| (k.to_owned(), v.map(OsStr::to_owned)))
-                .collect(),
-        })
+        Some((
+            slot,
+            Identity {
+                args: command.get_args().map(OsStr::to_owned).collect(),
+                cwd: command.get_current_dir().map(ToOwned::to_owned),
+                env: command
+                    .get_envs()
+                    .map(|(k, v)| (k.to_owned(), v.map(OsStr::to_owned)))
+                    .collect(),
+            },
+        ))
     }
 }
 
@@ -136,15 +171,16 @@ impl Executor for Pool {
         stdout: &mut dyn FnMut(&str) -> Result<()>,
         stderr: &mut dyn FnMut(&str) -> Result<()>,
     ) -> Result<()> {
-        if let Some(identity) = self.identity(cmd, id, target, mode) {
-            // Pop before communicating. Concurrent compilation never holds
-            // this mutex over spawn, pipe I/O, callbacks or process exit.
-            let cached = {
-                let mut idle = self.idle.lock().unwrap();
-                idle.iter()
-                    .position(|(key, _)| key == &identity)
-                    .map(|i| idle.remove(i).1)
-            };
+        // A busy slot never blocks a concurrent compilation. It can only
+        // belong to the same package, target and mode.
+        if let Some((slot, identity)) = self.identity(cmd, id, target, mode)
+            && let Ok(mut idle) = slot.idle.try_lock()
+        {
+            // Only replace a dead worker before submitting a request. Any
+            // failure after submission is a build failure, never a replay.
+            let cached = idle.take().and_then(|(key, mut worker)| {
+                (key == identity && matches!(worker.child.try_wait(), Ok(None))).then_some(worker)
+            });
             let worker = if let Some(worker) = cached {
                 self.reused.fetch_add(1, Relaxed);
                 Some(worker)
@@ -166,11 +202,7 @@ impl Executor for Pool {
             if let Some(mut worker) = worker {
                 match worker.run(stdout, stderr)? {
                     0 => {
-                        let mut idle = self.idle.lock().unwrap();
-                        let evicted = (idle.len() == self.limit).then(|| idle.remove(0));
-                        idle.push((identity, worker));
-                        drop(idle);
-                        drop(evicted);
+                        *idle = Some((identity, worker));
                         return Ok(());
                     }
                     1 => bail!("rustc worker reported a compilation error"),
