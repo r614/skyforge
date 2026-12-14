@@ -65,6 +65,14 @@ def summarize(file):
                                   for k in rows[0]["sccache"]}
         if "tree_cpu_us" in rows[0]:
             summary["cpu_ms"] = median(r["tree_cpu_us"] for r in rows) / 1000
+        if "observed_cpu_us" in rows[0]:
+            labels = {k for row in rows for k in row["observed_cpu_us"]}
+            observed = {name: median(r["observed_cpu_us"].get(name, 0)
+                                      for r in rows) / 1000 for name in labels}
+            summary["observed_cpu_ms"] = dict(sorted(observed.items(),
+                                                    key=lambda p: (-p[1], p[0])))
+            summary["observed_cpu_fraction"] = sum(sum(r["observed_cpu_us"].values())
+                                                   for r in rows) / sum(r["tree_cpu_us"] for r in rows)
         if scenario:
             summary["scenario"] = scenario
             baseline = groups.get((project, agents, scenario, "cargo"))
@@ -82,7 +90,9 @@ def summarize(file):
             if events:
                 for key in ("prepare", "build", "test"):
                     summary[key + "_ms"] = median(s[key + "_us"] for s in events) / 1000
-                for key in ("graph_hit", "spawned", "reused", "fallback", "runtime_imported"):
+                for key in ("graph_hit", "spawned", "reused", "fallback", "runtime_imported",
+                            "registry_candidates", "registry_hits", "registry_stores",
+                            "registry_waits", "cache_paths"):
                     if key in events[0]:
                         summary[key] = sum(s[key] for s in events)
         if "peak_job_commit_bytes" in rows[0]:
@@ -109,8 +119,10 @@ def comparison(rows):
         groups.setdefault((row["project"], row["profile"]), []).append(row)
     for (project, profile), results in groups.items():
         print(f"### {project} ({profile})\n")
-        print("| Wave | Copies | Mode | Trials | Wall s | CPU s | Peak private MiB | sccache hits / misses |")
-        print("| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |")
+        print("| Wave | Copies | Mode | Trials | Wall s | CPU s | Peak private MiB | Registry hits | sccache hits / misses |")
+        print("| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |")
+        order = list(dict.fromkeys(row["mode"] for row in results))
+        results.sort(key=lambda r: order.index(r["mode"]))
         for scenario in ("cold", "new", "edit", "unchanged"):
             for row in results:
                 if row["scenario"] != scenario:
@@ -118,9 +130,10 @@ def comparison(rows):
                 cpu = f"{row['cpu_ms'] / 1000:.2f}" if "cpu_ms" in row else "-"
                 peak = row.get("sampled_peak_private_mib", "-")
                 stats = row.get("sccache")
+                hits = row.get("registry_hits", "-")
                 cache = f"{stats['cache_hits']} / {stats['cache_misses']}" if stats else "-"
                 print(f"| {scenario} | {row['agents']} | {row['mode']} | {row['trials']} | "
-                      f"{row['wall_ms'] / 1000:.3f} | {cpu} | {peak} | {cache} |")
+                      f"{row['wall_ms'] / 1000:.3f} | {cpu} | {peak} | {hits} | {cache} |")
         print()
 
 

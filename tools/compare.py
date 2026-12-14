@@ -62,6 +62,7 @@ def isolated_cache(root, env):
             counts = stats[key]["counts"]
             result[key] = sum(counts.values())
             result["rust_" + key] = counts.get("Rust", 0)
+            result["nonrust_" + key] = result[key] - result["rust_" + key]
         return result
 
     start = perf_counter_ns()
@@ -90,7 +91,13 @@ def worker():
         env["SKYFORGE_COPIES"] = os.pathsep.join(cfg["trees"])
     if mode in SESSIONS:
         env.update(SKYFORGE_SESSION_TRACE="1", SKYFORGE_SESSION_IDLE="3600")
-    meter = Meter()
+        if cfg.get("session_jobs"):
+            env["CARGO_BUILD_JOBS"] = str(cfg["session_jobs"])
+    profiler = None
+    if cfg.get("cpu_profile"):
+        from cpu_profile import CpuProfile
+        profiler = CpuProfile()
+    meter = Meter(profiler)
     with ExitStack() as scope:
         snapshot = None
         if mode in CACHED:
@@ -188,7 +195,10 @@ def round_robin(args, env, root, manifest, repeat):
                                  count * len(args.modes), copies=True)
     if manifest.setdefault("lock", lock) != lock:
         raise RuntimeError("lockfile changed")
-    order = args.modes[repeat % len(args.modes):] + args.modes[:repeat % len(args.modes)]
+    # Spread the starts across the modes even with fewer repeats than modes.
+    count_modes = len(args.modes)
+    shift = repeat * count_modes // min(args.repeats, count_modes) % count_modes
+    order = args.modes[shift:] + args.modes[:shift]
     oss.emit(project=name, profile=args.profile, repeat=repeat, lock_sha256=lock, order=order)
     arms = {}
 
@@ -207,6 +217,9 @@ def round_robin(args, env, root, manifest, repeat):
         if mode in SESSIONS and scenario in ("edit", "unchanged"):
             if not all(s["graph_hit"] for s in row["session"]):
                 raise RuntimeError(f"lost session validation in {mode}")
+        if scenario == "cold" and args.cold == 1 and any(
+                s.get("registry_hits") for s in row.get("session", [])):
+            raise RuntimeError("single cold seed reused an earlier repeat")
         oss.emit(**row)
 
     with ExitStack() as scope:
@@ -215,6 +228,7 @@ def round_robin(args, env, root, manifest, repeat):
             cache = root / ("cache-" + mode)
             cache.mkdir()
             cfg = dict(project=name, mode=mode, profile=args.profile, trees=list(map(str, group)),
+                       cpu_profile=args.cpu_profile, session_jobs=args.session_jobs,
                        repeat=repeat, cold=args.cold, cache=str(cache), port=port())
             arms[mode] = scope.enter_context(arm(env, cfg))
             wave(mode, "cold", repeat, "seed")
@@ -238,6 +252,14 @@ def main():
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--repeats", type=int, default=1)
     parser.add_argument("--scratch-dir", type=Path, help="parent for disposable checkouts")
+    parser.add_argument("--cpu-profile", action="store_true",
+                        help="sample CPU by process and crate on Windows (requires psutil)")
+    parser.add_argument("--msvc-cc", action="store_true",
+                        help="use Developer Shell cl.exe explicitly for cc-rs in every mode")
+    parser.add_argument("--session-jobs", type=int,
+                        help="test a per-session Cargo job count, leaving stock Cargo unrestricted")
+    parser.add_argument("--no-registry-reuse", action="store_true",
+                        help="disable the session registry cache and sccache path optimization")
     args = parser.parse_args()
     args.modes = args.modes or list(RELEASE if args.profile == "release" else INCREMENTAL)
     if not (1 <= args.cold <= 32 and 1 <= args.agents <= 32 and 1 <= args.rounds <= 100
@@ -245,6 +267,9 @@ def main():
         parser.error("invalid count or duplicate mode")
     if args.profile == "release" and not set(args.modes).issubset(RELEASE):
         parser.error("share and session modes require the incremental profile")
+    if args.session_jobs is not None and (not 1 <= args.session_jobs <= 256
+                                         or not set(args.modes).intersection(SESSIONS)):
+        parser.error("--session-jobs requires a session mode and 1..256 jobs")
     # The gix dependency repeats its target path about 180 times. With the
     # session's private target path, sccache can otherwise exceed CreateProcess's
     # command line limit when it launches rustc to generate dependency info.
@@ -256,15 +281,42 @@ def main():
         # Cargo's boolean setting allows unmodified sccache 0.18 to run.
         # CARGO_INCREMENTAL=1 would cause it to reject even the version probe.
         env["CARGO_BUILD_INCREMENTAL"] = "true"
+    if args.no_registry_reuse:
+        env["SKYFORGE_REGISTRY_REUSE"] = "0"
     info = dict(project=args.project, revision=oss.PROJECTS[args.project].revision,
                 profile=args.profile, modes=args.modes, agents=args.agents, cold=args.cold,
                 rounds=args.rounds, repeats=args.repeats, logical_cpus=os.cpu_count(),
                 platform=platform.platform(), python=platform.python_version(),
                 git=benchmark.output(env, "git", "--version"),
                 cargo=benchmark.output(env, "cargo", "-Vv"), rustc=benchmark.output(env, "rustc", "-vV"))
+    if args.cpu_profile:
+        if sys.platform != "win32":
+            parser.error("--cpu-profile requires a Windows Job Object")
+        try:
+            import psutil
+        except ImportError:
+            parser.error("--cpu-profile requires the optional psutil package")
+        info["cpu_profile_psutil"] = psutil.__version__
+    if args.msvc_cc:
+        cl = shutil.which("cl.exe", path=env["PATH"])
+        if (sys.platform != "win32" or not cl or not env.get("INCLUDE") or not env.get("LIB")
+                or env.get("VSCMD_ARG_TGT_ARCH") != "x64"
+                or "host: x86_64-pc-windows-msvc" not in info["rustc"]):
+            parser.error("--msvc-cc requires an x64 MSVC Developer Shell and matching Rust")
+        target = "x86_64-pc-windows-msvc"
+        suffix = target.replace("-", "_")
+        for compiler in ("CC", "CXX"):
+            if any(k in env for k in (compiler, "HOST_" + compiler, "TARGET_" + compiler,
+                                      compiler + "_" + target, compiler + "_" + suffix)):
+                parser.error("--msvc-cc requires no existing CC or CXX overrides")
+            env[compiler + "_" + suffix] = str(Path(cl).resolve())
+        info["msvc_cc"] = env.get("VCTOOLSVERSION", "explicit")
     if set(args.modes).intersection(CACHED):
         info["sccache"] = benchmark.output(env, "sccache", "--version")
     if set(args.modes).intersection(SESSIONS):
+        info["registry_reuse"] = not args.no_registry_reuse
+        if args.session_jobs is not None:
+            info["session_jobs"] = args.session_jobs
         if info["rustc"] != benchmark.output(env, DRIVER, "-vV"):
             parser.error("expected matching prepared driver")
         info["session_cargo"] = benchmark.output(env, CARGO, "-Vv")
@@ -273,12 +325,12 @@ def main():
             info[binary.stem + "_sha256"] = hashlib.sha256(binary.read_bytes()).hexdigest()
     oss.emit(**info)
     manifest = {}
-    with tempfile.TemporaryDirectory(prefix="sf-compare-") as temp:
-        # Registry downloads happen before timing. All targets and cache roots,
-        # including the cross-copy incremental store, die with this experiment.
-        root = Path(temp).resolve()
-        env["CARGO_HOME"] = str(root / "home")
-        for repeat in range(args.repeats):
+    for repeat in range(args.repeats):
+        # Each repeat starts with empty native, sccache and incremental stores.
+        # Registry downloads happen before timing.
+        with tempfile.TemporaryDirectory(prefix="sf-compare-") as temp:
+            root = Path(temp).resolve()
+            env["CARGO_HOME"] = str(root / "home")
             with tempfile.TemporaryDirectory(dir=args.scratch_dir or root,
                                              prefix="sf" if args.scratch_dir else None) as group:
                 round_robin(args, env, Path(group).resolve(), manifest, repeat)

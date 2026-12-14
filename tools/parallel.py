@@ -17,7 +17,7 @@ from time import perf_counter_ns
 import oss
 
 
-def accounting(*, live=False):
+def accounting(*, live=False, profiler=None):
     # One disposable Python worker per wave. All its Cargo descendants inherit
     # the job, including transient linkers that a process sampler can miss.
     if sys.platform != "win32":
@@ -93,6 +93,8 @@ def accounting(*, live=False):
             if not handle:  # A child may already have exited.
                 continue
             try:
+                if profiler is not None:
+                    profiler.observe(pid, handle)
                 mem = Memory(size=ctypes.sizeof(Memory))
                 if kernel.K32GetProcessMemoryInfo(handle, ctypes.byref(mem), mem.size):
                     private += mem.private

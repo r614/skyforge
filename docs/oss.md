@@ -45,6 +45,28 @@ trials. The table reports medians for time and memory, and totals for cache
 hits and misses. Omit `--table` for JSON Lines with speedups against Cargo
 within the same file, per-command percentiles and more detail.
 
+For a separate diagnostic on Windows, install `psutil==7.1.3` into a
+Python virtual environment and add `--cpu-profile`. The raw
+`observed_cpu_us` map groups sampled CPU counters by executable and
+Rust crate. Very short children can escape the sampler. It also misses
+the interval between the last sample and exit. Use Job Object totals
+for comparisons. Profiling adds overhead and is off by default.
+
+To test native caching separately, run the same comparison in an x64
+Visual Studio Developer Shell with `--msvc-cc`. This sets
+`CC_x86_64_pc_windows_msvc` and `CXX_x86_64_pc_windows_msvc` to that
+shell's absolute `cl.exe` path in **every** mode. It rejects existing
+compiler overrides. The pinned [cc crate](https://docs.rs/cc/1.4.3/src/cc/lib.rs.html#3208-3319)
+can pass an explicit compiler through the configured sccache wrapper.
+Separate `rust_cache_hits` and `nonrust_cache_hits` counters distinguish
+Rust reuse from other compiler requests. Ordinary comparisons leave
+compiler detection alone.
+
+Use `--session-jobs N` for a scheduling experiment. This sets
+`CARGO_BUILD_JOBS` inside the session modes only. It also controls
+the jobserver shared by Cargo and participating build scripts. The
+Cargo and sccache baselines retain their normal concurrency.
+
 Each repeat rotates the starting mode and creates separate copies with
 ordinary private target directories. Downloads, edits and server startup
 are outside the wall timer. Each sccache mode starts its own local server
@@ -74,6 +96,11 @@ run `python tools/cache_probe.py`. This separate diagnostic builds only
 `cfg-if` in two copies, cleaning the target before each invocation.
 It changes `CARGO_RUSTC_CURRENT_DIR` for its final two builds. The timed
 comparison leaves this setting alone.
+
+Use `--no-registry-reuse` to test the same session binaries without the
+native registry store or the sccache path optimization. The table's registry
+hits count verified library restores. The JSON summary also reports
+candidate, publication and wait counts. Each repeat uses a fresh Cargo home.
 
 ## Stable Cargo test sessions
 

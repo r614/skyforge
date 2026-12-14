@@ -120,11 +120,16 @@ class Session:
 
 class Meter:
     """Start one job for the lifetime of each arm after cold preparation."""
-    def __init__(self):
-        self.totals, self.sample = parallel.accounting(live=True)
+    def __init__(self, profiler=None):
+        self.profiler = profiler
+        self.totals, self.sample = parallel.accounting(live=True, profiler=profiler)
 
     def start(self):
         if self.sample:
+            if self.profiler is not None:
+                self.profiler.reset()
+                self.sample()
+                self.profiler.initial = False
             self.stop = threading.Event()
             self.start_usage = self.totals()
             self.peak = [0, 0]
@@ -149,6 +154,8 @@ class Meter:
         private, ws = self.sample()
         for name in ["tree_cpu_us", "read_bytes", "write_bytes"]:
             after[name] -= self.start_usage[name]
+        if self.profiler is not None:
+            after["observed_cpu_us"] = self.profiler.finish()
         return dict(after, sampled_peak_private_bytes=self.peak[0], sampled_peak_ws_bytes=self.peak[1],
                     retained_private_bytes=private, retained_ws_bytes=ws)
 

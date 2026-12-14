@@ -73,3 +73,39 @@ and one private sccache server.
 The [probe](results/windows/cargo-sccache-probe.jsonl) shows the variable
 alone can prevent a hit for this dependency. A crate can observe the
 variable during compilation. All timed builds keep the upstream setting.
+
+## Where the repeated work went
+
+In the [initial incremental comparison](results/windows/cargo-incremental-before.jsonl)
+at `c5651a0`, all six modes used `CARGO_BUILD_INCREMENTAL=true`. Each
+mode ran one seed build, one wave of three new copies and two rounds of
+edits and reruns. This diagnostic used short checkout paths on Windows
+because sccache's expanded rustc command for gix overflowed at longer
+paths. There were 96 successful commands. A single fresh wave gives
+little information about run-to-run variation.
+
+| Initial implementation | Fresh wall, s | CPU, s | Peak private, GiB |
+| --- | ---: | ---: | ---: |
+| Cargo | 249.53 | 4,705 | 11.18 |
+| Cargo + sccache | 278.99 | 4,989 | 6.45 |
+| Skyforge scheduling | 282.71 | 4,318 | 4.53 |
+| Skyforge share | 274.18 | 4,213 | 4.64 |
+| Skyforge session | 272.74 | 4,435 | 4.36 |
+| Skyforge session + sccache | 299.39 | 4,924 | 4.34 |
+
+* The share store recorded 996 hard links to baseline objects in nine
+  local helper libraries. The primary Cargo test crate's incremental
+  history stayed in each private target. Cargo used an argument file for
+  its long command, hiding the incremental option from the old wrapper.
+* The original session dispatched 370 compiler commands per fresh copy.
+  Registry libraries still built independently. Both sccache modes
+  recorded 942 misses and zero hits in the fresh wave.
+* During the first ordinary Cargo edit, the first compilation message
+  arrived about 11 s after launch in all three copies. The later edit
+  started compiling much sooner. This makes a two-edit median a weak
+  basis for estimating a steady-state speedup.
+
+The [upstream retry test](https://github.com/rust-lang/cargo/blob/3acc79c0c841844675bc53a605922dbfc441e750/src/util/network/retry.rs#L281-L307)
+uses the production retry logic, including two sleeps and randomized
+backoff. The observed interval from the test count to the final result
+was typically 4–5 s. This time remains in the end-to-end measurements.
