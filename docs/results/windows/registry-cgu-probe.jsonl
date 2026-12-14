@@ -1,0 +1,4 @@
+{"step": 0, "output": "one", "value": 11, "wall_us": 304559, "prior_sessions": 0, "previous_products": 0, "cgus": 16, "green_cgus": 0, "current_products": 16, "reused_objects": 0}
+{"step": 1, "output": "two", "value": 11, "wall_us": 226065, "prior_sessions": 1, "previous_products": 17, "cgus": 16, "green_cgus": 16, "current_products": 16, "reused_objects": 0}
+{"step": 2, "output": "two", "value": 11, "wall_us": 208620, "prior_sessions": 2, "previous_products": 17, "cgus": 16, "green_cgus": 16, "current_products": 16, "reused_objects": 16}
+{"step": 3, "output": "two", "value": 12, "wall_us": 155631, "prior_sessions": 3, "previous_products": 17, "cgus": 16, "green_cgus": 16, "current_products": 16, "reused_objects": 15}

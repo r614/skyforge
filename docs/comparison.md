@@ -109,3 +109,45 @@ The [upstream retry test](https://github.com/rust-lang/cargo/blob/3acc79c0c84184
 uses the production retry logic, including two sleeps and randomized
 backoff. The observed interval from the test count to the final result
 was typically 4–5 s. This time remains in the end-to-end measurements.
+
+## What still costs CPU after reuse
+
+Each row shows a single Windows x64 run at `a17eac1`. The seed and fresh
+copy each had a private target and a separate foreground session. All 187
+test outcomes matched. CPU totals come from Windows Job Objects.
+
+| Foreground session | Seed wall, s | Fresh wall, s | Fresh CPU, s | Fresh reuse |
+| --- | ---: | ---: | ---: | --- |
+| [Skyforge](results/windows/cargo-cpu-session.jsonl) | 112.43 | 94.92 | 1,204 | 176 of 235 registry candidates restored |
+| [With sccache](results/windows/cargo-cpu-default-cache.jsonl) | 116.19 | 95.87 | 1,196 | 220 Rust hits |
+| [With sccache and explicit MSVC](results/windows/cargo-cpu-msvc-cache.jsonl) | 135.24 | 89.11 | 1,088 | 220 Rust and 436 native hits |
+
+In the first row the sampler accounted for 99.2% of fresh CPU time.
+Rust compilers used 755 s, including 77 s for `gix`. The C compiler used
+402 s. The next edit used only 5.6 CPU seconds in 9.4 s of wall time,
+including 4.4 s inside the test harness.
+
+Both sccache runs used the same x64 Developer Shell. With `--msvc-cc`,
+sampled `cl.exe` CPU fell from 410 to 219 s while sccache rose from 28 to
+105 s. Sampling misses short processes. The faster fresh build did not
+recover the extra seed time with just one copy.
+
+The [eight-job run](results/windows/cargo-cpu-scheduled8.jsonl) used three
+concurrent sessions with eight Cargo jobs each. They restored 528 libraries
+in 251.71 s of fresh-build wall time, using 3,833 CPU-seconds. This separate
+run cannot isolate the job limit's effect. Both warm edit waves reused all
+three graphs and finished in 10.35 and 10.61 s. Reruns with zero compiler
+dispatches still took 5.42 and 5.19 s, largely due to the retry test.
+
+The [16-unit probe](results/windows/registry-cgu-probe.jsonl) checks object
+file identity. Changing the output directory left all 16 codegen units
+green in rustc's dependency graph, yet preserved zero objects. Keeping
+the directory reused all 16. Changing the procedural macro input
+preserved 15. The probe checked the macro's side effect and the
+consumer's output on every step.
+
+Follow the [setup instructions](oss.md#cargo-sccache-and-skyforge) with
+`psutil==7.1.3`. Run `python tools/compare.py cargo --profile incremental --cold 1 --repeats 1 --scratch-dir $HOME --cpu-profile --agents 1 --rounds 1 --modes session`.
+For the two cache runs replace `session` with `session-cache`, adding
+`--msvc-cc` only on the second. For the scheduling run use `--agents 3 --rounds 2 --modes session --session-jobs 8`.
+Run `python tools/registry_codegen.py` separately.
