@@ -7,9 +7,12 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
+import socket
 import subprocess
 import sys
 import tempfile
+from time import perf_counter_ns
 
 import oss
 
@@ -72,7 +75,8 @@ def prime(tree, env, project):
     return cache.read_bytes()
 
 
-EXPERIMENTS = ("functions", "msvc", "combined", "compact")
+BUNDLES = ("bundle", "bundle-cache", "bundle-direct")
+EXPERIMENTS = ("functions", "msvc", "combined", "compact", *BUNDLES)
 
 
 def uses_driver(mode):
@@ -81,13 +85,16 @@ def uses_driver(mode):
 
 
 def worker(data):
-    name, mode, paths, edit, driver, store, trial, dedicated = data
+    name, mode, paths, edit, driver, store, trial, dedicated, bundle = data
     project = oss.PROJECTS[name]
     trees = list(map(Path, paths))
     env = os.environ.copy()
     if mode.startswith(("jobs-", "driver-jobs-")):
         env["CARGO_BUILD_JOBS"] = mode.rsplit("-", 1)[1]
-    if mode in EXPERIMENTS:
+    if mode in BUNDLES:
+        if mode == "bundle-cache":
+            env["SKYFORGE_CARGO_CACHE"] = store
+    elif mode in EXPERIMENTS:
         env["RUSTC"] = driver
         if mode in ("functions", "combined", "compact"):
             env["SKYFORGE_FUNCTIONS"] = "1"
@@ -115,11 +122,39 @@ def worker(data):
             caches = list(pool.map(lambda tree: prime(tree, env, project), trees))
     usage = accounting()
     label = dict(project=name, mode=mode, agents=len(trees), trial=trial)
-    oss.wave(None, env, project, trees, original, label, edit, usage)
+    oss.wave(None, env, project, trees, original, label, edit, usage,
+             launcher=bundle if mode in BUNDLES else None)
     if trial != -2:
         for tree, expected in zip(trees, caches):
             if (tree / "target/skyforge/.rustc_info.json").read_bytes() != expected:
                 raise RuntimeError("compiler probe cache changed during trial")
+
+
+def cargo_phases(launcher, tree, env, project, rounds):
+    # Reuse one target without changing any sources. Keep diagnostics out of
+    # end-to-end trials. Cargo still checks the real lockfile and fingerprints.
+    target = str(tree / "target/skyforge")
+    child = dict(env, CARGO_TARGET_DIR=target, CARGO_BUILD_BUILD_DIR=target,
+                 SKYFORGE_CARGO_TRACE="1")
+    for trial in range(-1, rounds):
+        for cached in ([False, True] if trial % 2 else [True, False]):
+            current = child.copy()
+            if cached:
+                current["SKYFORGE_CARGO_CACHE"] = str(tree.parent / "cargo-cache")
+            start = perf_counter_ns()
+            out = oss.command(tree, current, launcher, "test", "--offline", "--locked",
+                              "--release", *project.target, "--no-run")
+            elapsed = (perf_counter_ns() - start) // 1000
+            marks = {key: int(value) for key, value in re.findall(
+                r"skyforge: cargo phase=(\w+) elapsed_us=(\d+)", out)}
+            end = "lock_hit" if cached else "lock_uncached"
+            if cached and trial == -1:
+                end = "lock_miss"
+            if ("Compiling " in out or "Executable " not in out or end not in marks
+                    or "queue_done" not in marks or "lock_parse_start" not in marks):
+                raise RuntimeError(out)
+            oss.emit(trial=trial, mode=end, wall_us=elapsed, events_us=marks,
+                     lock_us=marks[end] - marks["lock_parse_start"])
 
 
 def run(args, name, root, env):
@@ -131,7 +166,14 @@ def run(args, name, root, env):
     groups = {mode: checkouts[1+i*args.agents:1+(i+1)*args.agents] if separate
               else checkouts[1:] for i, mode in enumerate(args.modes)}
     trees = checkouts[1:1+args.agents]
-    oss.emit(project=name, revision=project.revision, lock_sha256=sha,
+    package = {}
+    if args.bundle:
+        version = oss.command(root, env, args.bundle, "version", "-v")
+        if "(Skyforge)" not in version:
+            raise RuntimeError("expected patched Cargo")
+        package["bundle_cargo"] = version.strip()
+        package["bundle_sha256"] = (args.bundle.parent.parent / ".skyforge-installed").read_text()
+    oss.emit(**package, project=name, revision=project.revision, lock_sha256=sha,
              platform=platform.platform(), agents=args.agents, modes=args.modes,
              rustc=oss.command(root, env, "rustc", "-vV").strip(),
              cargo=oss.command(root, env, "cargo", "-V").strip(),
@@ -141,7 +183,7 @@ def run(args, name, root, env):
 
     def wave(mode, edit, copies, trial):
         nonlocal manifest
-        data = [name, mode, list(map(str, copies)), edit, str(args.driver), str(root / "semantic"), trial, separate]
+        data = [name, mode, list(map(str, copies)), edit, str(args.driver), str(root / "semantic"), trial, separate, str(args.bundle)]
         raw = subprocess.check_output([sys.executable, __file__, "--worker"], input=json.dumps(data),
                                       env=env, text=True)
         record = json.loads(raw)
@@ -162,6 +204,9 @@ def run(args, name, root, env):
     for mode in (args.modes if separate else ["cargo"]):
         for tree in groups.get(mode, trees):
             wave(mode if uses_driver(mode) else "cargo", 0, [tree], -2)
+    if args.cargo_phases:
+        cargo_phases(args.bundle, trees[0], env, project, args.rounds)
+        return
     if args.launchers:
         flag, target = project.target
         subprocess.run(["pwsh", "-NoProfile", "-File", oss.ROOT / "tools/measure-launch.ps1",
@@ -178,8 +223,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("projects", nargs="+", choices=oss.PROJECTS)
     parser.add_argument("--driver", type=Path, required=True)
+    parser.add_argument("--bundle", type=Path, help="installed bin/skyforge for bundle modes")
     parser.add_argument("--agents", type=int, default=3)
     parser.add_argument("--rounds", type=int, default=4)
+    parser.add_argument("--cargo-phases", action="store_true",
+                        help="profile one installed Cargo with and without lockfile caching")
     parser.add_argument("--launchers", action="store_true",
                         help="compare the two Windows launchers on one unchanged checkout")
     parser.add_argument("--modes", nargs="+", default=["cargo", "driver", "capped"],
@@ -188,6 +236,10 @@ def main():
                                  "fresh-threads-1", "fresh-threads-4", "fresh-threads-8",
                                  "driver-threads-4", "jobs-1", "jobs-4", "jobs-8", "driver-jobs-4"])
     args = parser.parse_args()
+    if args.cargo_phases:
+        if args.launchers or not args.bundle:
+            parser.error("--cargo-phases needs --bundle and cannot be combined with --launchers")
+        args.modes, args.agents = ["bundle"], 1
     if args.launchers and (sys.platform != "win32" or args.agents != 1):
         parser.error("--launchers needs Windows, pwsh, setup and --agents 1")
     if not 1 <= args.agents <= 32 or not 1 <= args.rounds <= 1000:
@@ -200,6 +252,13 @@ def main():
         parser.error("LLD modes require Windows MSVC")
     args.driver = args.driver.resolve()
     env = environment()
+    if any(mode in BUNDLES for mode in args.modes):
+        if not args.bundle or not args.bundle.is_file():
+            parser.error("bundle modes require --bundle PATH_TO_SKYFORGE")
+        args.bundle = args.bundle.resolve()
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            env["SKYFORGE_PORT"] = str(sock.getsockname()[1])
     if oss.command(oss.ROOT, env, "rustc", "-vV") != oss.command(oss.ROOT, env, args.driver, "-vV"):
         parser.error("compiler mismatch")
     for name in args.projects:

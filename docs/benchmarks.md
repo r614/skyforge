@@ -1,5 +1,23 @@
 # Skyforge performance log
 
+## Standalone preview on Windows x64, 2026-12-13
+
+The [installed toolchain comparison](results/windows/standalone-itoa.jsonl) used three independent copies of itoa per mode and six measured release edit waves. All 11 tests including the per-copy oracle matched. Every mode used warm incremental compilation and the same pinned nightly. The control had no Skyforge launcher, driver, scheduler or job caps. The [reproduction commands](standalone.md#cargo-measurements) use dedicated targets and check the compiler probe cache before and after each wave.
+
+| Mode | Median wall | Median CPU | Median peak job commit |
+| --- | ---: | ---: | ---: |
+| Unrestricted Cargo | 941 ms | 2,898 ms | 584 MiB |
+| Installed `skyforge cargo test` | 985 ms | 3,000 ms | 585 MiB |
+| Installed `skyforge test` | 1,168 ms | 3,117 ms | 418 MiB |
+
+The scheduler reduced measured median peak commit by 28% at a 24% wall-time cost versus unrestricted Cargo. Its two-link budget can queue one of three concurrent links. The direct command added 4.6% to wall time. Both used more CPU. These job measurements include Cargo descendants and the launcher. A coordinator already running outside the wave's Windows job is excluded. Peak commit is not resident memory. This is a distribution milestone with a latency regression, far from a 10× speedup.
+
+### How much does parsing Cargo.lock cost?
+
+The [ripgrep phase probe](results/windows/standalone-phases.jsonl) ran on the initial installer before adding shell activation. Cargo and rustc were the same builds as in the final installer. Eight warm no-run trials per mode gave a median of 468 µs for Cargo's ordinary lockfile parse and 424 µs for a validated snapshot hit including lookup. Median elapsed command time was 367 ms uncached and 382 ms cached. Cumulative uncached timestamps reached the start of resolution at 37 ms, feature resolution completion at 118 ms, unit planning completion at 121 ms and the start of queue execution at 178 ms. These boundaries cover multiple operations.
+
+A separate [three-copy itoa comparison](results/windows/standalone-lock.jsonl) measured 1,158 ms scheduled versus 1,163 ms scheduled with the snapshot enabled. The snapshot stays off by default. Faster lockfile decoding alone cannot eliminate the cost of loading packages, resolving features or preparing Cargo's execution queue.
+
 ## Windows test startup and compact harnesses, 2026-12-13
 
 The MSVC development opt-in now keeps rustc's original linker settings for test harnesses. The [startup diagnostic](results/windows/startup-probe.jsonl) measured the same pinned ripgrep test binary configuration across compact, forced incremental and compact blocks. Each block had one warmup and three edits. Other benchmark targets were seeding during this diagnostic. Direct artifact execution is for diagnosis only.

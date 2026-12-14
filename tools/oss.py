@@ -174,7 +174,7 @@ def timed_test(tree, env, cmd):
     return elapsed, output, marks
 
 
-def wave(binary, env, project, trees, original, label, edit, usage=None):
+def wave(binary, env, project, trees, original, label, edit, usage=None, *, launcher=None):
     tag = f"wave{edit}"
     mode = label["mode"]
     shared = mode == "share"
@@ -192,7 +192,9 @@ def wave(binary, env, project, trees, original, label, edit, usage=None):
         target = str(tree / "target" / "skyforge")
         child = dict(env, CARGO_TARGET_DIR=target, CARGO_BUILD_BUILD_DIR=target,
                      SKYFORGE_TRACE_TAG=tag)
-        cmd = ["cargo"] if binary is None else [binary, "skyforge"] + (["share"] if shared else [])
+        cmd = [launcher or "cargo"] if binary is None else [binary, "skyforge"] + (["share"] if shared else [])
+        if mode == "bundle-direct":
+            cmd.append("cargo")
         cmd.extend(["test", "--release", "--offline", "--locked", *project.target])
         if mode == "no-run":
             cmd.append("--no-run")
@@ -218,7 +220,7 @@ def wave(binary, env, project, trees, original, label, edit, usage=None):
             raise RuntimeError(f"missing oracle or upstream tests in {tree}\n{output}")
         if usage and not unchanged and "compile" not in marks[tree]:
             raise RuntimeError(f"missing compilation after edit in {tree}")
-        if any(s in output for s in ("continuing without scheduling", "using local incremental state",
+        if any(s in output for s in ("skyforge: using system Cargo", "continuing without scheduling", "using local incremental state",
                                      "skyforge: seed unavailable", "skyforge: publication failed")):
             raise RuntimeError(f"unexpected fallback in {tree}\n{output}")
         if "skyforge: semantic " in output and "failed:" in output:

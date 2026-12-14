@@ -4,9 +4,21 @@ Skyforge coordinates concurrent Rust builds on one machine. It limits how many c
 
 When coding agents explore changes in parallel, repeated cold builds compete for CPU and memory. Skyforge lets each checkout keep its own binaries, generated files and Cargo target lock while reusing compiler work from a trusted baseline. No changes to Cargo.toml are required.
 
-## Start here
+## Standalone preview
 
-Install with Rust 1.85 or newer. From this repository run
+The Windows x64 installer bundles Cargo, the Skyforge rustc driver, rustdoc and the host standard library. Run the local installer once and use the command it prints. Add only its `bin` directory to your session's PATH for the short commands below. The installer leaves PATH and project files alone. Windows still needs the MSVC build tools and SDK.
+
+```sh
+skyforge test --release          # Scheduled build
+skyforge cargo test --release    # Same toolchain, no Skyforge scheduling
+skyforge enable                  # Enter a temporary shell with pinned Cargo
+```
+
+Inside the shell use ordinary `cargo test --release` or `cargo skyforge test --release` for scheduling. Type `exit` to leave. The standalone preview pins a nightly compiler. Use your project's regular toolchain for final validation. See [standalone installation, fallback rules and measurements](docs/standalone.md).
+
+## Use your existing Rust toolchain
+
+Install the scheduler with Rust 1.85 or newer. From this repository run
 
 ```sh
 cargo install --path . --locked
