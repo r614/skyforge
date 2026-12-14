@@ -7,7 +7,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # Hosted arm64 jobs have repeatedly expired in the queue. Run tests
+        # on Intel and also check both binaries for Apple Silicon.
+        os: [ubuntu-latest, windows-latest, macos-15-intel]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:
@@ -16,6 +18,11 @@ jobs:
       - run: cargo test --locked
       - run: cargo test --locked --manifest-path bootstrap/Cargo.toml
       - run: cargo build --release --locked
+      - if: runner.os == 'macOS'
+        run: |
+          rustup target add aarch64-apple-darwin
+          cargo check --locked --all-targets --target aarch64-apple-darwin
+          cargo check --locked --all-targets --target aarch64-apple-darwin --manifest-path bootstrap/Cargo.toml
 
   stable-driver:
     runs-on: windows-latest
