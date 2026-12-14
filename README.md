@@ -49,7 +49,7 @@ Press **Enter** after each edit. Type **q** to stop. EOF, a failed run or ten id
 
 **Sessions are for development.** They enable incremental compilation by default. Eligible Windows x64 MSVC harnesses can load a prelinked test runtime. Set `SKYFORGE_TEST_RUNTIME=0` for ordinary linkage or `SKYFORGE_RUSTC_WORKERS=0` to release compiler memory between edits. Use ordinary `cargo test --release` for final validation. See [how sessions work](docs/driver.md#cargo-test-sessions).
 
-In [three-copy Windows tests](docs/benchmarks.md#final-paired-comparison), the default session used 10–36% less CPU on warm edits. The wave finished 33% sooner for itoa and 9% sooner for regex. Ripgrep took 11% longer. Sessions also retain memory between requests. Use `SKYFORGE_NATIVE_SCHEDULE=0` to try unrestricted compilation in a session.
+In [three-copy Windows tests](docs/benchmarks.md#final-paired-comparison), the default session used 10–36% less CPU on warm edits. The wave finished 33% sooner for itoa and 9% sooner for regex. Ripgrep took 11% longer. In a [follow-up with three link slots and four Cargo jobs per copy](docs/benchmarks.md#ripgrep-link-budget), ripgrep finished 16% sooner than its Cargo control and used 1% more peak private memory. Sessions also retain memory between requests. Use `SKYFORGE_NATIVE_SCHEDULE=0` to try unrestricted compilation in a session.
 
 ## Optional native scheduling on Rust 1.100.1
 

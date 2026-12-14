@@ -12,6 +12,12 @@ python tools/latency.py sessions.jsonl
 
 To reproduce the final paired comparison use `--rounds 6 --modes cargo split scheduled` instead. The runner also verifies that the stock target's compiler probe cache exists and stays unchanged.
 
+Use `--links N` to vary the global link budget and `--cargo-jobs N` to set Cargo's per-copy job count in the scheduled arm. These switches leave the unrestricted Cargo control unchanged. For example, this runs one targeted comparison.
+
+```powershell
+python tools/rustc.py --stable session-bench ripgrep --agents 3 --rounds 6 --links 3 --cargo-jobs 4 --modes cargo scheduled
+```
+
 For a short check use `python tools/rustc.py --stable session-bench itoa --agents 1 --rounds 2 --modes cargo scheduled`. On other platforms use `--modes cargo graph worker`. The memory sampler and split runtime are Windows experiments.
 
 | Mode | Repeated command |
@@ -23,7 +29,7 @@ For a short check use `python tools/rustc.py --stable session-bench itoa --agent
 | scheduled | The prepared `skyforge session test` command, including normal scheduling with two link slots |
 | link | Split plus explicitly requested incremental MSVC linking, unrestricted scheduling |
 
-Each mode starts from independent disposable copies with separate targets. All use `cargo test --release --offline --locked`, release incremental compilation, the same upstream test selection and no Cargo job cap. Every edited copy changes the same function to a different value. The program reads its expected answer from disk at runtime. The runner rejects a missing compile on edits, a rebuild on unchanged runs, a failed check, different test names or outcomes, and unexpected loss of graph reuse. A compiler worker hit means process reuse only. `runtime_imported` observes an import name in the actual executable. `runtime_same_file` checks the DLL's file identity and timestamp. Neither is a count of reused queries or code generation units.
+Each mode starts from independent disposable copies with separate targets. All use `cargo test --release --offline --locked`, release incremental compilation, the same upstream test selection and, by default, no Cargo job cap. Every edited copy changes the same function to a different value. The program reads its expected answer from disk at runtime. The runner rejects a missing compile on edits, a rebuild on unchanged runs, a failed check, different test names or outcomes, and unexpected loss of graph reuse. A compiler worker hit means process reuse only. `runtime_imported` observes an import name in the actual executable. `runtime_same_file` checks the DLL's file identity and timestamp. Neither is a count of reused queries or code generation units.
 
 * Trial −3 primes the independent targets serially. Cold preparation is excluded from warm comparisons. Trial −2 opens each command on a prepared target, including the public launcher's version checks in scheduled mode. Trial −1 warms the edit and rerun paths.
 * Each measured round runs one concurrent edit wave for each mode, then unchanged test waves in reverse order. The starting order flips each round. Filesystem edits and post-run executable audits are outside wall timing. The foreground commands receive Enter, read the same environment and have a 600-second benchmark idle timeout. Normal sessions expire after ten seconds.

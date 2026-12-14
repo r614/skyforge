@@ -32,6 +32,20 @@ The prepared launcher took 214, 744 and 393 ms to open on warm targets, versus C
 
 Each row pools 18 individual commands per mode. Both nearest-rank tail percentiles select the maximum. Ripgrep's median individual command improved even as the last command delayed the wave. These small samples describe this machine and test selection.
 
+### Ripgrep link budget
+
+Three additional runs varied the per-copy Cargo job count with three global link slots. Each used the prepared launcher, three copies and six measured rounds. Each cell shows unrestricted Cargo → scheduled session for the same run. The numbers are medians of edited waves. All 115 tests matched, including the changed result in each copy.
+
+| Scheduled jobs per copy | Wall time, ms | CPU time, ms | Peak private, MiB | Peak summed working sets, MiB |
+| --- | ---: | ---: | ---: | ---: |
+| [Default](results/windows/session-three-links.jsonl) | 1,375 → 1,301 | 4,922 → 4,852 | 786 → 798 | 868 → 901 |
+| [4](results/windows/session-rg-jobs4.jsonl) | 1,378 → 1,161 | 5,078 → 4,484 | 791 → 799 | 862 → 902 |
+| [2](results/windows/session-rg-jobs2.jsonl) | 1,371 → 1,182 | 4,781 → 4,180 | 789 → 796 | 867 → 901 |
+
+The extra link slot eliminated the latency regression in these comparisons. Four jobs per copy cut wall time by 16% and CPU time by 12%, while sampled peak private memory rose 1%. Two jobs gave a similar result. These are separate runs with different controls. This workload still uses ordinary linkage and fresh compiler processes. The default stays at two link slots given the memory tradeoff.
+
+To reproduce, run `python tools/rustc.py --stable session-bench ripgrep --agents 3 --rounds 6 --links 3 --modes cargo scheduled`. Add `--cargo-jobs 4` or `--cargo-jobs 2` for the other rows. To try four jobs in a project, set `SKYFORGE_LINK_JOBS=3` before starting the first session and run `skyforge session test --frozen --release -j 4`. A running coordinator keeps the limits it started with.
+
 ### What each change contributed
 
 The [six-mode run](results/windows/session-stages.jsonl) used five measured edit waves and five unchanged waves per mode at `ac43513`. All 540 measured test runs agreed on names and outcomes within each project. Every retained graph passed its guard. Later changes added explicit target checks, reader locks, private workspace keys, stable worker slots and a fix for Rust DLL dependencies. Compare modes within a run.

@@ -39,6 +39,8 @@ def configure(mode, env, args):
     if mode == "scheduled":
         env.update(SKYFORGE_NATIVE_SCHEDULE="1", SKYFORGE_LINK_JOBS=str(args["links"]),
                    SKYFORGE_PORT=str(args["port"]))
+        if args["cargo_jobs"] is not None:
+            env["CARGO_BUILD_JOBS"] = str(args["cargo_jobs"])
 
 
 class Session:
@@ -231,11 +233,13 @@ def run(root, name, env, args):
     for i, mode in enumerate(args.modes):
         group = copies[1 + i * args.agents:1 + (i + 1) * args.agents]
         configs[mode] = dict(project=name, mode=mode, trees=list(map(str, group)),
-                             port=port, workers=args.workers, links=args.links)
+                             port=port, workers=args.workers, links=args.links,
+                             cargo_jobs=args.cargo_jobs)
     oss.emit(project=name, revision=project.revision, lock_sha256=sha, agents=args.agents,
              modes=args.modes, rounds=args.rounds, platform=platform.platform(),
              logical_cpus=os.cpu_count(), git=oss.command(root, env, "git", "--version").strip(),
-             workers=args.workers, links=args.links, python=platform.python_version(),
+             workers=args.workers, links=args.links, scheduled_cargo_jobs=args.cargo_jobs,
+             python=platform.python_version(),
              rustc=oss.command(root, env, "rustc", "-vV").strip(),
              cargo=oss.command(root, env, "cargo", "-Vv").strip(),
              fork=oss.command(root, env, CARGO, "-V").strip(),
@@ -293,8 +297,12 @@ def main():
     parser.add_argument("--agents", type=int, default=3)
     parser.add_argument("--workers", type=int, default=2)
     parser.add_argument("--links", type=int, default=2)
+    parser.add_argument("--cargo-jobs", type=int,
+                        help="per-copy Cargo jobs for scheduled sessions only, leaving stock Cargo unrestricted")
     parser.add_argument("--rounds", type=int, default=5)
     args = parser.parse_args()
+    if args.cargo_jobs is not None and ("scheduled" not in args.modes or not 1 <= args.cargo_jobs <= 256):
+        parser.error("--cargo-jobs requires scheduled mode and a count from 1 to 256")
     if not (1 <= args.agents <= 32 and 1 <= args.rounds <= 100 and 1 <= args.workers <= 8
             and 1 <= args.links <= 256 and len(set(args.modes)) == len(args.modes)):
         parser.error("invalid count or duplicate mode")
