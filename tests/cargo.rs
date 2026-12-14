@@ -153,6 +153,7 @@ fn cancelled_waiters_release_their_places() {
     let spawn = |script: &str| {
         sky(&p)
             .env("SKYFORGE_JOBS", "1")
+            .stdin(Stdio::piped())
             .args([
                 "sh",
                 "-c",
@@ -168,15 +169,21 @@ fn cancelled_waiters_release_their_places() {
     };
     let until = |text: &str| {
         let start = Instant::now();
-        while !status(&p).contains(text) {
+        loop {
+            let observed = status(&p);
+            if observed.contains(text) {
+                break;
+            }
             assert!(
                 start.elapsed() < Duration::from_secs(6),
-                "waiting for {text}"
+                "waiting for {text}, last status was {observed}"
             );
             thread::sleep(Duration::from_millis(20));
         }
     };
-    let mut first = spawn("sleep 2");
+    // Hold the first lease until the cancellation is observed. A fixed
+    // sleep can expire before a busy runner starts polling the queue.
+    let mut first = spawn("read -r line || exit 0");
     until("active=1");
     let mut second = spawn("exit 5");
     until("queued=1");
@@ -184,6 +191,8 @@ fn cancelled_waiters_release_their_places() {
     second.wait().unwrap();
     until("queued=0");
     let mut third = spawn("exit 17");
+    until("queued=1");
+    drop(first.stdin.take());
     assert!(first.wait().unwrap().success());
     assert_eq!(third.wait().unwrap().code(), Some(17));
     until("active=0");
