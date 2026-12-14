@@ -87,7 +87,7 @@ class Session:
             raise RuntimeError("ambiguous session counters\n" + output)
         self.events = events[0]
         if sys.platform == "win32":
-            launches = re.findall(r"^\s*Running .*\((.*\.exe)\)\s*$", output, re.M)
+            launches = re.findall(r"^\s*(?:Running|Executable) .*\((.*\.exe)\)\s*$", output, re.M)
             if len(launches) != 1:
                 raise RuntimeError(f"missing unambiguous test image in {output}")
             self.image = tree / launches[0]
@@ -156,7 +156,11 @@ class Meter:
             after[name] -= self.start_usage[name]
         if self.profiler is not None:
             after["observed_cpu_us"] = self.profiler.finish()
-        return dict(after, sampled_peak_private_bytes=self.peak[0], sampled_peak_ws_bytes=self.peak[1],
+            after["observed_processes"] = self.profiler.process_counts
+            after["observed_io_bytes"] = self.profiler.io_bytes
+            after["process_spans_us"] = self.profiler.spans
+        return dict(after, sampled_peak_private_bytes=max(private, self.peak[0]),
+                    sampled_peak_ws_bytes=max(ws, self.peak[1]),
                     retained_private_bytes=private, retained_ws_bytes=ws)
 
 

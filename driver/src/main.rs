@@ -90,6 +90,21 @@ impl Callbacks for Driver {
             self.custom_slot = acquire_link(self.link.as_deref());
             return;
         }
+        if config.opts.test && config.opts.incremental.is_some() {
+            if env::var_os("SKYFORGE_TIME_PASSES").as_deref() == Some("1".as_ref()) {
+                config.opts.unstable_opts.time_passes = true;
+                config.opts.unstable_opts.time_passes_format =
+                    rustc_data_structures::profiling::TimePassesFormat::Json;
+                if let Some(path) = env::var_os("SKYFORGE_SELF_PROFILE") {
+                    config.opts.unstable_opts.self_profile =
+                        rustc_session::config::SwitchWithOptPath::Enabled(Some(path.into()));
+                }
+            }
+            if let Some(count) = job_cap("SKYFORGE_FRONTEND_JOBS", config) {
+                config.opts.jobs.frontend =
+                    std::num::NonZeroUsize::new(count).filter(|_| count > 1);
+            }
+        }
         // The pinned compiler represents --jobs-backend=1 with None.
         // Preserve a lower user limit, including a synchronous backend.
         if let Some(cap) = job_cap("SKYFORGE_BACKEND_JOBS", config) {
@@ -126,7 +141,8 @@ impl Callbacks for Driver {
         let trace = self.trace;
         if trace {
             eprintln!(
-                "skyforge: backend backend_jobs={}",
+                "skyforge: backend frontend_jobs={} backend_jobs={}",
+                config.opts.jobs.frontend.map_or(1, usize::from),
                 config.opts.jobs.backend.map_or(1, usize::from)
             );
         }
@@ -370,10 +386,18 @@ fn compile(
     reusable: bool,
 ) -> (ExitCode, bool) {
     // A wrapper-managed invocation already owns a lease. Never queue it twice.
+    let trace = env::var_os("SKYFORGE_TRACE").is_some();
     let mut lease = None;
     if native && link.is_none() {
+        let admission = trace.then(Instant::now);
         match cargo_skyforge::native_lease(&args[1..]) {
             Ok(Some((slot, token))) => {
+                if let Some(start) = admission {
+                    eprintln!(
+                        "skyforge: measurements admission_us={}",
+                        start.elapsed().as_micros()
+                    );
+                }
                 lease = Some(slot);
                 link = token;
             }
@@ -391,7 +415,7 @@ fn compile(
         start: Instant::now(),
         custom_slot: None,
         expanded: None,
-        trace: env::var_os("SKYFORGE_TRACE").is_some(),
+        trace,
     };
     let code = rustc_driver::catch_with_exit_code(|| rustc_driver::run_compiler(args, &mut driver));
     if code == ExitCode::SUCCESS {

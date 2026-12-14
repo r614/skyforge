@@ -93,7 +93,7 @@ def environment(args):
     return env
 
 
-def prepare(root, name, project, env, agents, *, copies=False):
+def prepare(root, name, project, env, agents, *, copies=False, worktree_root=None):
     def git(cwd, *args):
         return command(cwd, env, "git", "-c", "core.hooksPath=", "-c", "core.autocrlf=false", *args)
 
@@ -111,6 +111,11 @@ def prepare(root, name, project, env, agents, *, copies=False):
     trees = [base]
     for index in range(agents):
         tree = root / f"a{index}"
+        if worktree_root is not None:
+            if copies:
+                raise ValueError("expected linked Git worktrees")
+            parent = tempfile.mkdtemp(prefix="sf", dir=worktree_root)
+            tree = Path(parent) / project.repo.split("/")[-1]
         if copies:
             git(root, "clone", "--quiet", "--no-hardlinks", base, tree)
         else:
@@ -161,6 +166,10 @@ def mark(marks, line, start):
     text = line.strip()
     if text.startswith(b"Compiling "):
         marks.setdefault("compile", (perf_counter_ns() - start) // 1000)
+    elif text.startswith(b"Finished "):
+        marks["finished"] = (perf_counter_ns() - start) // 1000
+    elif text.startswith(b"Executable "):
+        marks["executable"] = (perf_counter_ns() - start) // 1000
     elif text.startswith(b"Running "):
         marks["run"] = (perf_counter_ns() - start) // 1000
     elif text.startswith(b"running ") and text.endswith((b" tests", b" test")):

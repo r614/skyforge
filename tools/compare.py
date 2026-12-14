@@ -175,8 +175,8 @@ def worker():
 
 
 @contextmanager
-def arm(env, cfg):
-    child = subprocess.Popen([sys.executable, __file__, "--worker"], env=env,
+def arm(env, cfg, worker_path=__file__):
+    child = subprocess.Popen([sys.executable, worker_path, "--worker"], env=env,
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
     try:
         child.stdin.write(json.dumps(cfg) + "\n")

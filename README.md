@@ -136,3 +136,5 @@ python tools/benchmark.py --quick
 ```
 
 The Python runner pins the compiler and public projects, records raw measurements and checks each edited program. See the [reproduction guide](docs/oss.md) and [benchmark report](docs/benchmarks.md) for cold starts, warm edits, CPU measurements and regressions.
+
+The [concurrent warm build benchmark](docs/scaling.md) compares Cargo, sccache and Skyforge on Cargo's own codebase with 3, 5 and 10 Git worktrees. It times `cargo test --release --no-run` through linking, then runs the generated tests separately.
