@@ -41,18 +41,27 @@ jobs:
           if ($priorRustc -cne $env:RUSTC -or $env:SKYFORGE_NATIVE_SCHEDULE) { throw 'environment leaked' }
 
   stable-session:
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            suffix: .exe
+          - os: ubuntu-latest
+            suffix: ''
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
-      - run: rustup toolchain install 1.100.1 --profile minimal --component rustc-dev
+      - run: rustup toolchain install 1.100.1 --profile minimal --component rustc-dev,llvm-tools-preview
       - run: python tools/rustc.py --stable session-setup
-      - run: python tools/check_graph.py target/stable/release/skyforge-cargo.exe
-      - run: python tools/check_session.py target/stable/release/skyforge.exe
-      - run: python tools/link_checks.py --driver target/stable/release/skyforge-rustc.exe --incremental --rounds 1
+      - run: python tools/check_graph.py target/stable/release/skyforge-cargo${{ matrix.suffix }}
+      - run: python tools/check_session.py target/stable/release/skyforge${{ matrix.suffix }}
+      - if: runner.os == 'Windows'
+        run: python tools/link_checks.py --driver target/stable/release/skyforge-rustc.exe --incremental --rounds 1
 
   rustc-driver:
     runs-on: windows-latest
