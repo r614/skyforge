@@ -34,17 +34,23 @@ Each row pools 18 individual commands per mode. Both nearest-rank tail percentil
 
 ### Ripgrep link budget
 
-Three additional runs varied the per-copy Cargo job count with three global link slots. Each used the prepared launcher, three copies and six measured rounds. Each cell shows unrestricted Cargo → scheduled session for the same run. The numbers are medians of edited waves. All 115 tests matched, including the changed result in each copy.
+These follow-ups varied the global link slots and per-copy Cargo job count. Each used the prepared launcher, three copies and six measured rounds. Each cell shows unrestricted Cargo → scheduled session for the same run. The numbers are medians of edited waves. All 115 tests matched, including the changed result in each copy.
 
-| Scheduled jobs per copy | Wall time, ms | CPU time, ms | Peak private, MiB | Peak summed working sets, MiB |
-| --- | ---: | ---: | ---: | ---: |
-| [Default](results/windows/session-three-links.jsonl) | 1,375 → 1,301 | 4,922 → 4,852 | 786 → 798 | 868 → 901 |
-| [4](results/windows/session-rg-jobs4.jsonl) | 1,378 → 1,161 | 5,078 → 4,484 | 791 → 799 | 862 → 902 |
-| [2](results/windows/session-rg-jobs2.jsonl) | 1,371 → 1,182 | 4,781 → 4,180 | 789 → 796 | 867 → 901 |
+| Link slots | Scheduled jobs per copy | Wall time, ms | CPU time, ms | Peak private, MiB | Peak summed working sets, MiB |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 2 | [4](results/windows/session-rg-two-links-jobs4.jsonl) | 1,370 → 1,361 | 5,109 → 4,273 | 786 → 798 | 870 → 705 |
+| 3 | [Default](results/windows/session-three-links.jsonl) | 1,375 → 1,301 | 4,922 → 4,852 | 786 → 798 | 868 → 901 |
+| 3 | [4](results/windows/session-rg-jobs4.jsonl) | 1,378 → 1,161 | 5,078 → 4,484 | 791 → 799 | 862 → 902 |
+| 3 | [2](results/windows/session-rg-jobs2.jsonl) | 1,371 → 1,182 | 4,781 → 4,180 | 789 → 796 | 867 → 901 |
+| 3 | [1](results/windows/session-rg-jobs1.jsonl) | 1,369 → 1,201 | 4,977 → 4,008 | 788 → 794 | 863 → 897 |
 
-The extra link slot eliminated the latency regression in these comparisons. Four jobs per copy cut wall time by 16% and CPU time by 12%, while sampled peak private memory rose 1%. Two jobs gave a similar result. These are separate runs with different controls. This workload still uses ordinary linkage and fresh compiler processes. The default stays at two link slots given the memory tradeoff.
+With two link slots and four jobs per copy the wave finished within 1% of Cargo. Median individual latency fell from 1,364 to 1,121 ms. CPU time fell 16% and summed working sets fell 19%, while sampled peak private memory rose 1.5%. With three slots and four jobs the wave finished 16% sooner and used 12% less CPU time, while peak private memory rose 1%. These are separate runs with different controls. This workload still uses ordinary linkage and fresh compiler processes. The default stays at two link slots given the working set tradeoff.
 
-To reproduce, run `python tools/rustc.py --stable session-bench ripgrep --agents 3 --rounds 6 --links 3 --modes cargo scheduled`. Add `--cargo-jobs 4` or `--cargo-jobs 2` for the other rows. To try four jobs in a project, set `SKYFORGE_LINK_JOBS=3` before starting the first session and run `skyforge session test --frozen --release -j 4`. A running coordinator keeps the limits it started with.
+**For a single cold copy of ripgrep, start with Cargo's default job count.** With three link slots, preparing a private target took a median 15.9 s with the default job count, 28.1 s with four jobs, 38.2 s with two and 64.0 s with one. The corresponding unrestricted Cargo times were 16.1, 16.1, 16.3 and 16.2 s. Trial −3 builds one copy at a time on a fresh target with dependencies already downloaded. Those times are separate from the warm waves.
+
+In a [single-copy check](results/windows/ripgrep-reopen.jsonl) with three link slots, `skyforge session test --release --offline --locked --bin rg` took 16.3 s on a new target. After quitting and reopening with `-j 4`, the same tests ran in 377 ms with zero compiler invocations. Editing the version function and pressing Enter compiled one unit. All three runs passed 115 tests. Projects with build scripts sensitive to the job count can behave differently.
+
+To reproduce, run `python tools/rustc.py --stable session-bench ripgrep --agents 3 --rounds 6 --links 3 --modes cargo scheduled`. Set `--links` to the first column and add `--cargo-jobs N` where the second column specifies a count. To try four jobs in a project, run `skyforge session test --frozen --release -j 4`. For three slots also set `SKYFORGE_LINK_JOBS=3` before starting the first session. A running coordinator keeps the limits it started with.
 
 ### What each change contributed
 
