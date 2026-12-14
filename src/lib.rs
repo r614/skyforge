@@ -1,4 +1,5 @@
 #![deny(unsafe_code)]
+mod args;
 mod benchmark;
 mod broker;
 mod config;
@@ -186,7 +187,10 @@ fn links_executable(args: &[impl AsRef<OsStr>]) -> bool {
 /// The opt-in compiler can take the same lease without a wrapper process.
 /// Cargo probes have no output directory. The driver holds the stream until
 /// publication, and borrows a separate link slot only for executable links.
+/// Pass the original compiler arguments excluding argv[0].
 pub fn native_lease(args: &[String]) -> io::Result<Option<(std::net::TcpStream, Option<String>)>> {
+    let expanded = args::cargo_file(args);
+    let args = expanded.as_deref().unwrap_or(args);
     if !args.iter().any(|a| a == "--out-dir") || !args.iter().any(|a| a == "--crate-name") {
         return Ok(None);
     }
@@ -210,11 +214,13 @@ fn trace_tag() -> String {
         .unwrap_or_default()
 }
 
-fn wrapper(compiler: &OsStr, args: &[OsString]) -> io::Result<ExitCode> {
+fn wrapper(compiler: &OsStr, original: &[OsString]) -> io::Result<ExitCode> {
     let inner = variable("SKYFORGE_INNER_WRAPPER");
     if inner.as_deref().is_some_and(is_self) {
         return Err(io::Error::other("recursive SKYFORGE_INNER_WRAPPER"));
     }
+    let expanded = args::cargo_file(original);
+    let args = expanded.as_deref().unwrap_or(original);
     let compiling = value(args, "--crate-name").is_some()
         && value(args, "--out-dir").is_some()
         && env::var_os("SKYFORGE_IN_COMPILER").is_none();
@@ -233,11 +239,14 @@ fn wrapper(compiler: &OsStr, args: &[OsString]) -> io::Result<ExitCode> {
     let sccache = inner
         .as_deref()
         .is_some_and(|p| Path::new(p).file_stem() == Some(OsStr::new("sccache")));
+    // A Windows command that already needed Cargo's argument file can
+    // overflow again when sccache expands it for its dep-info probe.
     let bypass = sccache
-        && args.iter().any(|s| {
-            let arg = s.to_string_lossy();
-            arg.starts_with("incremental=") || arg.starts_with("-Cincremental=")
-        });
+        && ((cfg!(windows) && expanded.is_some())
+            || args.iter().any(|s| {
+                let arg = s.to_string_lossy();
+                arg.starts_with("incremental=") || arg.starts_with("-Cincremental=")
+            }));
     let mut cmd = if let Some(w) = inner.as_ref().filter(|_| !bypass) {
         let mut c = Command::new(w);
         c.arg(compiler);
@@ -296,12 +305,23 @@ fn wrapper(compiler: &OsStr, args: &[OsString]) -> io::Result<ExitCode> {
         None
     };
     let admission = start.map(|s| s.elapsed());
-    if let Some(plan) = &mut plan {
-        plan.admit();
-        cmd.args(&plan.args);
+    // Keep a rewritten response file alive until the compiler exits.
+    let _response = if let Some(p) = &mut plan {
+        p.admit();
+        match args::Response::append(&mut cmd, &p.args, expanded.is_some()) {
+            Ok(file) => file,
+            Err(e) => {
+                p.finish(false);
+                plan = None;
+                eprintln!("skyforge: {e}, using local incremental state");
+                cmd.args(original);
+                None
+            }
+        }
     } else {
-        cmd.args(args);
-    }
+        cmd.args(original);
+        None
+    };
     let result = if let Some(admission) = admission {
         let child = std::time::Instant::now();
         #[cfg(windows)]

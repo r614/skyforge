@@ -367,7 +367,7 @@ fn compile(
     // A wrapper-managed invocation already owns a lease. Never queue it twice.
     let mut lease = None;
     if native && link.is_none() {
-        match cargo_skyforge::native_lease(args) {
+        match cargo_skyforge::native_lease(&args[1..]) {
             Ok(Some((slot, token))) => {
                 lease = Some(slot);
                 link = token;

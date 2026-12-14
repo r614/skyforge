@@ -49,7 +49,14 @@ impl Fixture {
 #[test]
 fn incremental_history_across_new_worktrees() {
     let f = Fixture::new(2, 2);
-    let base = success(f.build(0, true).output().unwrap());
+    // Exercise Cargo's oversized-command fallback on every platform. A
+    // normal command in the sibling must see the response-file producer.
+    let base = success(
+        f.build(0, true)
+            .env("__CARGO_TEST_FORCE_ARGFILE", "1")
+            .output()
+            .unwrap(),
+    );
     assert!(base.contains("skyforge: cold"), "{base}");
     f.checkout().unwrap();
     let (_, outputs) = f.wave(true);
@@ -78,7 +85,12 @@ fn incremental_history_across_new_worktrees() {
     assert!(!failed.status.success());
     assert!(String::from_utf8_lossy(&failed.stderr).contains("E0308"));
     Fixture::edit(t, 876).unwrap();
-    let fixed = success(f.build(2, true).output().unwrap());
+    let fixed = success(
+        f.build(2, true)
+            .env("__CARGO_TEST_FORCE_ARGFILE", "1")
+            .output()
+            .unwrap(),
+    );
     assert!(fixed.contains("skyforge: candidate"), "{fixed}");
     // Independent cold builds must agree on each tree's own runtime oracle.
     f.wave(false);
