@@ -77,6 +77,12 @@ python tools/link_checks.py --driver target/stable/release/skyforge-rustc.exe --
 python tools/rustc.py --stable oss regex --copies --agents 3 --rounds 6 --modes fresh fresh-threads-1 fresh-threads-4 fresh-threads-8
 ```
 
+## Compiler retention on Linux, 2026-12-14
+
+On Ubuntu under WSL with Rust 1.100.1, the library and test compiler in the [session fixture](../tools/check_session.py) served 30 successive edits on four logical CPUs with no replacements. At request 31 their anonymous resident memory plus swap measured 11.8 and 23.9 MiB. The same test also succeeded with the old 128 MiB RSS policy. The earlier hosted Linux run that replaced one worker did not log a reason.
+
+In a separate disposable build I touched one byte per 4 KiB page of a 96 MiB read-only static before the retention check. The worker had 149.2 MiB RSS and 6.9 MiB anonymous memory plus swap. It stayed available. Holding a 72 MiB heap buffer instead gave 125.2 MiB RSS and 78.9 MiB anonymous memory plus swap. The worker returned success and exited. The [64 MiB Linux policy](../driver/src/worker.rs) therefore distinguishes these cases in the opposite order to a 128 MiB RSS threshold. File-backed pages can still occupy RAM. This experiment measures retirement decisions only.
+
 ## Stable Rust on Windows x64
 
 2026-12-13 · Rust and Cargo 1.100.1 · three concurrent itoa copies · warm incremental release builds · one divergent source change per copy. All 11 test names and outcomes matched, including each copy's runtime oracle. No result caching. The [six-wave comparison](results/windows/stable-native.jsonl) alternated mode order and used private build directories. Medians exclude priming and warmup.

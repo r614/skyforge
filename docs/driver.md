@@ -34,7 +34,9 @@ Each request calls `rustc_driver::run_compiler` again. Rustc creates [fresh scop
 
 The pool targets incremental Cargo JSON invocations. Build scripts, known consumers of procedural macros and unsupported commands use the ordinary execution path. Rustc [keeps loaded procedural macro libraries mapped](https://github.com/rust-lang/rust/blob/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/compiler/rustc_metadata/src/host_dylib.rs). If the driver sees a macro-only dependency after analysis, including a transitive one, it finishes that request and retires. Recheck these assumptions before supporting a new compiler revision.
 
-Eligible commands get stable slots for the lifetime of a validated graph. The pool prioritizes a primary library consumed by tests, then test binaries. Other units use ordinary compiler invocations. A busy slot does not block another compilation. Each worker handles up to 32 requests. After each successful compilation the process retires if its private commit exceeds 64 MiB on Windows, its resident set exceeds 128 MiB elsewhere, or the measurement failed. These are retention limits. Active compilations can allocate more. Ending the session closes the workers' input pipes.
+Eligible commands get stable slots for the lifetime of a validated graph. The pool prioritizes a primary library consumed by tests, then test binaries. Other units use ordinary compiler invocations. A busy slot does not block another compilation. Each worker handles up to 32 requests. Ending the session closes the workers' input pipes.
+
+After a successful compilation a worker exits if its memory measurement failed or exceeded its retention limit. Windows counts up to 64 MiB of private commit. Linux counts up to 64 MiB of anonymous resident memory plus swap (`RssAnon` and `VmSwap` in `/proc/self/status`). This excludes file-backed pages of rustc and LLVM that multiple workers can map. Other hosts use 128 MiB of RSS. These are per-worker limits between requests. Active compilations can allocate more. With `SKYFORGE_SESSION_TRACE=1` Cargo reports retirement, changed commands and unavailable workers separately.
 
 The private protocol streams both stdout and stderr during compilation so Cargo can start dependent units as soon as metadata becomes available. An `R` byte on stdin requests another invocation. Each output ends with NUL and one status byte. Both streams must agree. Status `0` means success, `1` means compilation failure, `2` declines the command before compilation, and `3` reports success with retirement. Only `2` permits ordinary dispatch after a request. A compiler panic or cancellation without a complete reply fails the request.
 
@@ -71,7 +73,7 @@ Set `SKYFORGE_TRACE=1`. Cargo may replay old diagnostics. Only interpret these f
 
 | Field | Interpretation |
 | --- | --- |
-| worker request, private_bytes or rss_bytes | One-based request number and post-compile private commit on Windows or RSS elsewhere |
+| worker request, private_bytes, anon_swap_bytes or rss_bytes | One-based request number and the host's post-compile retention measurement in bytes |
 | admission_us | Time until the wrapper gets its compiler lease, including startup |
 | through_expansion_us, analysis_us | Driver start through expansion, then time until analysis completes |
 | prior_sessions, previous_products | Previous graph session count and available work products. A cold incremental build reports zeros |

@@ -12,13 +12,13 @@ use std::{
 // Only retain the worker between requests, and recycle it conservatively.
 // The Cargo parent also drops idle processes by closing the control pipe.
 const REQUESTS: usize = 32;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 const MAX_RETAINED: usize = 64 * 1024 * 1024;
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 const MAX_RETAINED: usize = 128 * 1024 * 1024;
 
-// Count private commit on Windows: each compiler has a large mapping of the
-// same shared driver DLL. Use rustc's RSS counter on other supported hosts.
+// The shared driver and LLVM images can dominate RSS. Charge private commit
+// on Windows and anonymous resident pages plus swap on Linux.
 #[cfg(windows)]
 #[allow(unsafe_code)]
 fn retained() -> Option<usize> {
@@ -43,7 +43,21 @@ fn retained() -> Option<usize> {
     .then_some(usage.PrivateUsage)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn retained() -> Option<usize> {
+    // Reading status avoids walking every mapping at the end of each edit.
+    // Require both counters, including a zero swap count, to retain a worker.
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let kb = |name: &str| -> Option<usize> {
+        let value = status.lines().find_map(|s| s.strip_prefix(name))?;
+        value.strip_suffix(" kB")?.trim().parse().ok()
+    };
+    kb("RssAnon:")?
+        .checked_add(kb("VmSwap:")?)?
+        .checked_mul(1024)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 use rustc_data_structures::profiling::get_resident_set_size as retained;
 
 #[path = "eligibility.rs"]
@@ -70,6 +84,8 @@ pub fn serve(args: &[String], native: bool) -> io::Result<ExitCode> {
             if env::var_os("SKYFORGE_TRACE").is_some() {
                 let metric = if cfg!(windows) {
                     "private_bytes"
+                } else if cfg!(target_os = "linux") {
+                    "anon_swap_bytes"
                 } else {
                     "rss_bytes"
                 };

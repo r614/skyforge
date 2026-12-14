@@ -35,6 +35,7 @@ def session(launcher, env, tree, *args):
         timer = threading.Timer(120, stop_tree, args=(child,))
         timer.start()
         cycle = 0
+        history = []
 
         def request(*look_for, failure=False):
             nonlocal cycle
@@ -52,7 +53,9 @@ def session(launcher, env, tree, *args):
             result = "".join(lines)
             if (ready == failure or (failure and not child.wait())
                     or not all(re.search(pattern, result) for pattern in look_for)):
-                raise RuntimeError(f"unexpected session outcome on command {cycle}\n{result}")
+                prior = "".join(history)
+                raise RuntimeError(f"unexpected session outcome on command {cycle}\n{prior}{result}")
+            history.extend(line for line in lines if line.startswith("skyforge: "))
             return result
 
         try:

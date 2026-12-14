@@ -179,7 +179,20 @@ impl Executor for Pool {
             // Only replace a dead worker before submitting a request. Any
             // failure after submission is a build failure, never a replay.
             let cached = idle.take().and_then(|(key, mut worker)| {
-                (key == identity && matches!(worker.child.try_wait(), Ok(None))).then_some(worker)
+                let reason = if key != identity {
+                    "command changed"
+                } else if matches!(worker.child.try_wait(), Ok(None)) {
+                    return Some(worker);
+                } else {
+                    "process unavailable"
+                };
+                if self.trace {
+                    eprintln!(
+                        "skyforge: replacing worker for {} ({reason})",
+                        target.name()
+                    );
+                }
+                None
             });
             let worker = if let Some(worker) = cached {
                 self.reused.fetch_add(1, Relaxed);
@@ -206,8 +219,13 @@ impl Executor for Pool {
                         return Ok(());
                     }
                     1 => bail!("rustc worker reported a compilation error"),
-                    2 => {}             // Unsupported, no compiler work performed.
-                    3 => return Ok(()), // Success; retire the worker.
+                    2 => {} // Unsupported, no compiler work performed.
+                    3 => {
+                        if self.trace {
+                            eprintln!("skyforge: worker retired for {}", target.name());
+                        }
+                        return Ok(());
+                    }
                     _ => bail!("invalid rustc worker response"),
                 }
             }

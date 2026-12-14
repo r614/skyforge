@@ -186,7 +186,7 @@ def validate(driver, rustc, root, env):
     # process should exit even when the client keeps the request pipe open.
     source.write_text("pub fn retained() -> usize { 1 }", encoding="ascii")
     metadata = [a for a in BASE if not a.startswith("--emit=")]
-    metric = "private_bytes" if os.name == "nt" else "rss_bytes"
+    metric = {"win32": "private_bytes", "linux": "anon_swap_bytes"}.get(sys.platform, "rss_bytes")
     samples = []
     with worker(driver, [*metadata, "--emit=metadata", "--crate-type=lib"], root,
                 dict(env, SKYFORGE_TRACE="1")) as run:
