@@ -1636,7 +1636,7 @@ can construct an empty query index while preserving the previous graph.
 
 After the timings above, both borrowing modes gained bounded reads of
 the three serialized files before use and publication. Check the compiler
-header, end marker and the location and tag of the
+header, end marker and the location, tag and encoded size of the
 [query footer](https://github.com/rust-lang/rust/blob/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/compiler/rustc_middle/src/query/on_disk_cache.rs#L154-L167).
 `tools/check_borrow.py` exercises damaged offsets, tags, versions, end
 markers and incomplete sets. A rejected donor stays untouched. This

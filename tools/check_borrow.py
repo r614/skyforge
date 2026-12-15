@@ -209,7 +209,8 @@ pub fn pause(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
         finish(start(1, bias=20), "private")
         verify(9, orphans=1)
     for fault in ("missing-bc", "bad-key", "incomplete-key", "empty-object", "duplicate-key",
-                  "bad-query", "query-trailer", "query-offset", "query-tag", "graph-version", "bad-products"):
+                  "bad-query", "query-trailer", "query-offset", "query-tag", "query-size",
+                  "graph-version", "bad-products"):
         damaged = root / fault
         donor = damaged / unit.name / base.name
         shutil.copytree(base, donor)
@@ -230,6 +231,12 @@ pub fn pause(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
             with (folder / "query-cache.bin").open("r+b") as file:
                 file.seek(-1, 2)
                 file.truncate()
+        elif fault == "query-size":
+            with (folder / "query-cache.bin").open("r+b") as file:
+                file.seek(-22, 2)
+                last = file.read(1)[0]
+                file.seek(-22, 2)
+                file.write(bytes([last ^ 1]))
         elif fault in ("query-offset", "query-tag"):
             with (folder / "query-cache.bin").open("r+b") as file:
                 file.seek(-21, 2)

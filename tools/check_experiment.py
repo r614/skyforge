@@ -388,12 +388,18 @@ pub fn wait(_: proc_macro::TokenStream, item: proc_macro::TokenStream) -> proc_m
     if not finish(start(18, "read", opt=1))["query_cache_loaded"]:
         raise RuntimeError("truncated query index did not recover")
     finish(start(19, "stock", opt=1))
-    for n in (20, 22):
+    for n in (20, 22, 24):
         with cache().open("r+b") as bad:
-            bad.seek(-21, 2)
-            if n == 22:
-                bad.seek(int.from_bytes(bad.read(8), "little"))
-            bad.write(b"\xff" * 8)
+            if n == 24:
+                bad.seek(-22, 2)
+                last = bad.read(1)[0]
+                bad.seek(-22, 2)
+                bad.write(bytes([last ^ 1]))
+            else:
+                bad.seek(-21, 2)
+                if n == 22:
+                    bad.seek(int.from_bytes(bad.read(8), "little"))
+                bad.write(b"\xff" * 8)
         if finish(start(n, "read", opt=1))["query_cache_loaded"]:
             raise RuntimeError("accepted an invalid query footer")
         if not finish(start(n + 1, "verify", opt=1))["query_cache_loaded"]:
