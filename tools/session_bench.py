@@ -142,6 +142,8 @@ class Meter:
                 self.disk_start = self.profiler.psutil.disk_io_counters()
             self.start_usage = self.totals()
             self.peak = [0, 0, 0]  # Private commit, working set, optional private working set.
+            self.area = [0, 0, 0]  # Twice the trapezoidal integral in byte-nanoseconds.
+            self.previous = None
             self.sample_count = 0
             self.last_sample_ns = perf_counter_ns()
             self.origin_ns = self.last_sample_ns
@@ -153,7 +155,15 @@ class Meter:
     def record_sample(self):
         current = self.sample()
         now = perf_counter_ns()
-        self.longest_gap_ns = max(self.longest_gap_ns, now - self.last_sample_ns)
+        interval = now - self.last_sample_ns
+        self.longest_gap_ns = max(self.longest_gap_ns, interval)
+        # Use every memory sample, including the final one. The timeline
+        # is deliberately sparser. Approximate the brief interval before
+        # the first observation at that observation's value.
+        previous = self.previous or current
+        for i, size in enumerate(current):
+            self.area[i] += interval * (previous[i] + size)
+        self.previous = current
         self.last_sample_ns = now
         self.sample_count += 1
         self.peak = list(map(max, self.peak, current))
@@ -204,7 +214,11 @@ class Meter:
             raise RuntimeError("resource sampling failed") from self.error
         after = self.totals()
         private, ws, *resident = self.record_sample()
+        after["memory_window_us"] = (self.last_sample_ns - self.origin_ns) // 1000
+        after["private_byte_seconds"] = self.area[0] // 2_000_000_000
+        after["ws_byte_seconds"] = self.area[1] // 2_000_000_000
         if resident:
+            after["private_ws_byte_seconds"] = self.area[2] // 2_000_000_000
             after.update(sampled_peak_private_ws_bytes=self.peak[2], retained_private_ws_bytes=resident[0])
         if self.timeline:
             after["timeline"] = self.series

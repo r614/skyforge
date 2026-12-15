@@ -24,7 +24,7 @@ LINK_INPUTS = {
     "back/link.rs": "d9fd84376138d95ad87bd8e08f095dc4cb1ef62e44f9c27e2ea4ce4eb78e26ef",
     "back/linker.rs": "1bfbc4295667556ffd37fd1e89796315f01f028757ca84f6b7a0853e1488879c",
 }
-CRATES = ("rustc_incremental", "rustc_monomorphize", "rustc_interface", "rustc_driver_impl")
+CRATES = ("rustc_incremental", "rustc_monomorphize", "rustc_ast_lowering", "rustc_interface", "rustc_driver_impl")
 PATCHES = ROOT / "patches/rustc"
 DEST = ROOT / "target/experiment/release"
 
@@ -40,7 +40,7 @@ def patch(stage, env):
         if b"\r\n" in raw:
             path.write_bytes(raw.replace(b"\r\n", b"\n"))
     isolated = dict(env, GIT_CEILING_DIRECTORIES=str(stage.parent))
-    for name in ("compiler", "partition", "driver", "phases", "views", "gate", "kept", "release"):
+    for name in ("compiler", "partition", "driver", "phases", "views", "gate", "kept", "release", "resolver"):
         data = (PATCHES / f"{name}.patch").read_bytes().replace(b"\r\n", b"\n")
         subprocess.run(["git", "-c", "core.autocrlf=false", "apply", "--no-index", "-"],
                        input=data, check=True, cwd=stage, env=isolated)
@@ -99,7 +99,7 @@ def build(stage):
     for crate in CRATES:
         local = stage / crate
         manifest = tomllib.loads((local / "Cargo.toml").read_text("utf-8"))
-        deps = list(manifest["dependencies"])
+        deps = [name.replace("-", "_") for name in manifest["dependencies"]]
         if crate == "rustc_driver_impl":
             deps.extend(["windows", "ctrlc"])
         if crate == "rustc_interface":

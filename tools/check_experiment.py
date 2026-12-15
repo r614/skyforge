@@ -68,7 +68,9 @@ def cleanup_test(root):
     (root / "unwind.rs").write_text("""
 #![feature(rustc_private, windows_by_handle)]
 extern crate rustc_driver as _;
+extern crate rustc_session;
 extern crate windows;
+#[allow(dead_code)]
 mod cleanup;
 use std::{fs, panic, path::Path};
 fn main() {
@@ -934,13 +936,21 @@ macro_rules! sample {
 """ + "".join(f"sample!(x{i}, {i});\n" for i in range(40)), encoding="ascii")
     for index, value in enumerate(("7", "11", '"wrong"', "42")):
         (root / "value.in").write_text(value, encoding="ascii")
-        for mode in ("stock", "parallel"):
+        for mode in ("stock", "parallel", "compact"):
             compiler = "rustc" if mode == "stock" else driver
             child = dict(env, ORACLE=value)
             if mode == "parallel":
                 child.update(SKYFORGE_FRONTEND_JOBS="4", SKYFORGE_PREFETCH_HIR="1")
+            if mode == "compact":
+                child.update(SKYFORGE_COMPACT_RESOLVER="1")
             args = [compiler, *flags, "-C", f"incremental={root / mode}"]
             result = subprocess.run(args, cwd=root, env=child, capture_output=True, text=True)
+            slots = measurement(result.stderr, "detached_slots", "indexed_slots")
+            if mode == "compact":
+                if not slots or not 40 < slots["detached_slots"] < slots["indexed_slots"]:
+                    raise RuntimeError(f"missing detached resolver slots: {slots}\n{result.stderr[-1200:]}")
+            elif slots is not None:
+                raise RuntimeError(f"unexpected resolver compaction: {mode}")
             if index == 2:
                 if result.returncode != 1 or "mismatched types" not in result.stderr:
                     raise RuntimeError(f"unexpected {mode} diagnostic: {result.stderr[-800:]}")
@@ -955,7 +965,7 @@ macro_rules! sample {
                                    text=True, check=True)
             if "40 passed" not in tests.stdout:
                 raise RuntimeError(tests.stdout)
-    print("Verified parallel lowering on macro output, traits, generics, nested owners and errors")
+    print("Verified parallel and compact lowering on macro output, traits, generics, nested owners and errors")
 
 
 def partition_test(root):

@@ -1,0 +1,46 @@
+diff --git a/rustc_ast_lowering/src/lib.rs b/rustc_ast_lowering/src/lib.rs
+--- a/rustc_ast_lowering/src/lib.rs
++++ b/rustc_ast_lowering/src/lib.rs
+@@ -609,9 +609,40 @@
+ 
+     let index = indexer.index;
+     let resolver = Arc::new(resolver);
+-    return tcx.arena.alloc_index_slice_from_iter::<LocalDefId, _, _>(
+-        index.into_iter().map(|owner| Steal::new((Arc::clone(&resolver), owner))),
++    // Only real owners lower syntax or look up delegation resolutions.
++    // NonOwner entries go straight to fallback_to_ancestor. Keeping a
++    // clone in every unqueried hole pins the full resolver past analysis.
++    let compact = tcx.sess.opts.test && tcx.sess.opts.incremental.is_some()
++        && std::env::var("SKYFORGE_COMPACT_RESOLVER").as_deref() == Ok("1");
++    let empty = if compact {
++        Arc::new(ResolverAstLowering {
++            partial_res_map: Default::default(),
++            next_node_id: resolver.next_node_id,
++            owners: Default::default(),
++            lint_buffer: Steal::new(Default::default()),
++            disambiguators: Default::default(),
++        })
++    } else {
++        Arc::clone(&resolver)
++    };
++    let mut detached = 0;
++    let slots = tcx.arena.alloc_index_slice_from_iter::<LocalDefId, _, _>(
++        index.into_iter().map(|owner| {
++            let data = if compact && matches!(&owner, AstOwner::NonOwner) {
++                detached += 1;
++                &empty
++            } else {
++                &resolver
++            };
++            Steal::new((Arc::clone(data), owner))
++        }),
+     );
++    if compact && (std::env::var_os("SKYFORGE_TRACE").is_some()
++        || std::env::var_os("SKYFORGE_SESSION_TRACE").is_some())
++    {
++        eprintln!("skyforge: measurements detached_slots={detached} indexed_slots={}", slots.len());
++    }
++    return slots;
+ 
+     struct Indexer<'s, 'hir> {
+         owners: &'s NodeMap<PerOwnerResolverData<'hir>>,

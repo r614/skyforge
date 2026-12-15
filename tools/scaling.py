@@ -158,7 +158,7 @@ def launcher(options):
     switches = {"SKYFORGE_GRAPH_WRITES", "SKYFORGE_OBJECT_STAGE", "SKYFORGE_BATCH_CGU",
                 "SKYFORGE_PREFETCH_HIR", "SKYFORGE_CGU_ISOLATION", "SKYFORGE_CGU_GROUPS",
                 "SKYFORGE_PHASE_PROFILE", "SKYFORGE_METADATA_VIEW", "SKYFORGE_PHASE_LIMIT",
-                "SKYFORGE_RELEASE_GRAPH"}
+                "SKYFORGE_RELEASE_GRAPH", "SKYFORGE_COMPACT_RESOLVER"}
     if switches.isdisjoint(options):
         return LAUNCHER
     from build_experiment import DEST
@@ -500,6 +500,10 @@ def worker(cfg):
                                                 for out in outputs)
                     if usage["early_graphs"] != len(trees):
                         raise RuntimeError("compiler retained the dependency graph until linking")
+                if "SKYFORGE_COMPACT_RESOLVER" in cfg["options"] and case != "unchanged":
+                    usage["resolver_slots"] = [measurement(out, "detached_slots", "indexed_slots")
+                                               for out in outputs]
+                    check_resolvers(usage["resolver_slots"], len(trees))
                 if "SKYFORGE_PHASE_LIMIT" in cfg["options"] and case != "unchanged":
                     usage["phase_limits"] = [measurement(out, *LIMIT_FIELDS) for out in outputs]
                     check_limits(usage["phase_limits"], usage["durations_us"], cfg["options"]["SKYFORGE_PHASE_LIMIT"])
@@ -548,6 +552,14 @@ def check_limits(observations, durations, phase):
                 or sample["limited_phase"] != PHASE_LIMITS[phase] or not sample["phase_hold_us"]
                 or sample["phase_wait_us"] + sample["phase_hold_us"] > elapsed):
             raise ValueError("missing or inconsistent phase limit data")
+
+
+def check_resolvers(samples, count):
+    if len(samples) != count or any(
+            not isinstance(s, dict) or set(s) != {"detached_slots", "indexed_slots"}
+            or any(type(v) is not int for v in s.values())
+            or not 0 <= s["detached_slots"] < s["indexed_slots"] for s in samples):
+        raise ValueError("missing or inconsistent AST index measurements")
 
 
 def metadata_counters(output):
@@ -697,6 +709,8 @@ def run(args):
         options["SKYFORGE_PHASE_PROFILE"] = "1"
     if args.release_graph:
         options["SKYFORGE_RELEASE_GRAPH"] = "early"
+    if args.compact_resolver:
+        options["SKYFORGE_COMPACT_RESOLVER"] = "1"
     if args.metadata_view:
         options["SKYFORGE_METADATA_VIEW"] = args.metadata_view
     if args.phase_limit:
@@ -777,6 +791,21 @@ def run(args):
 
 def wave_metrics(row):
     """Use the same per-wave units and process groups in JSON and HTML."""
+    if "memory_window_us" in row:
+        window = row["memory_window_us"]
+        if type(window) is not int or window <= 0:
+            raise ValueError("invalid memory sampling interval")
+        for label in ("private", "ws", "private_ws"):
+            if label == "private_ws" and "sampled_peak_private_ws_bytes" not in row:
+                continue
+            peak = row.get(f"sampled_peak_{label}_bytes")
+            area = row.get(f"{label}_byte_seconds")
+            # Duration is truncated to microseconds, area to byte-seconds.
+            if (type(peak) is not int or type(area) is not int
+                    or not 0 <= area * 1_000_000 <= peak * (window + 1)):
+                raise ValueError("memory integral exceeds the observed peak")
+        if row.get("private_ws_byte_seconds", 0) > row["ws_byte_seconds"]:
+            raise ValueError("private resident integral exceeds total resident memory")
     stats = {}
     for label, name, divisor in (
             ("wall_s", "wall_us", 1e6), ("cpu_s", "tree_cpu_us", 1e6),
@@ -784,6 +813,10 @@ def wave_metrics(row):
             ("peak_private_gib", "sampled_peak_private_bytes", 2**30),
             ("peak_working_set_gib", "sampled_peak_ws_bytes", 2**30),
             ("peak_private_ws_gib", "sampled_peak_private_ws_bytes", 2**30),
+            ("memory_window_s", "memory_window_us", 1e6),
+            ("private_gib_seconds", "private_byte_seconds", 2**30),
+            ("working_set_gib_seconds", "ws_byte_seconds", 2**30),
+            ("private_ws_gib_seconds", "private_ws_byte_seconds", 2**30),
             ("retained_private_ws_mib", "retained_private_ws_bytes", 2**20),
             ("sample_gap_ms", "max_sample_gap_us", 1000),
             ("retained_private_mib", "retained_private_bytes", 2**20),
@@ -1032,6 +1065,12 @@ def summaries(path):
         if (early != ("early_graphs" in row)
                 or early and (type(row["early_graphs"]) is not int or row["early_graphs"] != count)):
             raise ValueError(f"unexpected graph lifetime in {path}: {key}")
+        compact = (edited and row["mode"] == "session"
+                   and info.get("session_options", {}).get("SKYFORGE_COMPACT_RESOLVER") == "1")
+        if compact != ("resolver_slots" in row):
+            raise ValueError(f"unexpected AST index measurements in {path}: {key}")
+        if compact:
+            check_resolvers(row["resolver_slots"], count)
         views = edited and row["mode"] == "session" and view_mode is not None
         if views != ("metadata_views" in row):
             raise ValueError(f"unexpected metadata view data in {path}: {key}")
@@ -1066,7 +1105,9 @@ def summaries(path):
             stats.update({k: median(m[k] for m in waves) for k in waves[0]})
             # A few slow waves can erase a gain in the median. Keep measured
             # totals separate from latency percentiles and memory high points.
-            for key in ("wall_s", "cpu_s", "compiler_cpu_s", "cargo_cpu_s", "linker_cpu_s"):
+            for key in ("wall_s", "cpu_s", "compiler_cpu_s", "cargo_cpu_s", "linker_cpu_s",
+                        "memory_window_s", "private_gib_seconds", "working_set_gib_seconds",
+                        "private_ws_gib_seconds"):
                 if key in waves[0]:
                     stats["total_" + key] = sum(m[key] for m in waves)
             for key in ("wall_s", "peak_private_gib", "peak_working_set_gib", "peak_private_ws_gib", "sample_gap_ms"):
@@ -1087,6 +1128,9 @@ def summaries(path):
                         stats[field] = sum(b[field] for r in group for b in r["object_batches"] if b)
                 if "early_graphs" in group[0]:
                     stats["early_graphs"] = sum(r["early_graphs"] for r in group)
+                if "resolver_slots" in group[0]:
+                    for field in ("detached_slots", "indexed_slots"):
+                        stats[field] = sum(s[field] for r in group for s in r["resolver_slots"])
                 if "phase_limits" in group[0]:
                     limits = [sample for r in group for sample in r["phase_limits"]]
                     waits = [s["phase_wait_us"] for s in limits]
@@ -1177,6 +1221,8 @@ def main():
                          help="record isolated compiler memory, CPU and wall clocks at phase boundaries")
     measure.add_argument("--release-graph", action="store_true",
                          help="drop the incremental dependency graph when leaving the compiler context")
+    measure.add_argument("--compact-resolver", action="store_true",
+                         help="keep name resolution data only in AST slots that own syntax")
     measure.add_argument("--metadata-view", choices=METADATA_MODES,
                          help="map guarded NTFS rlibs read-only, optionally comparing every slice with rustc")
     measure.add_argument("--phase-limit", choices=PHASE_LIMITS,

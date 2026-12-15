@@ -413,6 +413,28 @@ class Scaling(unittest.TestCase):
         resident = scaling.wave_metrics(dict(sampled_peak_private_ws_bytes=2**30, retained_private_ws_bytes=3*2**20))
         self.assertEqual(resident, dict(peak_private_ws_gib=1, retained_private_ws_mib=3))
 
+    def test_memory_integral(self):
+        from session_bench import Meter
+        meter = Meter.__new__(Meter)
+        meter.previous = None
+        meter.area = [0, 0, 0]
+        meter.last_sample_ns = meter.longest_gap_ns = meter.sample_count = 0
+        meter.timeline = False
+        meter.peak = [0, 0, 0]
+        meter.sample = iter([(100, 60, 10), (200, 80, 20), (0, 20, 0)]).__next__
+        with patch("session_bench.perf_counter_ns", side_effect=[1_000_000_000, 3_000_000_000, 4_000_000_000]):
+            for _ in range(3):
+                meter.record_sample()
+        self.assertEqual(meter.area, [v * 2_000_000_000 for v in (500, 250, 50)])
+        row = dict(sampled_peak_private_bytes=200, sampled_peak_ws_bytes=80, sampled_peak_private_ws_bytes=20,
+                   memory_window_us=4_000_000, private_byte_seconds=500, ws_byte_seconds=250,
+                   private_ws_byte_seconds=50)
+        self.assertEqual(scaling.wave_metrics(row)["private_gib_seconds"], 500 / 2**30)
+        for incorrect in (dict(memory_window_us=0), dict(private_byte_seconds=801),
+                          dict(private_ws_byte_seconds=60, ws_byte_seconds=40)):
+            with self.assertRaises(ValueError):
+                scaling.wave_metrics({**row, **incorrect})
+
     @unittest.skipUnless(os.name == "nt", "Windows Job accounting")
     def test_resident_memory(self):
         import subprocess
@@ -435,6 +457,8 @@ with subprocess.Popen([sys.executable, "-c", "data=bytearray(8388608);print(1,fl
         data = json.loads(subprocess.check_output([sys.executable, "-c", probe], timeout=30,
                                                   cwd=Path(__file__).parent, text=True))
         self.assertGreater(data["retained_ws_bytes"], 0)
+        self.assertGreater(data["memory_window_us"], 0)
+        self.assertGreater(scaling.wave_metrics(data)["working_set_gib_seconds"], 0)
         self.assertGreaterEqual(data["sampled_peak_ws_bytes"], data["retained_ws_bytes"])
         if "sampled_peak_private_ws_bytes" in data:
             self.assertGreater(data["retained_private_ws_bytes"], 0)
@@ -452,6 +476,14 @@ with subprocess.Popen([sys.executable, "-c", "data=bytearray(8388608);print(1,fl
                                              ([dict(sample, phase_hold_us=0)], 200, "analysis")]:
             with self.assertRaises(ValueError):
                 scaling.check_limits(observations, [elapsed], phase)
+
+    def test_resolver_measurements(self):
+        row = dict(detached_slots=3, indexed_slots=4)
+        scaling.check_resolvers([row], 1)
+        for samples in ([], [None], [dict(row, indexed_slots=3)], [dict(row, detached_slots=-1)],
+                        [dict(row, indexed_slots=True)], [dict(detached_slots=1)]):
+            with self.assertRaises(ValueError):
+                scaling.check_resolvers(samples, 1)
 
     def test_metadata_measurements(self):
         row = dict(mapped_rlibs=5, verified_rlibs=5, fallback_rlibs=1, archive_bytes=2048, section_bytes=800)
