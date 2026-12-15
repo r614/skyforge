@@ -307,6 +307,13 @@ present both before and after compilation in the measured unit. Comparing
 that with `same_object` distinguishes renamed units from names whose
 objects were replaced. A filename alone gives no evidence of reuse.
 
+With a single predecessor and a key map in both sessions, the probe
+also counts LLVM modules, matching module names and unchanged ThinLTO
+keys. The [pinned LLVM backend](https://github.com/rust-lang/rust/blob/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/compiler/rustc_codegen_llvm/src/back/lto.rs#L503-L526)
+requires both eligible input and matching keys. The key comparison
+and the object identity check run independently. The probe only reads
+the compiler's files and publishes counts.
+
 For a deeper local trace add `--self-profile`. This writes rustc profile data under each checkout's `target/skyforge-profile`. Inspect it with [measureme's summarize tool](https://github.com/rust-lang/measureme/tree/12.0.1/summarize). Profiles can include paths and compiler arguments. Keep them local.
 
 The driver can report user and kernel CPU at the start of compilation, after expansion, analysis, codegen submission and joining, before linking, and at compiler return. The summary reports differences between successive markers, summed over all worktrees per wave. These intervals include concurrent backend work. External linker CPU is separate. Use `--timeline --cpu-profile` for a 250 ms sequence of job and machine counters. See the [tuning report](tuning.md) for the experiments and limitations.

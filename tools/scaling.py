@@ -241,6 +241,25 @@ def object_sessions(tree, env):
             if p.is_dir() and not p.name.endswith("-working")}
 
 
+def thin_lto_keys(directory):
+    """Read the pinned LLVM backend's diagnostic map outside the timer."""
+    path = directory / "thin-lto-past-keys.bin"
+    try:
+        with path.open("rb") as stream:
+            data = stream.read(1024 * 1024 + 1)
+    except FileNotFoundError:
+        return None
+    if len(data) > 1024 * 1024:
+        raise RuntimeError("unexpected ThinLTO key map size")
+    keys = {}
+    for line in data.splitlines():
+        fields = line.split(b" ")
+        if len(fields) != 2 or not all(fields) or fields[0] in keys:
+            raise RuntimeError("unexpected ThinLTO key record")
+        keys[fields[0]] = fields[1]
+    return keys
+
+
 def hold_objects(tree, env, temp):
     """Keep old file IDs alive across rustc's garbage collection."""
     prior = {}
@@ -251,7 +270,7 @@ def hold_objects(tree, env, temp):
             held = temp / f"{len(prior)}-{len(objects)}.o"
             os.link(path, held)
             objects[path.name] = held
-        prior[directory] = objects
+        prior[directory] = objects, thin_lto_keys(directory)
     if not prior:
         raise RuntimeError(f"missing finalized Cargo sessions in {tree}")
     return prior
@@ -263,14 +282,21 @@ def reused_objects(tree, env, prior):
         raise RuntimeError(f"expected one new Cargo session in {tree}, saw {len(published)}")
     directory, = published
     current = list(directory.glob("*.o"))
-    previous = [files for path, files in prior.items() if path.parent == directory.parent and files]
+    previous = [pair for path, pair in prior.items() if path.parent == directory.parent and pair[0]]
     if not current or not previous:
         raise RuntimeError(f"missing warm objects for the measured profile in {directory.parent}")
-    reused = sum(any(p.name in files and p.samefile(files[p.name]) for files in previous)
+    reused = sum(any(p.name in files and p.samefile(files[p.name]) for files, _ in previous)
                  for p in current)
-    common = sum(any(p.name in files for files in previous) for p in current)
-    return dict(objects=len(current), same_object=reused, common_names=common,
-                bitcode_files=sum(1 for _ in directory.glob("*.bc")))
+    common = sum(any(p.name in files for files, _ in previous) for p in current)
+    stats = dict(objects=len(current), same_object=reused, common_names=common,
+                 bitcode_files=sum(1 for _ in directory.glob("*.bc")))
+    # Without a unique predecessor we cannot attribute changes to one map.
+    new = thin_lto_keys(directory)
+    if new is not None and len(previous) == 1 and previous[0][1] is not None:
+        old = previous[0][1]
+        stats.update(lto_keys=len(new), common_lto_modules=len(old.keys() & new.keys()),
+                     same_lto_key=sum(old.get(name) == key for name, key in new.items()))
+    return stats
 
 
 def diagnostics(out, tree, env, held, *, compiler_trace):

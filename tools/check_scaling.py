@@ -113,6 +113,9 @@ class Scaling(unittest.TestCase):
                 directory.mkdir(parents=True)
                 for name in ("kept.o", "same-bytes.o", "from-other.o"):
                     (directory / name).write_bytes(b"same contents")
+            keys = "thin-lto-past-keys.bin"
+            (old / keys).write_bytes(b"kept A\nfrom-other B\ngone C\n")
+            (other / keys).write_bytes(b"kept A\nfrom-other changed\n")
             prior = scaling.hold_objects(root, env, root)
             self.assertEqual(set(prior), {old, other})
             with self.assertRaises(RuntimeError):
@@ -123,16 +126,30 @@ class Scaling(unittest.TestCase):
             os.link(other / "from-other.o", current / "from-other.o")
             (current / "same-bytes.o").write_bytes(b"same contents")
             (current / "input.bc").write_bytes(b"code")
+            (current / keys).write_bytes(b"kept A\nfrom-other changed\nnew C\n")
             for path in old.iterdir():
                 path.unlink()
             old.rmdir()
             self.assertEqual(scaling.reused_objects(root, env, prior),
-                             dict(objects=3, same_object=1, common_names=3, bitcode_files=1))
+                             dict(objects=3, same_object=1, common_names=3, bitcode_files=1,
+                                  lto_keys=3, common_lto_modules=2, same_lto_key=1))
+            ambiguous = {**prior, inc / "cargo-measured/s-older": prior[old]}
+            self.assertNotIn("same_lto_key", scaling.reused_objects(root, env, ambiguous))
+            (current / keys).unlink()
+            self.assertNotIn("lto_keys", scaling.reused_objects(root, env, prior))
             with self.assertRaisesRegex(RuntimeError, "missing warm objects"):
                 scaling.reused_objects(root, env, {other: prior[other]})
             (inc / "cargo-unrelated/s-extra").mkdir()
             with self.assertRaisesRegex(RuntimeError, "saw 2"):
                 scaling.reused_objects(root, env, prior)
+
+    def test_malformed_lto_keys(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for data in (b"a 1\na 2\n", b"a\n", b"a b c", b" b", b"a ", b"x" * 1048577):
+                (root / "thin-lto-past-keys.bin").write_bytes(data)
+                with self.assertRaises(RuntimeError):
+                    scaling.thin_lto_keys(root)
 
     def test_link_evidence(self):
         def decision(line):
