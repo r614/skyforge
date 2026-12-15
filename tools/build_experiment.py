@@ -42,7 +42,8 @@ def patch(stage, env):
         shutil.copyfile(PATCHES / name, stage / "rustc_incremental/src" / name)
     for name in ("isolation.rs", "groups.rs", "layout.rs"):
         shutil.copyfile(PATCHES / name, stage / "rustc_monomorphize/src" / name)
-    shutil.copyfile(PATCHES / "stage.rs", stage / "rustc_interface/src/stage.rs")
+    for name in ("stage.rs", "cleanup.rs"):
+        shutil.copyfile(PATCHES / name, stage / "rustc_interface/src" / name)
     for name in ("batch.rs", "lowering.rs"):
         shutil.copyfile(PATCHES / name, stage / "driver/src" / name)
 
@@ -85,6 +86,8 @@ def build(stage):
         deps = list(manifest["dependencies"])
         if crate == "rustc_driver_impl":
             deps.extend(["windows", "ctrlc"])
+        if crate == "rustc_interface":
+            deps.append("windows")
         args = []
         for dep in deps:
             args.extend(["--extern", f"{dep}={variants[dep]}" if dep in variants else dep])

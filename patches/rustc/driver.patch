@@ -66,7 +66,17 @@ diff --git a/driver/src/main.rs b/driver/src/main.rs
          if self.trace {
              cpu::report("joined");
              eprintln!(
-@@ -505,6 +524,7 @@
+@@ -402,7 +421,9 @@
+         } else {
+             modules
+         };
++        let pending = rustc_interface::stage::pending(&modules);
+         self.inner.link(sess, modules, info, metadata, outputs);
++        drop(pending);
+         if self.trace {
+             eprintln!(
+                 "skyforge: backend phase_slot={} link_wait_us={} link_us={}",
+@@ -505,6 +526,7 @@
              }
          }
      }

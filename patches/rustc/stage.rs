@@ -9,9 +9,12 @@ use rustc_session::{
     config::{OutFileName, OutputFilenames, OutputType},
 };
 use rustc_structures::CrateType;
+#[path = "cleanup.rs"]
+mod cleanup;
+pub use cleanup::Pending;
 use std::{
     env, fs,
-    os::windows::fs::{MetadataExt, OpenOptionsExt},
+    os::windows::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::Mutex,
     time::SystemTime,
@@ -122,14 +125,7 @@ pub(crate) fn names(
 }
 
 fn regular(path: &Path) -> Option<fs::Metadata> {
-    const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-    let meta = fs::File::options()
-        .read(true)
-        .custom_flags(OPEN_REPARSE_POINT)
-        .open(path)
-        .ok()?
-        .metadata()
-        .ok()?;
+    let meta = cleanup::open(path, 0)?.metadata().ok()?;
     (meta.is_file() && meta.file_attributes() & 0x400 == 0).then_some(meta)
 }
 
@@ -217,6 +213,7 @@ pub fn anchor(
         let alias = outputs.temp_path_for_cgu(OutputType::Object, &name);
         moves.push((path, alias));
     }
+    let planned = moves.len();
     let mut changed = 0;
     for (path, alias) in moves {
         if move_if_vacant(path, &alias) {
@@ -224,8 +221,8 @@ pub fn anchor(
             changed += 1;
         }
     }
-    if env::var_os("SKYFORGE_TRACE").is_some() {
-        eprintln!("skyforge: measurements anchors={changed}");
+    if env::var_os("SKYFORGE_TRACE").is_some() || env::var_os("SKYFORGE_SESSION_TRACE").is_some() {
+        eprintln!("skyforge: measurements anchors={changed} planned={planned}");
     }
 }
 
@@ -265,6 +262,22 @@ pub fn prepare(
     }
     *path = fallback;
     false
+}
+
+/// LINK can raise a fatal compiler diagnostic before rustc's normal
+/// object cleanup. Remember only this invocation's actual linker inputs
+/// in the reserved directory. Never enumerate or remove an old alias.
+pub fn pending(modules: &CompiledModules) -> Pending {
+    let mut inputs = Pending::default();
+    if let Some(stage) = current() {
+        for module in modules.modules.iter().chain(&modules.allocator_module) {
+            let Some(path) = &module.object else { continue };
+            if path.parent() == Some(stage.as_path()) {
+                inputs.track(path);
+            }
+        }
+    }
+    inputs
 }
 
 /// Remove only the empty directory we created. Never remove a peer's files.

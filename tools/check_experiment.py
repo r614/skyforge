@@ -60,6 +60,45 @@ fn main() {
     print("Verified single ownership in 128 simultaneous graph claims")
 
 
+def cleanup_test(root):
+    """A failed LINK may clean up its aliases, never later replacements."""
+    env = benchmark.environment(STABLE)
+    shutil.copyfile(PATCHES / "cleanup.rs", root / "cleanup.rs")
+    (root / "unwind.rs").write_text("""
+#![feature(rustc_private, windows_by_handle)]
+extern crate rustc_driver as _;
+extern crate windows;
+mod cleanup;
+use std::{fs, panic, path::Path};
+fn main() {
+    let alias = Path::new("alias.o");
+    let cache = Path::new("product.o");
+    let other = Path::new("other.o");
+    fs::write(cache, b"object").unwrap();
+    fs::hard_link(cache, alias).unwrap();
+    fs::write(other, b"first").unwrap();
+    panic::set_hook(Box::new(|_| {}));
+    let result = panic::catch_unwind(|| {
+        let mut inputs = cleanup::Pending::default();
+        inputs.track(alias);
+        inputs.track(other);
+        fs::rename(other, "relocated.o").unwrap();
+        fs::write(other, b"second").unwrap();
+        panic!("failed link");
+    });
+    assert!(result.is_err());
+    assert!(!alias.try_exists().unwrap());
+    assert_eq!(fs::read(cache).unwrap(), b"object");
+    assert_eq!(fs::read("relocated.o").unwrap(), b"first");
+    assert_eq!(fs::read(other).unwrap(), b"second");
+}
+""", encoding="utf-8")
+    subprocess.run(["rustc", "--crate-name", "unwind", "unwind.rs", "--edition=2024"],
+                   cwd=root, env=dict(env, RUSTC_BOOTSTRAP="unwind"), check=True)
+    subprocess.run([root / "unwind.exe"], cwd=root, env=env, check=True, timeout=30)
+    print("Verified failed-link cleanup preserves replacement names and other hard links")
+
+
 def check(root):
     env = benchmark.environment(STABLE)
     driver = DEST / "skyforge-rustc.exe"
@@ -502,7 +541,7 @@ def group_test(root):
 
     def compile(value, *, second=1, heavy=False, renamed=False, mode="keep", reused=False, fail=False,
                 helper=None, extra=0, delta=(0, 0, 0), drop_first=False, direct=0, colocated=0,
-                shared=0, published=0, bad_link=False, anchors=None, stage="group"):
+                shared=0, published=0, bad_link=False, anchors=None, stage="group", missing_lib=False):
         names = [f"m{i}" for i in range(count + extra)]
         if drop_first:
             names.pop(0)
@@ -534,6 +573,8 @@ def group_test(root):
         code += '; assert_eq!(result.to_string(), std::env::var("VALUE").unwrap()); }'
         if fail:
             code += 'const BROKEN: u32 = "rejected";'
+        if missing_lib:
+            code += '#[link(name="missing_skyforge_8172")] extern "C" {}'
         src.write_bytes(code.encode())
         expected = value + second - 1 + sum(range(len(tested))) + steps + callers * (5 if helper == "abi" else 3)
         expected += direct * (len(names) - 1)
@@ -552,6 +593,11 @@ def group_test(root):
             if result.returncode == 0 or "missing-linker.exe" not in result.stderr:
                 raise RuntimeError(result.stderr[-1800:])
             return
+        if missing_lib:
+            if (result.returncode == 0 or "missing_skyforge_8172" not in result.stderr
+                    or "stage_reserved=1" not in result.stderr or "anchors=" not in result.stderr):
+                raise RuntimeError(result.stderr[-1800:])
+            return
         if fail:
             if result.returncode != 1 or "mismatched types" not in result.stderr:
                 raise RuntimeError(result.stderr[-1800:])
@@ -560,8 +606,8 @@ def group_test(root):
             raise RuntimeError(result.stderr[-1800:])
         subprocess.run([root / f"groups{suffix}.exe"], cwd=root, env=env, check=True, stdout=subprocess.PIPE)
         if anchors is not None:
-            observed = measurement(result.stderr, "anchors")
-            if observed != (dict(anchors=anchors) if anchors >= 0 else None):
+            observed = measurement(result.stderr, "anchors", "planned")
+            if observed != (dict(anchors=anchors, planned=anchors) if anchors >= 0 else None):
                 raise RuntimeError(f"unexpected link input renames at {value}: {observed}")
         folder, = (p for p in inc.glob("*/s-*") if p.is_dir() and not p.name.endswith("-working"))
         objects = {p.name: hashlib.sha256(p.read_bytes()).digest() for p in folder.glob("*.o")}
@@ -813,6 +859,8 @@ def group_test(root):
         raise RuntimeError("incomplete temporary naming hint did not reset")
     compile(82, **stable, anchors=1, delta=(0, 1, 0))
     compile(83, **stable, anchors=0, extra=1, delta=(1, 0, 0))
+    compile(84, **stable, anchors=1, missing_lib=True)
+    compile(85, **stable, anchors=0, extra=1, delta=(1, 0, 0))
     if list(root.glob("*.--.rcgu.o")) or (root / ".sf-temporaries").exists():
         raise RuntimeError("a staged object or reservation survived linking")
     print("Verified temporary group names, compiler recovery, collision fallback and object cleanup")
@@ -821,6 +869,7 @@ def group_test(root):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(dir=ROOT / "target", prefix="compiler-test-") as tmp:
         claim_test(Path(tmp))
+        cleanup_test(Path(tmp))
         check(Path(tmp))
         object_test(Path(tmp))
         lowering_test(Path(tmp))

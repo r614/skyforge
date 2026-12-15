@@ -1120,6 +1120,14 @@ It checks older inputs against the previous session by file identity.
 The normal reservation and timestamp checks still apply. An occupied
 destination cannot be replaced.
 
+An ordinary linker error can unwind past rustc's temporary cleanup.
+The current driver records file identities for its own reserved link
+inputs and checks them again before removing surviving names on unwind.
+A killed process can still leave a marker that disables staging.
+The compiler checks force a missing native library and then require
+a successful staged rebuild. These recovery checks were added after
+the initial group and delta measurements.
+
 The `delta` variant keeps a separate copy of the original grouping in the
 private session (12,836 bytes for this crate). It renames a temporary
 object only if that group now has a different name. The root modules
