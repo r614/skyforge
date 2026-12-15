@@ -151,6 +151,85 @@ unchanged. After re-priming, each of the 30 test directories contained
 edits. Use the paired controls in each table for comparisons. Free space
 and background activity varied between runs.
 
+## Isolating a function with 64 codegen units
+
+All three modes used **64 units** for this comparison. This release
+profile makes the same local change more expensive for stock rustc.
+It shows what happens when a project already has that setting. The
+[default results](#updated-measurements) remain the reference for projects
+using ordinary incremental release settings.
+
+The [experimental compiler](tuning.md#isolating-one-function-in-a-full-partition)
+gave the edited function a separate unit and kept the total count at
+64. Before each comparison we warmed all three modes using ordinary
+placement. Every link used the compact settings. The first five values
+per row are medians across six edited waves. The two totals sum those
+six waves.
+
+| Worktrees | Mode | Wall, s | Job CPU, s | rustc CPU, s | Link CPU, s | Peak private, GiB | Wall total, s | CPU total, s |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [3](results/windows/tuning/unit64-wide3.jsonl) | Cargo | 11.20 | 102.36 | 96.85 | 3.02 | 3.38 | 67.26 | 614.11 |
+| | sccache | 11.30 | 103.09 | 97.45 | 3.09 | 3.40 | 67.57 | 618.83 |
+| | Skyforge | 4.83 | 15.99 | 11.38 | 3.29 | 3.26 | 29.02 | 95.80 |
+| [5](results/windows/tuning/unit64-wide5.jsonl) | Cargo | 16.57 | 186.12 | 175.23 | 6.47 | 5.54 | 100.25 | 1,121.11 |
+| | sccache | 16.48 | 185.72 | 174.37 | 6.48 | 5.55 | 98.78 | 1,114.45 |
+| | Skyforge | 6.95 | 36.15 | 24.55 | 9.07 | 5.22 | 45.35 | 209.97 |
+| [10](results/windows/tuning/unit64-wide10.jsonl) | Cargo | 26.53 | 395.26 | 367.17 | 15.10 | 11.07 | 159.82 | 2,364.30 |
+| | sccache | 26.74 | 394.65 | 366.10 | 15.34 | 11.11 | 164.91 | 2,367.70 |
+| | Skyforge | 9.02 | 77.22 | 57.73 | 12.56 | 10.23 | 60.75 | 452.00 |
+
+Skyforge finished first in all 18 edited waves. Median speedups were
+**2.32×, 2.38× and 2.94×** over Cargo. The six-wave ratios for total
+compiler CPU were **8.49×, 7.34× and 6.60×**. The session kept its
+chosen placement on all 108 edited compiles. All 324 builds passed their
+value checks, all 108 edited sccache requests were uncacheable and all
+54 final executables passed 187 tests each.
+
+At ten worktrees the opening command took 28.28 s for Cargo, 28.32 s
+for sccache and 34.66 s for Skyforge. The next edit recovered the cost.
+Including entry and all six edits, totals were 188.10, 193.22 and
+95.42 s. The last Skyforge edit took 16.25 s. From 5.38 to 9.54 s
+into that wave the job consumed only 0.38 CPU seconds, with at least
+13.26 GiB of available RAM at the sampled points. The measurements
+show a pause without identifying its cause.
+
+We ran five worktrees first, then three and ten. Before ten, we
+compressed 2,130 inactive files across the thirty targets, as in the
+earlier link experiment. We also compressed inactive entries of the
+private registry cache and used a temporary [sccache size limit](https://github.com/mozilla/sccache/blob/v0.18.0/docs/Local.md)
+on the disposable cache between runs to recover disk space. The timed
+server used its usual settings. The ten-worktree run started each
+wave with at least 4.44 GiB free.
+
+### Choosing a compiler limit with development links
+
+Two further ten-worktree trials kept the existing 64-unit placement
+and used the experimental incremental link and stable temporary names
+in Skyforge. Each trial ran its own unrestricted Cargo control. These
+are medians across four edited waves. Each final image passed all 187
+tests. Each Skyforge image was 27.94 MiB and the ten link databases
+together used about 550 MiB.
+
+| Mode | Wall, s | Job CPU, s | rustc CPU, s | Link CPU, s | Peak private, GiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [Cargo](results/windows/tuning/unit64-link10.jsonl) | 24.10 | 381.95 | 355.28 | 15.98 | 11.13 |
+| Skyforge, default limit | 7.05 | 66.06 | 56.67 | 3.44 | 10.52 |
+| [Cargo](results/windows/tuning/unit64-limit10.jsonl) | 24.12 | 383.10 | 356.38 | 14.68 | 11.17 |
+| Skyforge, five compilers | 9.47 | 53.05 | 44.12 | 2.67 | 5.57 |
+
+The default limit finished **3.42× faster** at the median. Wall time
+totaled 29.27 s against 96.49 s. With five compilers the median speedup
+was **2.55×** and total job CPU fell from 1,532.34 to 212.12 s. One
+14.73 s edit raised the total elapsed time to 43.00 s against 96.52 s.
+All ten worktrees started together under either limit.
+
+Use the 64-unit targets immediately after the ten-worktree study.
+Run `tools/scaling.py run` with `--count 10 --rounds 4 --modes cargo
+session --cpu-profile --timeline --codegen-units 64 --isolate-cgu one
+--incremental-link --stage-objects tag`. Use `--first-edit 7130` and
+then `--first-edit 7140 --jobs 5`. The latter starts with existing link
+databases. The opening commands for both trials are excluded above.
+
 ## Initial measurements
 
 Windows 11, i9-12900K, 24 logical CPUs, 32 GB RAM. Each row gives medians over six edited waves. Wall time ends when all worktrees have linked. CPU is summed across worktrees. Memory is peak sampled private memory. The final column gives the median time to repeat the command with **no further edits**.
@@ -257,7 +336,7 @@ if ($LASTEXITCODE) { throw 'Experimental compiler build failed' }
 python tools/check_experiment.py
 if ($LASTEXITCODE) { throw 'Compiler checks failed' }
 python tools/bench_warm.py cargo --root target/sf-mod --worktrees-root C:\sf-mod --study module --batch 1 --timeline
-python tools/bench_warm.py cargo --root target/sf-fn --worktrees-root C:\sf-fn --study function64 --batch 1 --timeline
+python tools/bench_warm.py cargo --root target/sf-fn --worktrees-root C:\sf-fn --study function64 --batch 1 --timeline --first-edit 7103
 ```
 
 The `module` study uses the default codegen count. It alternates adding
