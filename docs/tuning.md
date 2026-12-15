@@ -366,6 +366,107 @@ cover failed edits, private inline copies, changes to an isolated
 function's signature, deletion, switching back to stock rustc and
 incremental MSVC links with staged object names.
 
+### Three simultaneous worktrees with compact links
+
+For the default incremental profile, [six matched rounds](results/windows/tuning/unit256-matched.jsonl)
+against unrestricted Cargo used the new placement in all 18 compiles.
+Both arms started with their own warm layout. The session already had
+the placement from the preceding trace. All six waves favored Skyforge.
+Including the opening command would add 14.79 s to Cargo and 7.66 s to
+the session. These first commands are particularly sensitive to other
+activity on the machine.
+
+| Default 256 units | Median wall, s | Job CPU, s | rustc CPU, s | Peak private, GiB | Total wall, s | Total CPU, s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Cargo | 6.68 | 19.41 | 13.80 | 3.30 | 39.58 | 116.11 |
+| Skyforge with one function isolated | 5.31 | 17.15 | 12.91 | 3.18 | 31.68 | 103.50 |
+
+This compares the whole session to Cargo. To measure just the placement
+change we ran four edits using the same compiler with the hook
+[disabled](results/windows/tuning/unit256-off.jsonl) and then
+[enabled](results/windows/tuning/unit256-on.jsonl). Median wall time
+went from 5.35 to 5.23 s and job CPU from 18.45 to 17.70 s. Both peaked
+at 3.18 GiB private memory. A 0.12 s gap with overlapping observations
+does not establish a consistent benefit on this profile.
+
+### When one edit triggers a large ThinLTO rebuild
+
+In a [second matched trial](results/windows/tuning/unit64-matched.jsonl)
+all three arms used 64 units for the release profile. The session
+started with a warm ordinary partition and switched during the first
+command. Every arm used a compact link. The first five measurements in
+each row are medians over six edited waves. Totals exclude the first
+command and the unchanged waves.
+
+| 64 units | Wall, s | Job CPU, s | rustc CPU, s | Link CPU, s | Peak private, GiB | Total wall, s | Total job CPU, s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Cargo | 11.71 | 103.89 | 98.42 | 2.78 | 3.36 | 70.86 | 624.55 |
+| sccache | 11.39 | 103.40 | 97.89 | 2.73 | 3.36 | 68.37 | 619.91 |
+| Skyforge with one function isolated | 5.02 | 14.94 | 10.87 | 2.87 | 3.22 | 30.03 | 89.69 |
+
+Skyforge finished first on all six edits. Its median wall time was
+**2.33× faster than Cargo**. The compilers used 65.08 CPU seconds in
+total, down from 591.44. That is a 9.09× ratio for compiler CPU. Total
+job CPU fell 86%. All 18 sccache edit requests were uncacheable. The
+session reported the retained placement on all 18 edits. Each mode
+checked every edit and passed 187 tests per final executable.
+
+| Cumulative elapsed, s | Cargo | sccache | Skyforge |
+| --- | ---: | ---: | ---: |
+| First command on warm targets | 12.27 | 13.80 | 19.83 |
+| Plus one edit | 23.98 | 25.27 | 24.89 |
+| Plus two edits | 35.72 | 36.53 | 30.00 |
+| Plus all six edits | 83.13 | 82.17 | 49.87 |
+
+The session recovered the initial cost by the second edit against
+Cargo. It used 191.00 CPU seconds including the first command versus
+738.73 for Cargo. Source preparation, untimed verification and
+unchanged builds are excluded throughout. Projects already using the
+default 256 units should not switch to 64 on the strength of this
+result. The much larger ratio comes mainly from a slower baseline.
+
+Holding the experimental compiler and session settings fixed isolates
+the cost of the placement itself. We switched
+[back to the ordinary layout](results/windows/tuning/unit64-off.jsonl),
+then [back to one isolated function](results/windows/tuning/unit64-on.jsonl).
+The opening commands took 16.15 and 15.63 s respectively. Over four
+more edits per arm the median fell from 11.13 to 4.67 s. Total job CPU
+fell from 290.69 to 62.45 s and total compiler CPU from 273.94 to 44.48 s.
+Median peak private memory was slightly higher at 3.27 versus 3.25 GiB.
+These two short series ran consecutively, so they do not control for
+changes in background activity as well as the alternating trials.
+
+A [matched diagnostic](results/windows/tuning/unit64-diag.jsonl) checked
+the compiler's previous and new ThinLTO keys in each worktree. All
+18 edited invocations kept all 64 module names. In each of the six
+Cargo builds and six sccache builds, **37** LLVM keys matched and
+**37** native objects kept their previous file identity. With the
+placement active, all six Skyforge compilers recorded **63** matching
+keys and **63** retained objects. The extra rebuilds occurred even
+though the module names were stable. The [LLVM backend](https://github.com/rust-lang/rust/blob/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/compiler/rustc_codegen_llvm/src/back/lto.rs#L503-L526)
+checks the key as well as the compiler's eligibility decision.
+
+To repeat the 64-unit experiment, first [build the experimental compiler](#rebuild-the-compiler-experiment).
+Use a prepared Cargo workspace with three worktrees. Prime the session
+without the placement change to include its startup cost in the first
+measurement. Priming each mode separately is also possible.
+
+```powershell
+$fixture = @('--root', 'target/sf-scale', '--count', '3', '--codegen-units', '64')
+python tools/scaling.py prime @fixture --batch 2 --modes cargo sccache session
+if ($LASTEXITCODE) { throw 'Priming failed' }
+python tools/scaling.py run @fixture --cpu-profile --modes cargo sccache session --rounds 6 --first-edit 6830 --isolate-cgu one
+python tools/scaling.py run @fixture --cpu-profile --modes session --rounds 4 --first-edit 6840 --isolate-cgu control
+python tools/scaling.py run @fixture --cpu-profile --modes session --rounds 4 --first-edit 6850 --isolate-cgu one
+python tools/scaling.py run @fixture --cpu-profile --modes cargo sccache session --rounds 2 --first-edit 6860 --isolate-cgu one --diagnose
+```
+
+For the default profile omit `--codegen-units 64`. The default trial
+used `--modes cargo session` on the first comparison, then the session
+alone on the next two, with edit numbers 6800, 6810 and 6820. To start
+with the same prior placement run two diagnostic rounds first in
+control and one-function mode, with first edits 6780 and 6790.
+
 ## Keeping Cargo warm
 
 The prepared Cargo now discards the default sparse registry's in-memory
