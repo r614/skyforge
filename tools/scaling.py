@@ -19,6 +19,7 @@ from time import perf_counter_ns
 import benchmark
 import compare
 import oss
+import rotating
 from oss import image, verify
 from rustc import STABLE
 from session_bench import CARGO, DRIVER, LAUNCHER, Meter, Session
@@ -517,9 +518,11 @@ def run(args):
     env = environment(args.root, args.host_opt_level, args.codegen_units, args.lto_off)
     info, project, original, trees = load(args.root, env)
     trees = trees[:args.count]
-    if (len(trees) != args.count or args.count < 1 or args.rounds < 1 or args.first_edit < 1
+    if (len(trees) != args.count or not 1 <= args.count <= 32 or args.rounds < 1 or args.first_edit < 1
             or args.first_edit + args.rounds > 65535 or len(set(args.modes)) != len(args.modes)):
         raise ValueError("invalid worktree, round, edit or mode selection")
+    if args.edit_pattern != "single" and info["project"] != "cargo":
+        raise ValueError("the rotating edits require the pinned Cargo fixture")
     if args.timeline and not args.cpu_profile:
         raise ValueError("--timeline requires --cpu-profile")
     if args.cpu_profile:
@@ -554,6 +557,7 @@ def run(args):
         raise ValueError("session options need session mode")
     data = dict(project=info["project"], revision=project.revision, lock_sha256=info["lock_sha256"],
                 modes=args.modes, agents=args.count, rounds=args.rounds, first_edit=args.first_edit,
+                edit_pattern=args.edit_pattern,
                 session_options=options, diagnostics=args.diagnose, host_opt_level=args.host_opt_level,
                 timeline=args.timeline, codegen_units=args.codegen_units, lto_off=args.lto_off,
                 profile="incremental", command=command(project), cpu_profile=args.cpu_profile,
@@ -572,12 +576,17 @@ def run(args):
     oss.emit(**data)
     arms = {}
     results = {}
+    stages = []
 
     def sample(mode, scenario, trial):
         number = args.first_edit + trial
         if scenario != "unchanged":
-            for i, tree in enumerate(trees):
-                edit(tree, project, original, f"{number:04x}{i:02x}")
+            if stages:
+                for stage in stages:
+                    stage(trial)
+            else:
+                for i, tree in enumerate(trees):
+                    edit(tree, project, original, f"{number:04x}{i:02x}")
         full = scenario == "unchanged" and trial == args.rounds
         request = dict(scenario=scenario, trial=trial, edit=number, full=full)
         free = min(shutil.disk_usage(path).free for path in volumes)
@@ -588,6 +597,8 @@ def run(args):
         if not line:
             raise RuntimeError(f"{mode} exited without a result ({proc.wait()})")
         row = json.loads(line)
+        if stages and scenario == "edit":
+            row["edited_sites"] = [rotating.SITES[rotating.site(i, trial)] for i in range(len(trees))]
         row["min_volume_free_bytes_before"] = free
         if "tests_sha256" in row and results.setdefault(full, row["tests_sha256"]) != row["tests_sha256"]:
             raise RuntimeError("different successful tests across modes or trials")
@@ -596,6 +607,11 @@ def run(args):
         oss.emit(**row)
 
     with ExitStack() as scope:
+        if args.edit_pattern != "single":
+            for index, tree in enumerate(trees):
+                stages.append(scope.enter_context(rotating.rotation(
+                    args.root / "base", tree, project, original, index, args.first_edit,
+                    args.edit_pattern)))
         for mode in args.modes:
             cfg = dict(project=info["project"], root=str(args.root), mode=mode,
                        trees=list(map(str, trees)), cpu_profile=args.cpu_profile,
@@ -651,7 +667,10 @@ def summaries(path):
     with path.open(encoding="utf-8-sig") as stream:
         info, *rows = map(json.loads, stream)
     count = info["agents"]
+    pattern = info.get("edit_pattern", "single")
     if (info["rounds"] < 1 or not 1 <= count <= 32 or not info["modes"]
+            or pattern not in ("single", "rotate", "reshape", "extract")
+            or (pattern != "single" and info["project"] != "cargo")
             or len(set(info["modes"])) != len(info["modes"])
             or not set(info["modes"]).issubset(TARGETS)
             or info["command"] != command(oss.PROJECTS[info["project"]])):
@@ -675,6 +694,12 @@ def summaries(path):
                 or row["full"] != (key[1:] == (info["rounds"], "unchanged"))):
             raise ValueError(f"unexpected record in {path}: {key}")
         expected.remove(key)
+        if pattern != "single" and row["scenario"] == "edit":
+            sites = [rotating.SITES[rotating.site(i, row["trial"])] for i in range(count)]
+            if row.get("edited_sites") != sites:
+                raise ValueError(f"incorrect edit sequence in {path}: {key}")
+        elif "edited_sites" in row:
+            raise ValueError(f"unexpected edit sequence in {path}: {key}")
         if info.get("cpu_profile") and info["project"] == "cargo" and edited:
             check_compiler_observations(row, count)
         if row["mode"] == "session" and (len(row.get("session", [])) != count or (
@@ -730,7 +755,7 @@ def summaries(path):
             if "sccache" in group[0]:
                 for key in ("compile_requests", "requests_not_cacheable", "cache_hits"):
                     stats[key] = sum(r["sccache"][key] for r in group)
-            yield dict(agents=count, scenario=case, mode=mode, trials=len(group),
+            yield dict(agents=count, scenario=case, mode=mode, trials=len(group), edit_pattern=pattern,
                        **{k: round(v, 4) for k, v in stats.items()})
 
 
@@ -757,6 +782,8 @@ def main():
     measure.add_argument("--count", type=int, required=True)
     measure.add_argument("--rounds", type=int, default=6)
     measure.add_argument("--first-edit", type=int, default=1)
+    measure.add_argument("--edit-pattern", choices=("single", "rotate", "reshape", "extract"), default="single",
+                         help="edit one function, rotate among three, change branches or extract helpers in Cargo")
     measure.add_argument("--cpu-profile", action="store_true")
     measure.add_argument("--timeline", action="store_true",
                          help="record Job and system counters every 250 ms for diagnosing stalls")

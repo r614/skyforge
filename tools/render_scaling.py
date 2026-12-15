@@ -31,6 +31,7 @@ def compact(path):
         info, *rows = map(json.loads, stream)
     options = info.get("session_options", {})
     if (set(info["modes"]) != set(scaling.TARGETS)
+            or info.get("edit_pattern", "single") != "single"
             or options not in ({}, {"SKYFORGE_MSVC_INCREMENTAL": "force"})
             or info.get("diagnostics") or info.get("host_opt_level") is not None
             or info.get("codegen_units") is not None or info.get("lto_off")):

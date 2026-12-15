@@ -280,6 +280,32 @@ the speed of a future compiler.
 3. Each round changes one branch in `src/util/edit_distance.rs`. The value differs by worktree and round. All modes receive identical source bytes for a given worktree and round. The order rotates. The timer starts after the edits, when one gate releases all waiting threads. It includes Cargo startup for ordinary commands and request dispatch for prepared sessions, compilation, linking, output and completion. A session ends the request at its ready message. Each edited wave is immediately followed by an unchanged wave with no source writes.
 4. Outside timing the harness checks the emitted path, runs a test that compares the compiled value with a private file, and verifies unchanged image hashes. At the end it runs every emitted executable's full selected suite and compares test names and outcomes across modes. A missing compile, unexpected dependency rebuild, lost graph or stale result fails the comparison.
 
+### Changing more than one function over time
+
+The main matrix uses `--edit-pattern single`. For a separate experiment
+on a primed Cargo fixture, use `--edit-pattern rotate --rounds 8` on
+`scaling.py run`. The [fixture](../tools/rotating.py) installs three
+branches during the opening build. Each worktree changes one function
+twice, moves to the next and returns to its first function on round seven.
+The first three worktrees start with edit distance, duration parsing and
+URL normalization respectively. Every mode sees the same sequence and
+each executable must return all three expected answers, including those
+from previous edits.
+
+With `--edit-pattern reshape`, the same edits add and remove conditions
+that also affect a second input per function. Padding keeps downstream
+source offsets fixed. With `--edit-pattern extract` the guarded version
+also moves part of the original implementation into a private helper.
+This changes the item set and moves the following source lines. Each
+worktree changes a single source file on each timed edit.
+
+The checks run both inputs per function after each edited build. These
+experiments restore the primed sources and expected values on normal exit
+and on handled errors. They refuse to overwrite unexpected edits. Use a
+disposable root and start again on a new root if an abrupt kill interrupts
+restoration. The default HTML comparison excludes these variants. See the
+[rotating probes](tuning.md#moving-between-functions) for measurements.
+
 ## Reading the data
 
 The JSONL header records the command, revision, lockfile hash, tool versions, binary hashes, modes and trial range. Each subsequent row describes one wave. The summary uses medians across waves, with nearest-rank p50, p95 and p99 over all individual command durations in a group. These are small samples. Tail estimates can be the maximum observed value. The `total_` fields sum times across waves. The `max_` fields give the slowest wave and highest sampled memory peaks.

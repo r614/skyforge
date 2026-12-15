@@ -467,6 +467,54 @@ alone on the next two, with edit numbers 6800, 6810 and 6820. To start
 with the same prior placement run two diagnostic rounds first in
 control and one-function mode, with first edits 6780 and 6790.
 
+### Moving between functions
+
+How much does the first placement help when work moves elsewhere?
+Three worktrees edited three different functions at a time with the
+[rotating fixture](scaling.md#changing-more-than-one-function-over-time).
+The first worktree changed edit distance twice, duration parsing twice,
+URL normalization twice and edit distance twice. The other worktrees
+started one and two functions later in that same cycle. The test in
+each binary checked the latest results for every function.
+
+Each entry below shows the number of native objects that kept their
+file identities from the preceding build. Each compiler produced 256
+objects. The counts were identical for the [literal changes](results/windows/tuning/rotate256-ctrl.jsonl)
+and the [control-flow changes](results/windows/tuning/shape256-ctrl.jsonl).
+The isolated compiler kept the first function it chose in each worktree.
+It did not move the new target into that slot.
+
+| Placement and rounds | Edit distance | Duration | URL |
+| --- | ---: | ---: | ---: |
+| Ordinary, all eight | 254 | 254 | 252 |
+| First isolation, round 1 | 251 | 251 | 249 |
+| Edited isolated function, rounds 2, 7 and 8 | 255 | 255 | 255 |
+| Edited another function, rounds 3 through 6 | 254 | 254 | 252 |
+
+The [literal isolation probe](results/windows/tuning/rotate256-one.jsonl)
+included a 12.78 s first edit. The [control-flow isolation probe](results/windows/tuning/shape256-one.jsonl)
+took 6.08 s on its first edit. All four traces include compiler pass
+timers and extra accounting. They show no consistent time saving.
+The initial placement has a cost, and the new location does little for
+subsequent edits to other functions.
+
+We also [extracted and restored private helpers](results/windows/tuning/extract256-ctrl.jsonl)
+on seven waves with ordinary placement. The test kept the 256 object
+names and replaced four, six and four native objects respectively.
+Distance changes matched 254 LLVM keys but kept 252 objects. Even
+matching keys do not guarantee that the compiler can reuse the input.
+All 21 edited binaries passed the independent checks, and the seven-round
+sequence ended with the helpers present for the full test suites.
+
+Use `--count 3 --modes session --cpu-profile --diagnose --rounds 8`.
+For `--edit-pattern rotate`, run `--isolate-cgu control` at first edit
+6870 and `--isolate-cgu one` at 6880. For `--edit-pattern reshape`
+repeat with 6890 and 6900. For `--edit-pattern extract` use seven
+rounds and `--isolate-cgu control --first-edit 6910`. Each run installs
+the three-site test during the opening command and verifies the full
+suite only after the last unchanged build. These diagnostic trials are
+separate from the [timed three-way measurements](scaling.md).
+
 ## Keeping Cargo warm
 
 The prepared Cargo now discards the default sparse registry's in-memory

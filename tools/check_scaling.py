@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import patch
 
 import render_scaling
+import rotating
 import scaling
 
 
@@ -18,6 +19,60 @@ BASE = Path(__file__).resolve().parents[1] / "docs/results/windows"
 
 
 class Scaling(unittest.TestCase):
+    def test_rotate_geometry(self):
+        for index in range(3):
+            for reshape in (False, True):
+                last = [f"0040{index:02x}"] * 3
+                mask = 0
+                for trial in range(25):
+                    if trial:
+                        site = ([0, 0, 1, 1, 2, 2][(trial - 1) % 6] + index) % 3
+                        self.assertEqual(rotating.site(index, trial), site)
+                        last[site] = f"{64 + trial:04x}{index:02x}"
+                        if reshape:
+                            mask ^= 1 << site
+                    self.assertEqual(rotating.values(index, 64, trial, reshape), (last, mask))
+
+    def test_rotation_restores_fixture_and_refuses_unrelated_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base, tree = Path(tmp).resolve() / "base", Path(tmp).resolve() / "tree"
+            p = scaling.oss.PROJECTS["cargo"]
+            sources = (p.source, rotating.SPAN, rotating.URL)
+            original = p.needle + "\n"
+            contents = {p.source: (p.replacement.replace("@value", "000000") + "\n").encode(),
+                        rotating.SPAN: b'    let factor = match right {\n        "second" | "seconds" => 1,\n',
+                        rotating.URL: b'        let mut url = url.clone();\n        Ok(CanonicalUrl(url))\n',
+                        p.tests: p.assertion.encode(), "skyforge.expected": b"000000"}
+            for root in (tree, base):
+                (root / "src/util").mkdir(parents=True)
+                for name, data in contents.items():
+                    (root / name).write_bytes(data)
+
+            def state():
+                return {name: (tree / name).read_bytes() for name in contents}
+
+            for pattern in ("rotate", "reshape", "extract"):
+                with rotating.rotation(base, tree, p, original, 0, 10, pattern) as stage:
+                    stage(0)
+                    before = state()
+                    for t in range(1, 9):
+                        stage(t)
+                        after = state()
+                        self.assertEqual([name for name in sources if after[name] != before[name]],
+                                         [sources[rotating.site(0, t)]])
+                        self.assertEqual(all(len(before[n]) == len(after[n]) for n in sources),
+                                         pattern != "extract")
+                        self.assertEqual(after[p.tests], before[p.tests])
+                        stage(t)
+                        self.assertEqual(state(), after)
+                        before = after
+                self.assertEqual(state(), contents)
+            with self.assertRaisesRegex(RuntimeError, "unexpected benchmark edit"):
+                with rotating.rotation(base, tree, p, original, 0, 10, "reshape") as stage:
+                    stage(1)
+                    (tree / rotating.SPAN).write_bytes(b"another edit")
+            self.assertEqual(state(), {**contents, rotating.SPAN: b"another edit"})
+
     def test_graph_writer_telemetry(self):
         self.assertIsNone(scaling.graph_counters("skyforge: measurements admission_us=1"))
         self.assertEqual(scaling.launcher({}), scaling.LAUNCHER)
@@ -221,7 +276,8 @@ class Scaling(unittest.TestCase):
         self.assertIn("Compiler CPU is included in job CPU", report)
         with self.assertRaises(ValueError):
             render_scaling.render([compact, incremental, BASE / "warm-5.jsonl"])
-        for case in ("mixed profile", "unexpected setting", "missing database", "empty database"):
+        for case in ("mixed profile", "unexpected setting", "unexpected edits",
+                     "missing database", "empty database"):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
                 header, *rows = map(json.loads, incremental.read_text("utf-8").splitlines())
                 row = next(r for r in rows if r["mode"] == "session" and r["scenario"] == "edit")
@@ -229,6 +285,12 @@ class Scaling(unittest.TestCase):
                     header["lto_off"] = True
                 elif case == "unexpected setting":
                     header["session_options"]["SKYFORGE_JOBS"] = "1"
+                elif case == "unexpected edits":
+                    header["edit_pattern"] = "reshape"
+                    for sample in rows:
+                        if sample["scenario"] == "edit":
+                            sample["edited_sites"] = [
+                                rotating.SITES[rotating.site(i, sample["trial"])] for i in range(header["agents"])]
                 elif case == "missing database":
                     del row["ilk_bytes"]
                 elif case == "empty database":
@@ -241,7 +303,8 @@ class Scaling(unittest.TestCase):
     def test_rejects_invalid_comparisons(self):
         data = list(map(json.loads, (BASE / "scale-3.jsonl").read_text("utf-8").splitlines()))
         for case in ("missing", "duplicate", "ran tests", "no compile", "bad clock",
-                     "failed tests", "stale", "lost graph", "missing counter"):
+                     "failed tests", "stale", "lost graph", "missing counter", "wrong site",
+                     "unrecorded sites", "missing placements", "wrong placement"):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as temp:
                 rows = copy.deepcopy(data)
                 edit = next(r for r in rows[1:] if r["mode"] == "session" and r["scenario"] == "edit")
@@ -265,6 +328,18 @@ class Scaling(unittest.TestCase):
                     edit["session"][0]["graph_hit"] = 0
                 elif case == "missing counter":
                     del edit["tree_cpu_us"]
+                elif case == "wrong site":
+                    edit["edited_sites"] = ["url"] * 3
+                elif case == "unrecorded sites":
+                    rows[0]["edit_pattern"] = "rotate"
+                elif case == "missing placements":
+                    rows[0]["session_options"]["SKYFORGE_CGU_ISOLATION"] = "one"
+                elif case == "wrong placement":
+                    rows[0]["session_options"]["SKYFORGE_CGU_ISOLATION"] = "control"
+                    for sample in rows[1:]:
+                        if sample["mode"] == "session" and sample["scenario"] != "unchanged":
+                            sample["isolations"] = [None] * 3
+                    edit["isolations"][0] = dict(isolated_cgu=1, retained_cgu=1, inline_copies=3)
                 path = Path(temp) / "samples.jsonl"
                 path.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
                 with self.assertRaises(ValueError):
