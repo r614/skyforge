@@ -6,6 +6,20 @@ pub fn report(phase: &str) {
     if let Some((user, kernel)) = sample() {
         eprintln!("skyforge: measurements user_{phase}_us={user} kernel_{phase}_us={kernel}");
     }
+    #[cfg(windows)]
+    location(phase);
+}
+
+// The logical processor is relative to its processor group. These are
+// point samples of the calling thread, not a measure of CPU residency.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn location(phase: &str) {
+    extern crate windows;
+    use windows::Win32::System::Threading::{GetCurrentProcessorNumber, GetCurrentThreadId};
+    // SAFETY: These calls have no arguments and only query the current thread.
+    let (logical, thread) = unsafe { (GetCurrentProcessorNumber(), GetCurrentThreadId()) };
+    eprintln!("skyforge: measurements logical_{phase}={logical} thread_{phase}={thread}");
 }
 
 #[cfg(windows)]

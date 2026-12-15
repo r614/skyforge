@@ -346,6 +346,13 @@ For a deeper local trace add `--self-profile` to a session run with `--diagnose`
 
 The driver can report user and kernel CPU at the start of compilation, after expansion, analysis, codegen submission and joining, before linking, and at compiler return. The summary reports differences between successive markers, summed over all worktrees per wave. These intervals include concurrent backend work. External linker CPU is separate. Use `--timeline --cpu-profile` for a 250 ms sequence of job and machine counters. See the [tuning report](tuning.md) for the experiments and limitations.
 
+On Windows, new session traces also record the calling thread ID and
+[logical processor number](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getcurrentprocessornumber)
+at each boundary. The number is relative to a processor group. Matching
+thread IDs with different processor numbers on a single-group machine
+show that a thread moved. These point samples cannot establish how
+long a thread spent on each core.
+
 Use `--jobs` and `--link-jobs` to vary Skyforge's admission budgets. The experimental `--frontend-jobs` selects the pinned compiler's frontend thread count for incremental test crates. `--backend-jobs` caps backend threads. On MSVC `--lld-jobs` selects rust-lld while preserving eligibility for the same split test runtime. An explicit project linker takes precedence. These options affect only Skyforge. The settings used for a run appear in the header.
 
 For separate experiments, `--batch-validation 0` and `--batch-validation 1` control simultaneous registry checks. `--incremental-link` requests development-only MSVC incremental linking. Use it together with `--diagnose` in a separate trace to see whether LINK reported an update. A larger file or an ILK database alone cannot confirm an update.
