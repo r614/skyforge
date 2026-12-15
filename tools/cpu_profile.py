@@ -2,19 +2,20 @@
 from collections import Counter
 import ctypes
 from ctypes import wintypes as w
+import ntpath
 import re
 import time
 from weakref import finalize
 
 
-def label(process):
+def label(image, cmdline):
     """Only expose executable names and crate names, never paths or arguments."""
-    exe = process.name().lower().removesuffix(".exe")
+    exe = ntpath.basename(image).lower().removesuffix(".exe")
     if exe.startswith(("build-script-", "build_script_")):
         return "build-script"
     if exe not in ("rustc", "skyforge-rustc"):
         return exe if re.fullmatch("[a-z0-9_-]{1,80}", exe) else "other"
-    args = process.cmdline()[1:]
+    args = cmdline()[1:]
     if "--crate-name" in args:
         name = args[args.index("--crate-name") + 1:][:1]
         if name and re.fullmatch("[A-Za-z0-9_]{1,128}", name[0]):
@@ -62,6 +63,13 @@ class CpuProfile:
         import psutil
         self.psutil = psutil
         api = ctypes.WinDLL("kernel32")
+        self.image = api.QueryFullProcessImageNameW
+        self.image.argtypes = [w.HANDLE, w.DWORD, w.LPWSTR, ctypes.POINTER(w.DWORD)]
+        self.image_buffer = ctypes.create_unicode_buffer(32768)
+        self.thread = api.GetCurrentThread
+        self.thread.restype = w.HANDLE
+        self.priority = api.SetThreadPriority
+        self.priority.argtypes = [w.HANDLE, ctypes.c_int]
         self.times = api.GetProcessTimes
         self.times.argtypes = [w.HANDLE] + [ctypes.POINTER(ctypes.c_uint64)] * 4
         self.io = api.GetProcessIoCounters
@@ -87,6 +95,25 @@ class CpuProfile:
         self.spans = []
         self.start = _filetime()
         self.initial = True
+        self.above_normal = False
+
+    def sampling_thread(self):
+        # An unrestricted wave can occupy hundreds of LLVM threads.
+        # Only the short-lived sampler gets one extra priority level.
+        # Never change the process or any build thread's priority.
+        self.above_normal = bool(self.priority(self.thread(), 1))  # THREAD_PRIORITY_ABOVE_NORMAL
+
+    def _label(self, pid, handle):
+        # Read the image through the same handle used for CPU accounting.
+        # A short-lived linker can exit before psutil opens the PID again.
+        length = w.DWORD(len(self.image_buffer))
+        try:
+            if self.image(handle, 0, self.image_buffer, ctypes.byref(length)):
+                return label(self.image_buffer.value, lambda: self.psutil.Process(pid).cmdline())
+            process = self.psutil.Process(pid)
+            return label(process.name(), process.cmdline)
+        except (self.psutil.Error, OSError, ValueError):
+            return "unknown"
 
     def _read(self, handle):
         start, end, kernel, user = (ctypes.c_uint64() for _ in range(4))
@@ -105,14 +132,10 @@ class CpuProfile:
         start, cpu, _ = sample
         key = pid, start
         if key not in self.records:
-            try:
-                process = self.psutil.Process(pid)
-                name = label(process)
-            except (self.psutil.Error, OSError, ValueError):
-                name = "unknown"
+            name = self._label(pid, handle)
             if name == "link":
                 try:
-                    self.link_parents[key] = process.ppid()
+                    self.link_parents[key] = self.psutil.Process(pid).ppid()
                 except (self.psutil.Error, OSError, ValueError):
                     pass  # Leave ambiguous observations in the top-level count.
             self.records[key] = [name, cpu if self.initial else 0, cpu]

@@ -196,6 +196,8 @@ class Meter:
 
     def sample_loop(self):
         try:
+            if self.profiler is not None:
+                self.profiler.sampling_thread()
             while True:
                 self.record_sample()
                 if self.stop.wait(0.008):
@@ -233,6 +235,7 @@ class Meter:
                                                  + (host.system - self.host_start.system)))
             after["host_idle_us"] = round(1e6 * (host.idle - self.host_start.idle))
             after["observed_cpu_us"] = self.profiler.finish()
+            after["sampler_above_normal"] = self.profiler.above_normal
             after["observed_processes"] = self.profiler.process_counts
             after["observed_io_bytes"] = self.profiler.io_bytes
             after["process_spans_us"] = self.profiler.spans

@@ -1122,9 +1122,19 @@ restoration. The default HTML comparison excludes these variants. See the
 
 ## Reading the data
 
+When `sampler_above_normal` is true, Windows ran just the benchmark's
+sampling thread [one priority level above normal](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-setthreadpriority).
+It exits after each command wave. All builds keep their normal priorities
+and compiler limits. Under high contention a linker could exit while
+the sampler reopened its PID. The sampler now asks for the
+[process image name](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-queryfullprocessimagenamew)
+through the handle it already uses for CPU accounting. It still rejects
+incomplete attribution for this target. Check `max_sample_gap_us`
+before interpreting sampled memory peaks.
+
 The experimental checkpoint writer reports `checkpoint_steps` for
-each edited worktree. Zero selects ordinary publication and steps one
-and two defer it. On a deferred build the diagnostic checks that the
+each edited worktree. Zero selects ordinary publication and positive
+steps below the selected interval defer it. On a deferred build the diagnostic checks that the
 previous baseline remains in place. It leaves `same_object` absent
 because there is no new session to compare. The summary counts
 `deferred_saves`. See [checkpoint policy](tuning.md#saving-a-complete-session-less-often).

@@ -21,6 +21,19 @@ BASE = Path(__file__).resolve().parents[1] / "docs/results/windows"
 
 
 class Scaling(unittest.TestCase):
+    def test_process_label_uses_command_line_only_for_rustc(self):
+        def exited():
+            raise OSError("process already exited")
+
+        self.assertEqual(cpu_profile.label(r"C:\tools\LINK.EXE", exited), "link")
+        self.assertEqual(cpu_profile.label(r"C:\tree\build-script-main.exe", exited), "build-script")
+        self.assertEqual(cpu_profile.label(r"C:\dir\π.exe", exited), "other")
+        self.assertEqual(cpu_profile.label("rustc.exe", lambda: ["rustc", "@file"]), "rustc/@file")
+        self.assertEqual(cpu_profile.label("skyforge-rustc.exe", lambda: ["rustc", "--crate-name", "cargo"]),
+                         "rustc/cargo")
+        with self.assertRaises(OSError):
+            cpu_profile.label("rustc.exe", exited)
+
     def test_rotate_geometry(self):
         for index in range(3):
             for reshape in (False, True):
