@@ -983,6 +983,85 @@ def thin_input_test(root):
     print("Verified compact links with guarded local and explicit ThinLTO bitcode and stock interchange")
 
 
+def candidate_test(root):
+    """Repeat names across module, block, trait and macro scopes, including import lints."""
+    from scaling import TRAIT_FIELDS, check_candidates
+    work = root / "candidates"
+    work.mkdir()
+    inc = work / "cache"
+    src = work / "same.rs"
+    driver = DEST / "skyforge-rustc.exe"
+    base = benchmark.environment(STABLE)
+    code = """
+#![deny(unused_imports)]
+pub struct Item(pub u32);
+pub mod left {
+    pub trait Read { fn value(&self) -> u32; }
+    impl Read for crate::Item { fn value(&self) -> u32 { self.0 + OFFSET } }
+}
+mod bridge { pub use super::left::*; }
+pub mod right {
+    pub trait Read { fn value(&self) -> u32; }
+    impl Read for crate::Item { fn value(&self) -> u32 { self.0 + 20 } }
+}
+macro_rules! twice { ($x:expr) => { $x.value() + $x.value() }; }
+mod a {
+    use super::bridge::*;
+    pub fn run(x: &crate::Item) -> u32 { twice!(x) }
+}
+mod b {
+    use super::right::Read as _;
+    pub fn run(x: &crate::Item) -> u32 { x.value() + x.value() }
+}
+trait Increment {
+    fn value(&self) -> u32 { 1 }
+    fn sum(&self) -> u32 { self.value() + self.value() }
+}
+impl Increment for () {}
+#[test]
+fn actual() {
+    let n = Item(1);
+    let first = { use left::Read; twice!(n) };
+    let second = { use right::Read; twice!(n) };
+    let total = first + second + a::run(&n) + b::run(&n) + ().sum();
+    assert_eq!(total.to_string(), std::env::var("EXPECTED").unwrap());
+}
+"""
+    flags = [src, "--test", "--edition=2021", "-O", f"-Cincremental={inc}"]
+    for i, mode in enumerate((None, "verify", "reuse", "index", "both", "verify", None)):
+        offset = 1 + i
+        src.write_text(code.replace("OFFSET", str(offset)), encoding="utf-8")
+        env = dict(base, EXPECTED=str(4 * (1 + offset) + 4 * 21 + 2))
+        if mode:
+            env.update(SKYFORGE_TRAIT_CANDIDATES=mode, SKYFORGE_TRACE="1")
+        result = subprocess.run([driver if mode else "rustc", *flags], cwd=work,
+                                env=env, capture_output=True, text=True)
+        if result.returncode:
+            raise RuntimeError(result.stderr[-1800:])
+        if mode:
+            visits = measurement(result.stderr, *TRAIT_FIELDS)
+            check_candidates([visits], 1, mode)
+            if mode != "index" and not visits["trait_nonempty"]:
+                raise RuntimeError(f"missing nonempty candidate hits: {visits}")
+            if mode != "reuse" and not visits["trait_indexed"]:
+                raise RuntimeError(f"missing prelude lookups: {visits}")
+        subprocess.run([work / "same.exe"], cwd=work, env=env, check=True, stdout=subprocess.PIPE)
+        if mode in ("reuse", "both"):
+            # Omitting a used import or adding a same-name trait must
+            # still report the same errors as the unmodified compiler.
+            for edit, message in (("use super::left::Read;", "multiple applicable items"),
+                                  ("", "no method named"), ("use std::io::Write;", "unused import")):
+                extra = "use super::right::Read as _;" if edit else ""
+                broken = code.replace("OFFSET", str(offset)).replace(
+                    "use super::right::Read as _;", extra + edit)
+                src.write_text(broken, encoding="utf-8")
+                for compiler in ("rustc", driver):
+                    failed = subprocess.run([compiler, *flags], cwd=work, env=env, capture_output=True, text=True)
+                    if failed.returncode != 1 or message not in failed.stderr:
+                        raise RuntimeError(f"missing {message} diagnostic: {failed.stderr[-1000:]}")
+    print("Verified trait candidate order, scopes, glob imports, lints and failed resolution")
+
+
 def lowering_test(root):
     """Exercise owner dependencies, new definitions and error recovery."""
     driver = DEST / "skyforge-rustc.exe"
@@ -1569,6 +1648,7 @@ def group_test(root):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bitcode", action="store_true", help="verify a driver built with --bitcode")
+    parser.add_argument("--candidates", action="store_true", help="verify the late-resolution experiment")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(dir=ROOT / "target", prefix="compiler-test-") as tmp:
         claim_test(Path(tmp))
@@ -1579,6 +1659,8 @@ if __name__ == "__main__":
         object_test(Path(tmp), bitcode=args.bitcode)
         if args.bitcode:
             thin_input_test(Path(tmp))
+        if args.candidates:
+            candidate_test(Path(tmp))
         lowering_test(Path(tmp))
         partition_test(Path(tmp))
         group_test(Path(tmp))

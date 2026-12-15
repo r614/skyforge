@@ -32,6 +32,12 @@ BITCODE_INPUTS = {
     "rustc_codegen_llvm/src/back/lto.rs": "96fb5dcfc83970f2670cbcc0d9781021799d709e5b65ebb2a450a037f094709b",
     "rustc_fs_util/src/lib.rs": "e16b3ad2da269b017f172688c6357deab3c34caa51e2c74369a9d6035fa85bea",
 }
+RESOLUTION_INPUTS = {
+    "late.rs": "8c1dc36415c6ccd6e52353fd264121e3bad8998f8e25df1a6eb5e57eaf9ab363",
+    "lib.rs": "d1e39b5d5fe11d9c82b7b4f4e5dae3ff6da617c88d98f77fe4496e9b54e1df81",
+    "ident.rs": "9f8e9e2fe6d172a25746b48c60a220d2d90a0f97c510edeaa4073c18985ef40e",
+    "check_unused.rs": "ba30b0c4947fa612bc9437c5cf785fa79eea5b6f28ca3832699d9a11d2393947",
+}
 CRATES = ("rustc_incremental", "rustc_monomorphize", "rustc_ast_lowering", "rustc_interface", "rustc_driver_impl")
 PATCHES = ROOT / "patches/rustc"
 DEST = ROOT / "target/experiment/release"
@@ -48,7 +54,10 @@ def patch(stage, env):
         if b"\r\n" in raw:
             path.write_bytes(raw.replace(b"\r\n", b"\n"))
     isolated = dict(env, GIT_CEILING_DIRECTORIES=str(stage.parent))
-    for name in ("compiler", "partition", "driver", "phases", "views", "gate", "kept", "release", "resolver"):
+    patches = ["compiler", "partition", "driver", "phases", "views", "gate", "kept", "release", "resolver"]
+    if (stage / "rustc_resolve").is_dir():
+        patches.append("candidates")
+    for name in patches:
         data = (PATCHES / f"{name}.patch").read_bytes().replace(b"\r\n", b"\n")
         subprocess.run(["git", "-c", "core.autocrlf=false", "apply", "--no-index", "-"],
                        input=data, check=True, cwd=stage, env=isolated)
@@ -62,7 +71,7 @@ def patch(stage, env):
         shutil.copyfile(PATCHES / name, stage / "driver/src" / name)
 
 
-def build(stage, *, bitcode=False):
+def build(stage, *, bitcode=False, candidates=False):
     env = benchmark.environment(STABLE)
     rustc = Path(benchmark.output(env, "rustup", "which", "--toolchain", STABLE, "rustc"))
     version = benchmark.output(env, rustc, "-vV")
@@ -90,7 +99,14 @@ def build(stage, *, bitcode=False):
         for name, expected in BITCODE_INPUTS.items():
             if hashlib.sha256((compiler / name).read_text("utf-8").encode()).hexdigest() != expected:
                 raise RuntimeError(f"unexpected pre-LTO implementation in {name}")
-    for name in CRATES:
+    crates = list(CRATES)
+    if candidates:
+        for name, expected in RESOLUTION_INPUTS.items():
+            source = compiler / "rustc_resolve/src" / name
+            if hashlib.sha256(source.read_text("utf-8").encode()).hexdigest() != expected:
+                raise RuntimeError(f"unexpected name resolution implementation in {name}")
+        crates.insert(crates.index("rustc_interface"), "rustc_resolve")
+    for name in crates:
         shutil.copytree(compiler / name, stage / name)
     patch(stage, env)
     cfg = dict(env, CFG_RELEASE=STABLE, CFG_VERSION=version.splitlines()[0].removeprefix("rustc "),
@@ -117,7 +133,7 @@ def build(stage, *, bitcode=False):
                         *args], cwd=stage, check=True, env=settings)
 
     variants = {}
-    for crate in CRATES:
+    for crate in crates:
         local = stage / crate
         manifest = tomllib.loads((local / "Cargo.toml").read_text("utf-8"))
         deps = [name.replace("-", "_") for name in manifest["dependencies"]]
@@ -167,6 +183,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bitcode", action="store_true",
                         help="enable the build-time hook for deferred ThinLTO bitcode links")
+    parser.add_argument("--candidates", action="store_true",
+                        help="compile the isolated late-resolution experiment")
     options = parser.parse_args()
     with tempfile.TemporaryDirectory(dir=ROOT / "target", prefix="compiler-") as temp:
-        build(Path(temp), bitcode=options.bitcode)
+        build(Path(temp), bitcode=options.bitcode, candidates=options.candidates)

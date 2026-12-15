@@ -168,7 +168,7 @@ def launcher(options):
     switches = {"SKYFORGE_GRAPH_WRITES", "SKYFORGE_OBJECT_STAGE", "SKYFORGE_BATCH_CGU",
                 "SKYFORGE_PREFETCH_HIR", "SKYFORGE_CGU_ISOLATION", "SKYFORGE_CGU_GROUPS",
                 "SKYFORGE_PHASE_PROFILE", "SKYFORGE_METADATA_VIEW", "SKYFORGE_PHASE_LIMIT",
-                "SKYFORGE_RELEASE_GRAPH", "SKYFORGE_COMPACT_RESOLVER"}
+                "SKYFORGE_RELEASE_GRAPH", "SKYFORGE_COMPACT_RESOLVER", "SKYFORGE_TRAIT_CANDIDATES"}
     if switches.isdisjoint(options):
         return LAUNCHER
     from build_experiment import DEST
@@ -518,6 +518,9 @@ def worker(cfg):
                     usage["resolver_slots"] = [measurement(out, "detached_slots", "indexed_slots")
                                                for out in outputs]
                     check_resolvers(usage["resolver_slots"], len(trees))
+                if "SKYFORGE_TRAIT_CANDIDATES" in cfg["options"] and case != "unchanged":
+                    usage["trait_candidates"] = [measurement(out, *TRAIT_FIELDS) for out in outputs]
+                    check_candidates(usage["trait_candidates"], len(trees), cfg["options"]["SKYFORGE_TRAIT_CANDIDATES"])
                 if "SKYFORGE_PHASE_LIMIT" in cfg["options"] and case != "unchanged":
                     usage["phase_limits"] = [measurement(out, *LIMIT_FIELDS) for out in outputs]
                     check_limits(usage["phase_limits"], usage["durations_us"], cfg["options"]["SKYFORGE_PHASE_LIMIT"])
@@ -574,6 +577,23 @@ def check_resolvers(samples, count):
             or any(type(v) is not int for v in s.values())
             or not 0 <= s["detached_slots"] < s["indexed_slots"] for s in samples):
         raise ValueError("missing or inconsistent AST index measurements")
+
+
+TRAIT_FIELDS = ("trait_queries", "trait_hits", "trait_nonempty", "trait_checked", "trait_indexed", "trait_symbols")
+TRAIT_MODES = ("reuse", "index", "both", "verify")
+
+
+def check_candidates(samples, count, mode):
+    if mode not in TRAIT_MODES or len(samples) != count or any(
+            not isinstance(s, dict) or set(s) != set(TRAIT_FIELDS)
+            or any(type(v) is not int for v in s.values())
+            or not 0 <= s["trait_nonempty"] <= s["trait_hits"] <= s["trait_queries"]
+            or s["trait_checked"] != (s["trait_hits"] if mode == "verify" else 0)
+            or not 0 <= s["trait_symbols"] <= 2048 or s["trait_indexed"] < 0
+            or (mode == "reuse" and (s["trait_symbols"] or s["trait_indexed"]))
+            or (mode == "index" and s["trait_hits"])
+            for s in samples):
+        raise ValueError("invalid trait measurements, build the experiment with --candidates")
 
 
 def metadata_counters(output):
@@ -747,6 +767,8 @@ def run(args):
         options["SKYFORGE_RELEASE_GRAPH"] = "early"
     if args.compact_resolver:
         options["SKYFORGE_COMPACT_RESOLVER"] = "1"
+    if args.trait_candidates:
+        options["SKYFORGE_TRAIT_CANDIDATES"] = args.trait_candidates
     if args.metadata_view:
         options["SKYFORGE_METADATA_VIEW"] = args.metadata_view
     if args.phase_limit:
@@ -1114,6 +1136,12 @@ def summaries(path):
             raise ValueError(f"unexpected AST index measurements in {path}: {key}")
         if compact:
             check_resolvers(row["resolver_slots"], count)
+        candidate_mode = info.get("session_options", {}).get("SKYFORGE_TRAIT_CANDIDATES")
+        candidates = edited and row["mode"] == "session" and candidate_mode is not None
+        if candidates != ("trait_candidates" in row):
+            raise ValueError(f"unexpected trait candidate measurements in {path}: {key}")
+        if candidates:
+            check_candidates(row["trait_candidates"], count, candidate_mode)
         views = edited and row["mode"] == "session" and view_mode is not None
         if views != ("metadata_views" in row):
             raise ValueError(f"unexpected metadata view data in {path}: {key}")
@@ -1177,6 +1205,9 @@ def summaries(path):
                 if "resolver_slots" in group[0]:
                     for field in ("detached_slots", "indexed_slots"):
                         stats[field] = sum(s[field] for r in group for s in r["resolver_slots"])
+                if "trait_candidates" in group[0]:
+                    for field in TRAIT_FIELDS:
+                        stats[field] = sum(s[field] for r in group for s in r["trait_candidates"])
                 if "phase_limits" in group[0]:
                     limits = [sample for r in group for sample in r["phase_limits"]]
                     waits = [s["phase_wait_us"] for s in limits]
@@ -1263,6 +1294,8 @@ def main():
     measure.add_argument("--self-profile", nargs="?", const="alone", choices=("alone", "both"),
                          help="save measureme traces, optionally also collect time-passes events")
     measure.add_argument("--jobs", type=int, help="Skyforge compiler admission budget only")
+    measure.add_argument("--trait-candidates", choices=TRAIT_MODES,
+                         help="reuse trait candidates within a single late-resolution walk")
     measure.add_argument("--phase-profile", action="store_true",
                          help="record isolated compiler memory, CPU and wall clocks at phase boundaries")
     measure.add_argument("--release-graph", action="store_true",

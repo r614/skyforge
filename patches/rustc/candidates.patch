@@ -1,0 +1,205 @@
+diff --git a/rustc_resolve/src/late.rs b/rustc_resolve/src/late.rs
+--- a/rustc_resolve/src/late.rs
++++ b/rustc_resolve/src/late.rs
+@@ -803,8 +803,25 @@
+     current_elision_failures: Vec<(MissingLifetime, Either<NodeId, Range<NodeId>>)>,
+ }
+ 
++// Late resolution visits the expanded crate after imports are finalized.
++// The value-namespace lookup visits type scopes with no derive fallback.
++// The parent module, current trait and hygienic identifier determine
++// that walk. Never keep arena references outside this one visitor.
++type Candidates<'tcx> = &'tcx [rustc_hir::TraitCandidate<'tcx>];
++
++#[derive(Default)]
++struct CandidateCache<'ra, 'tcx> {
++    entries: FxHashMap<(Module<'ra>, Option<Module<'ra>>, IdentKey), Candidates<'tcx>>,
++    reuse: bool,
++    verify: bool,
++    queries: usize,
++    hits: usize,
++    nonempty: usize,
++}
++
+ struct LateResolutionVisitor<'a, 'ast, 'ra, 'tcx> {
+     r: &'a mut Resolver<'ra, 'tcx>,
++    candidates: Option<CandidateCache<'ra, 'tcx>>,
+ 
+     /// The module that represents the current item scope.
+     parent_scope: ParentScope<'ra>,
+@@ -1556,8 +1573,27 @@
+         let graph_root = resolver.graph_root;
+         let parent_scope = ParentScope::module(graph_root, resolver.arenas);
+         let start_rib_kind = RibKind::Module(graph_root);
++        let opts = &resolver.tcx.sess.opts;
++        let candidates = if opts.test && opts.incremental.is_some() {
++            match std::env::var("SKYFORGE_TRAIT_CANDIDATES").as_deref() {
++                Ok(mode @ ("reuse" | "verify" | "index" | "both")) => {
++                    let verify = mode == "verify";
++                    if mode != "reuse" {
++                        resolver.prelude_candidates = Some(Box::new(crate::PreludeCandidates {
++                            verify,
++                            ..Default::default()
++                        }));
++                    }
++                    Some(CandidateCache { reuse: mode != "index", verify, ..Default::default() })
++                }
++                _ => None,
++            }
++        } else {
++            None
++        };
+         LateResolutionVisitor {
+             r: resolver,
++            candidates,
+             parent_scope,
+             ribs: PerNS {
+                 value_ns: vec![Rib::new(start_rib_kind)],
+@@ -5487,12 +5523,44 @@
+     }
+ 
+     fn record_traits_in_scope(&mut self, node_id: NodeId, ident: Ident) {
+-        let traits = self.r.traits_in_scope(
+-            self.current_trait_ref.as_ref().map(|(module, _)| *module),
++        let current = self.current_trait_ref.as_ref().map(|(module, _)| *module);
++        let mut lookup = || self.r.traits_in_scope(
++            current,
+             &self.parent_scope,
+             ident.span,
+             Some((ident.name, ValueNS)),
+         );
++        let traits = if let Some(cache) = &mut self.candidates {
++            let key = (self.parent_scope.module, current, IdentKey::new(ident));
++            cache.queries += 1;
++            if !cache.reuse {
++                lookup()
++            } else if let Some(&saved) = cache.entries.get(&key) {
++                // During this walk the import and glob bookkeeping only
++                // inserts into sets. The first lookup did those inserts.
++                cache.hits += 1;
++                cache.nonempty += usize::from(!saved.is_empty());
++                if cache.verify {
++                    let actual = lookup();
++                    assert_eq!(actual.len(), saved.len());
++                    for (a, b) in actual.iter().zip(saved) {
++                        assert_eq!(a.def_id, b.def_id);
++                        assert_eq!(a.import_ids, b.import_ids);
++                        assert_eq!(a.lint_ambiguous, b.lint_ambiguous);
++                    }
++                }
++                saved
++            } else {
++                let actual = lookup();
++                if cache.entries.len() == 1024 {
++                    cache.entries.clear();
++                }
++                cache.entries.insert(key, actual);
++                actual
++            }
++        } else {
++            lookup()
++        };
+         self.r.current_owner.trait_map.insert(node_id, traits);
+     }
+ 
+@@ -5791,6 +5859,17 @@
+             late_resolution_visitor
+                 .resolve_doc_links(&krate.attrs, MaybeExported::Ok(CRATE_NODE_ID));
+             visit::walk_crate(&mut late_resolution_visitor, krate);
++            let prelude = late_resolution_visitor.r.prelude_candidates.take();
++            if let Some(c) = late_resolution_visitor.candidates.take()
++                && (std::env::var_os("SKYFORGE_TRACE").is_some()
++                    || std::env::var_os("SKYFORGE_SESSION_TRACE").is_some())
++            {
++                let (indexed, names) = prelude.as_ref().map_or((0, 0), |p| (p.lookups, p.names.len()));
++                eprintln!(
++                    "skyforge: measurements trait_queries={} trait_hits={} trait_nonempty={} trait_checked={} trait_indexed={indexed} trait_symbols={names}",
++                    c.queries, c.hits, c.nonempty, if c.verify { c.hits } else { 0 }
++                );
++            }
+             let LateResolutionVisitor { use_injections, diag_metadata, use_items, .. } =
+                 late_resolution_visitor;
+             for (id, span) in diag_metadata.unused_labels.iter() {
+diff --git a/rustc_resolve/src/lib.rs b/rustc_resolve/src/lib.rs
+--- a/rustc_resolve/src/lib.rs
++++ b/rustc_resolve/src/lib.rs
+@@ -1345,6 +1345,17 @@
+     pub has_self: bool,
+ }
+ 
++// Module::ensure_traits fixes the order. Each bit is one visible
++// external prelude trait, using exactly trait_may_have_item's predicate.
++#[derive(Default)]
++struct PreludeCandidates {
++    built: bool,
++    verify: bool,
++    names: FxHashMap<Symbol, u64>,
++    always: u64,
++    lookups: usize,
++}
++
+ /// The main resolver class.
+ ///
+ /// This is the visitor that walks the whole crate.
+@@ -1360,6 +1371,7 @@
+     speculative_flag: SpeculativeFlag,
+ 
+     prelude: Option<Module<'ra>> = None,
++    prelude_candidates: Option<Box<PreludeCandidates>> = None,
+     extern_prelude: FxIndexMap<IdentKey, ExternPreludeEntry<'ra>>,
+ 
+     /// N.B., this is used only for better diagnostics, not name resolution itself.
+@@ -2173,6 +2185,53 @@
+     ) {
+         module.ensure_traits(self);
+         let traits = module.traits.borrow(self);
++        if let Some((name, ValueNS)) = assoc_item
++            && Some(module) == self.prelude
++            && !module.is_local()
++            && let Some(mut index) = self.prelude_candidates.take()
++        {
++            let items = traits.as_ref().unwrap();
++            // Oversized or mixed local/external tables permanently fall
++            // through to the ordinary walk. No lossy candidate pruning.
++            if items.len() <= 64 && !items.iter().any(|(_, _, m, _)| m.is_some_and(|m| m.is_local())) {
++                if !index.built {
++                    'build: for (i, &(_, _, m, _)) in items.iter().enumerate() {
++                        let Some(m) = m else {
++                            index.always |= 1u64 << i;
++                            continue;
++                        };
++                        for (key, _) in self.resolutions(m).iter() {
++                            if key.ns == ValueNS {
++                                *index.names.entry(key.ident.name).or_default() |= 1u64 << i;
++                                if index.names.len() > 2048 {
++                                    break 'build;
++                                }
++                            }
++                        }
++                    }
++                    index.built = true;
++                }
++                if index.names.len() <= 2048 {
++                    let mut mask = index.always | index.names.get(&name).copied().unwrap_or(0);
++                    if index.verify {
++                        for (i, &(_, _, m, _)) in items.iter().enumerate() {
++                            assert_eq!(mask & (1u64 << i) != 0, self.trait_may_have_item(m, assoc_item));
++                        }
++                    }
++                    index.lookups += 1;
++                    self.prelude_candidates = Some(index);
++                    while mask != 0 {
++                        let i = mask.trailing_zeros() as usize;
++                        mask &= mask - 1;
++                        let (trait_name, binding, _, lint_ambiguous) = items[i];
++                        let def_id = binding.res().def_id();
++                        let import_ids = self.find_transitive_imports(&binding.kind, trait_name);
++                        found_traits.push(TraitCandidate { def_id, import_ids, lint_ambiguous });
++                    }
++                    return;
++                }
++            }
++        }
+         for &(trait_name, trait_binding, trait_module, lint_ambiguous) in
+             traits.as_ref().unwrap().iter()
+         {

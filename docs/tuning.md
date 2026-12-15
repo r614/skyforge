@@ -532,6 +532,62 @@ python @base @ten --first-edit 8066 --metadata-view read
 python @base @ten --first-edit 8073 --metadata-view read --compact-resolver --release-graph --phase-limit backend
 ```
 
+### Can rustc reuse the traits in scope?
+
+The optional [resolver patch](../patches/rustc/candidates.patch) tries
+two ways to reduce repeated work during late name resolution. Both
+start after import resolution. Neither keeps syntax or compiler arena
+references across crates or builds.
+
+* `reuse` remembers the ordered candidates for the current module,
+  enclosing trait and hygienic name in the value namespace. It clears
+  the table at 1,024 entries. The first visit records the same set
+  insertions for linting and glob imports as the ordinary walk.
+* `index` maps a method name to a bit mask of visible traits in the
+  external prelude. It preserves declaration order, retains trait
+  aliases and still walks transitive imports. Mixed, local or large
+  tables use the normal walk.
+* `verify` checks each bit against rustc's own predicate and repeats
+  each memoized lookup, including definition IDs, import lists and
+  ambiguity flags. [Nine edited builds](results/windows/tuning/traits256-check3.jsonl)
+  checked 199,215 hits, of which 47,205 were nonempty. More tests
+  exercise distinct block scopes, glob imports, macros, missing and
+  ambiguous methods and unused import diagnostics with stock rustc.
+
+Each row used the same experimental compiler for six waves of ten
+localized edits, with a full checkpoint on the sixth. Expansion is
+median elapsed time from the parsed root to the expansion callback,
+per compiler. Remaining time columns are in seconds. CPU totals
+cover all six edited waves. Peak is median private resident GiB.
+
+| Lookup | Expansion ms | Median wall | Total wall | Job CPU | rustc CPU | Peak |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| [Both](results/windows/tuning/traits256-both10.jsonl) | 2,505 | 6.47 | 40.05 | 387.55 | 336.84 | 5.38 |
+| [Control](results/windows/tuning/traits256-control10.jsonl) | 2,500 | 6.45 | 39.82 | 392.12 | 339.92 | 5.39 |
+| [Index](results/windows/tuning/traits256-index10.jsonl) | 2,484 | 6.39 | 39.64 | 386.00 | 334.12 | 5.41 |
+| [Reuse](results/windows/tuning/traits256-reuse10.jsonl) | 2,514 | 6.37 | 39.64 | 385.28 | 334.78 | 5.39 |
+
+Each compiler found 22,135 hits in 50,536 lookups with memoization.
+Even so, both individual changes finished only 0.18 s sooner over
+all six waves, and the combination took longer. These differences are
+too small to recommend switching the resolver. Neither the regular
+driver nor the default experiment replaces it.
+
+```powershell
+python tools/build_experiment.py --bitcode --candidates
+python tools/check_experiment.py --bitcode --candidates
+$base = 'tools/scaling.py','run','--root','target/sf-scale','--modes','session',
+        '--cpu-profile','--timeline','--phase-profile','--graph-writes','checkpoint',
+        '--incremental-link','--metadata-view','read','--compact-resolver','--release-graph',
+        '--object-batch','retain','--stage-objects','digest','--borrow-bitcode','--checkpoint-interval','6'
+python @base --count 3 --rounds 3 --first-edit 8221 --trait-candidates verify
+$ten = '--count','10','--rounds','6'
+python @base @ten --first-edit 8225 --trait-candidates both
+python @base @ten --first-edit 8232
+python @base @ten --first-edit 8239 --trait-candidates index
+python @base @ten --first-edit 8246 --trait-candidates reuse
+```
+
 ### Can the compiler avoid rewriting unchanged graph bytes?
 
 After seven edited waves, a [block comparison](results/windows/tuning/state-compare.jsonl)

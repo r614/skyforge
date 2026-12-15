@@ -100,6 +100,21 @@ class Scaling(unittest.TestCase):
                     (tree / rotating.SPAN).write_bytes(b"another edit")
             self.assertEqual(state(), {**contents, rotating.SPAN: b"another edit"})
 
+    def test_trait_candidates(self):
+        valid = dict(trait_queries=40, trait_hits=30, trait_nonempty=10, trait_checked=30,
+                     trait_indexed=40, trait_symbols=220)
+        scaling.check_candidates([valid], 1, "verify")
+        scaling.check_candidates([dict(valid, trait_checked=0, trait_indexed=0, trait_symbols=0)], 1, "reuse")
+        scaling.check_candidates([dict(valid, trait_checked=0)], 1, "both")
+        scaling.check_candidates([dict(valid, trait_hits=0, trait_nonempty=0, trait_checked=0)], 1, "index")
+        for samples, mode in (([], "reuse"), ([None], "verify"), ([valid], "reuse"), ([valid], None),
+                              ([dict(valid, trait_hits=8)], "verify"), ([dict(valid, trait_queries=5)], "verify"),
+                              ([dict(valid, trait_checked=0)], "index"), ([dict(valid, trait_symbols=2049)], "verify"),
+                              ([dict(valid, trait_nonempty=-1)], "verify"), ([dict(valid, extra=0)], "verify"),
+                              ([dict(valid, trait_nonempty=True)], "verify")):
+            with self.assertRaises(ValueError):
+                scaling.check_candidates(samples, 1, mode)
+
     def test_pre_lto_input_counts(self):
         row = dict(checkpoint_steps=[0, 1], object_batches=[{}, {}],
                    bitcode_inputs=[dict(borrowed_bitcode=0), dict(borrowed_bitcode=255)])
