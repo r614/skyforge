@@ -392,6 +392,26 @@ class Scaling(unittest.TestCase):
         self.assertEqual(metrics, dict(wall_s=1.25, cpu_s=5, peak_private_gib=2, sample_gap_ms=2.75,
                                        compiler_cpu_s=2.6, linker_cpu_s=0.9, cargo_cpu_s=1.3))
 
+    def test_compiler_phases(self):
+        import phase_costs
+        text = ""
+        for i, mark in enumerate(phase_costs.MARKS):
+            text += (f"skyforge: phase {mark} us={i*4000} user={i*2000} kernel={i*3000} thread=7 "
+                     f"core=2 local_user={i*1000} local_kernel={i*2000} private=2097152 resident=4096 faults={i}\n")
+        p = phase_costs.parse(text)
+        first = next(phase_costs.intervals([dict(compiler_phases=[p, p])]))
+        self.assertEqual(first, dict(start="parsed", end="expanded", compiler_wall_s=0.004,
+                                     cpu_s=0.01, kernel_s=0.006, caller_s=0.006,
+                                     end_private_mib=2, faults=2))
+        p["expanded"]["thread"] += 1
+        self.assertIsNone(next(phase_costs.intervals([dict(compiler_phases=[p])]))["caller_s"])
+        for broken in ("", text + text, text.replace("us=8000 ", "us=1 "),
+                       text.replace("kernel=3000 ", "kernel=-1 "), text.replace("expanded", "report")):
+            with self.assertRaises(ValueError):
+                phase_costs.parse(broken)
+        with self.assertRaises(ValueError):
+            phase_costs.check([p], 2)
+
     def test_process_windows(self):
         row = dict(process_spans_us=[
             ("link", 800000, 900000, 50000), ("rustc/probe", 1, 20, 0),

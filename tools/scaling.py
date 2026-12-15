@@ -156,7 +156,8 @@ def experiment(args):
 
 def launcher(options):
     switches = {"SKYFORGE_GRAPH_WRITES", "SKYFORGE_OBJECT_STAGE", "SKYFORGE_BATCH_CGU",
-                "SKYFORGE_PREFETCH_HIR", "SKYFORGE_CGU_ISOLATION", "SKYFORGE_CGU_GROUPS"}
+                "SKYFORGE_PREFETCH_HIR", "SKYFORGE_CGU_ISOLATION", "SKYFORGE_CGU_GROUPS",
+                "SKYFORGE_PHASE_PROFILE"}
     if switches.isdisjoint(options):
         return LAUNCHER
     from build_experiment import DEST
@@ -482,6 +483,9 @@ def worker(cfg):
                     usage["digest_inputs"] = [measurement(out, "digested", "generated") for out in outputs]
                 if cfg["options"].get("SKYFORGE_OBJECT_STAGE") == "journal" and case != "unchanged":
                     usage["input_history"] = [input_history(out) for out in outputs]
+                if "SKYFORGE_PHASE_PROFILE" in cfg["options"] and case != "unchanged":
+                    import phase_costs
+                    usage["compiler_phases"] = [phase_costs.parse(out) for out in outputs]
                 if "SKYFORGE_PREFETCH_HIR" in cfg["options"] and case != "unchanged":
                     usage["hir_prefetch"] = [measurement(out, "hir_prefetched", "index_us", "prefetch_us")
                                              for out in outputs]
@@ -608,6 +612,8 @@ def run(args):
     if args.batch_validation is not None:
         options["SKYFORGE_BATCH_VALIDATION"] = str(args.batch_validation)
     options.update(experiment(args))
+    if args.phase_profile:
+        options["SKYFORGE_PHASE_PROFILE"] = "1"
     if options and "session" not in args.modes:
         raise ValueError("session options need session mode")
     data = dict(project=info["project"], revision=project.revision, lock_sha256=info["lock_sha256"],
@@ -898,6 +904,13 @@ def summaries(path):
             check_history(row["input_history"], count)
             if any(step and not part for step, part in zip(steps, row["input_history"])):
                 raise ValueError(f"deferred checkpoint without link history in {path}: {key}")
+        profiled = (edited and row["mode"] == "session"
+                    and "SKYFORGE_PHASE_PROFILE" in info.get("session_options", {}))
+        if profiled != ("compiler_phases" in row):
+            raise ValueError(f"unexpected compiler phase data in {path}: {key}")
+        if profiled:
+            import phase_costs
+            phase_costs.check(row["compiler_phases"], count)
         if row["full"]:
             if row["tests_passed"] < 2 or (info["project"] == "cargo" and row["tests_passed"] != 187):
                 raise ValueError("missing final checks")
@@ -1014,6 +1027,8 @@ def main():
     measure.add_argument("--self-profile", nargs="?", const="alone", choices=("alone", "both"),
                          help="save measureme traces, optionally also collect time-passes events")
     measure.add_argument("--jobs", type=int, help="Skyforge compiler admission budget only")
+    measure.add_argument("--phase-profile", action="store_true",
+                         help="record isolated compiler memory, CPU and wall clocks at phase boundaries")
     measure.add_argument("--link-jobs", type=int)
     measure.add_argument("--frontend-jobs", type=int)
     measure.add_argument("--backend-jobs", type=int)

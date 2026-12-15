@@ -87,6 +87,52 @@ expansion was 1,632 ms. The loader measurements cover calls throughout
 compilation. They omit deferred page faults and decoding. Caching open
 files alone has little prospect of eliminating most of the frontend work.
 
+### Separating the calling thread from backend work
+
+The isolated Windows compiler supports `--phase-profile` in
+`tools/scaling.py run`. It records 14 snapshots per test build without
+changing the tracked compiler options. [Process CPU](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getprocesstimes)
+includes background threads. [Calling thread CPU](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getthreadtimes)
+is available when both markers ran on the same thread. Kernel CPU and
+caller CPU are overlapping subsets of process CPU. The external linker
+is accounted for separately in the process tree.
+
+Selected intervals from [six waves of ten edits](results/windows/tuning/phase256-local10.jsonl)
+with checkpoints, fused copies, digest staging and incremental MSVC links
+follow. Wall time and end-of-interval private commitment are medians
+across individual compilers. CPU times are median sums across each wave.
+The markers exclude startup through parsing the root and final process
+teardown. Short CPU intervals have coarse timer resolution.
+
+| Interval | Wall s | CPU s | Kernel s | Caller s | Private MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Parsed root to expansion callback | 2.436 | 23.50 | 4.84 | 23.38 | 800 |
+| Through analysis callback | 1.355 | 13.55 | 1.09 | 13.30 | 968 |
+| Submit code generation | 0.907 | 9.45 | 2.93 | 8.33 | 1,001 |
+| Release compiler context | 0.105 | 2.02 | 1.01 | 0.99 | 461 |
+| Join code generation | 0.940 | 13.39 | 8.71 | 0.05 | 299 |
+| Finalize incremental state | 0.117 | 0.88 | 0.79 | 0.88 | 119 |
+| Wait for link slot | 0.179 | 0.02 | 0.02 | 0.01 | 117 |
+| Prepare link inputs | 0.047 | 0.42 | 0.38 | 0.42 | 117 |
+| Invoke linker and clean up | 0.498 | 1.88 | 1.69 | 1.80 | 85 |
+
+The main thread spends little CPU joining the backend. Work continues
+on other threads. Skipping destruction of the compiler context would
+save little time and leave substantial memory live. At expansion there
+were 1.38 million page faults across ten compilers, including soft faults.
+That count alone says nothing about physical reads. Checkpoint scheduling
+also matters. The four deferred waves spent a median 0.16 CPU seconds
+finishing the compiler context. The two full saves spent 10.86.
+
+Recompute the intervals with
+`python tools/phase_costs.py docs/results/windows/tuning/phase256-local10.jsonl`.
+The other traces cover [three worktrees](results/windows/tuning/phase256-local3.jsonl),
+[every graph write with tag staging](results/windows/tuning/phase256-tag10.jsonl),
+[journal staging](results/windows/tuning/phase256-journal10.jsonl) and
+[five compiler slots for ten requests](results/windows/tuning/phase256-jobs10.jsonl).
+Each header records the first edit and session options. These profiling
+runs measure Skyforge alone.
+
 ### Can the compiler avoid rewriting unchanged graph bytes?
 
 After seven edited waves, a [block comparison](results/windows/tuning/state-compare.jsonl)
