@@ -210,6 +210,58 @@ unchanged. After re-priming, each of the 30 test directories contained
 edits. Use the paired controls in each table for comparisons. Free space
 and background activity varied between runs.
 
+### Combining incremental links with periodic checkpoints
+
+This experiment repeats the single-function change at all three widths.
+The compiler [names restored native objects during the copy](tuning.md#naming-objects-during-the-copy)
+and defers two out of three incremental saves. Skyforge alone uses the
+development linker settings above. Each width starts from ordinary warm
+targets with 256 objects and 256 pre-LTO files, with no custom placement.
+The table uses seconds and the same definitions as the compact-link
+checkpoint study. The p95 covers individual worktree commands.
+
+| Worktrees | Mode | Wall | Job CPU | rustc CPU | Linker CPU | Private GiB | p95 | Wall total |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| [3](results/windows/tuning/fused256-wide3.jsonl) | Cargo | 6.03 | 20.52 | 15.37 | 2.70 | 3.41 | 6.17 | 36.26 |
+| | sccache | 6.06 | 20.34 | 15.40 | 2.52 | 3.42 | 6.10 | 36.24 |
+| | Skyforge | 4.15 | 13.34 | 11.23 | 0.77 | 3.12 | 4.49 | 25.40 |
+| [5](results/windows/tuning/fused256-wide5.jsonl) | Cargo | 7.90 | 40.17 | 30.20 | 5.24 | 5.64 | 7.92 | 47.33 |
+| | sccache | 7.91 | 39.95 | 30.16 | 5.09 | 5.68 | 8.08 | 47.51 |
+| | Skyforge | 5.26 | 27.85 | 23.70 | 1.62 | 5.21 | 5.70 | 32.20 |
+| [10](results/windows/tuning/fused256-wide10.jsonl) | Cargo | 13.72 | 105.08 | 77.51 | 15.62 | 10.95 | 16.17 | 84.43 |
+| | sccache | 13.86 | 104.43 | 76.46 | 15.13 | 11.08 | 22.37 | 90.27 |
+| | Skyforge | 8.15 | 75.58 | 65.14 | 3.44 | 10.13 | 9.08 | 50.02 |
+
+Skyforge finished first in all 18 matched waves. The median speedups
+over Cargo were **1.45×, 1.50× and 1.68×**. Every one of the 324
+edited commands ran the changed compiler unit and passed the independent
+value check. All 54 final programs passed 187 tests each after timing.
+All 108 edited sccache requests were uncacheable. The compiler reported
+254 content-named and two fresh inputs in every Skyforge edit. These
+counts describe staging. The separate diagnostic runs check what
+LLVM and LINK actually reused.
+
+Across six ten-way waves, measured job CPU fell from 631.47 to 482.05 s
+(24%). Of the 149.42 s saved, 71.89 came from the linker, 45.15 from
+rustc and 25.45 from Cargo. The four deferred waves took a median 7.94 s
+versus 9.09 s for the two full saves. Median peak working set fell
+from 7.90 to 7.13 GiB. The open sessions retained 434 MiB of private
+memory between requests. The separate unchanged wave took a median
+0.74 s versus 4.23 s for both controls.
+
+| Worktrees | Cargo, first + six edits | sccache | Skyforge | Speedup vs Cargo |
+|---|---:|---:|---:|---:|
+| 3 | 42.38 | 42.63 | 31.90 | 1.33× |
+| 5 | 55.36 | 55.97 | 41.40 | 1.34× |
+| 10 | 98.82 | 106.19 | 66.71 | 1.48× |
+
+The first command at ten took 16.69 s with Skyforge and 14.40 s with
+Cargo. These totals include that cost. A 10× edited wave would need
+to finish in 1.37 s, allowing at most 32.9 CPU seconds on this machine.
+The compiler alone still consumed a median 65.14. The same-function
+result also depends on keeping the set of freshly generated objects
+stable. Moving between functions can trigger a full link.
+
 ## Adding or removing a module
 
 Extracting code into a new submodule can make rustc rearrange unrelated
@@ -662,7 +714,7 @@ $results = 'docs/results/windows'
 $files = foreach ($n in 3, 5, 10) {
     "$results/warm-$n.jsonl"
     "$results/ilk-$n.jsonl"
-    foreach ($name in 'checkpoint256', 'module256', 'pool256', 'delta256', 'unit64') {
+    foreach ($name in 'checkpoint256', 'fused256', 'module256', 'pool256', 'delta256', 'unit64') {
         "$results/tuning/$name-wide$n.jsonl"
     }
 }

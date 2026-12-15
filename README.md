@@ -151,9 +151,11 @@ test programs separately.
   finished the ten-way edit in 9.60 seconds versus 13.27 for Cargo and
   13.70 for sccache. Across six repeats, it used 15.5% less CPU than
   Cargo. Including the first command brought total wall time to a tie.
-* [Experimental incremental links](docs/scaling.md#experimental-incremental-links)
-  reached 1.67× at ten worktrees. The development setting changes linker
-  optimizations and roughly triples the test image size.
+* [Combining checkpoints with incremental links](docs/scaling.md#combining-incremental-links-with-periodic-checkpoints)
+  took 8.15 seconds at ten worktrees versus 13.72 for Cargo and 13.86
+  for sccache. Total CPU fell 24% over six edits to the same function.
+  Moving between functions can trigger full links. This development
+  setting changes linker optimizations and roughly triples image size.
 * With ten worktrees and [five compiler slots](docs/tuning.md#changing-only-the-temporary-filename),
   the experimental driver and incremental linker used 36% less total CPU
   and halved median peak private memory. Median wall time went from
