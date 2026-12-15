@@ -3,6 +3,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import time
@@ -17,16 +18,16 @@ from scaling import measurement
 METADATA = ("dep-graph.bin", "query-cache.bin")
 
 
-def check(root, wrapper):
+def check(root, wrapper, thin):
     env = benchmark.environment(STABLE)
     compiler = benchmark.output(env, "rustup", "which", "--toolchain", STABLE, "rustc")
     store = root / "store"
-    trees = [root / f"checkout {i}" for i in range(8)]
+    trees = [root / f"checkout {i}" for i in range(10)]
     for tree in trees:
         (tree / "out").mkdir(parents=True)
     env.update(SKYFORGE_TRACE="1", SKYFORGE_INTERNAL_STORE=str(store),
                SKYFORGE_PORT=str(compare.port()), SKYFORGE_IDLE_SECS="2",
-               SKYFORGE_LINK_JOBS="4", SKYFORGE_JOBS="4", SKYFORGE_BORROW_METADATA="1",
+               SKYFORGE_LINK_JOBS="4", SKYFORGE_JOBS="4", SKYFORGE_BORROW_METADATA="thin" if thin else "1",
                SKYFORGE_INTERNAL_ROOTS=os.pathsep.join(map(str, trees)))
 
     # Hold expansion after rustc has selected the previous session.
@@ -52,14 +53,14 @@ pub fn pause(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
                "--extern", f"gate={root / 'gate.dll'}", "-C", "metadata=abc", "-C", "extra-filename=-abc",
                "-C", "opt-level=1", "-C", "incremental=here"]
 
-    def start(i, *, bias=None, broken=False, hold=False, extra=()):
+    def start(i, *, bias=None, broken=False, hold=False, extra=(), **options):
         tree = trees[i]
         n = i if bias is None else bias
         expected = fixture(tree, {i: n}, n, broken)
         with (tree / "main.rs").open("a", encoding="ascii") as src:
             src.write("gate::pause!();\n")
         child = dict(env, SKYFORGE_INTERNAL_SOURCE=str(tree), BIAS=str(n), CARGO_MANIFEST_DIR=str(tree),
-                     EXPECTED=str(expected))
+                     EXPECTED=str(expected), **options)
         child.pop("HOLD", None)
         if hold:
             child["HOLD"] = "1"
@@ -79,6 +80,9 @@ pub fn pause(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
             if not sample or sample["metadata_borrowed_bytes"] != size or published != (
                     None if broken else {"private_checkpoint": 1}):
                 raise RuntimeError(f"invalid temporary borrow: {log[-1200:]}")
+            counts = measurement(log, "seed_copied_bytes", "seed_bitcode_bytes", "seed_bitcode_links")
+            if counts != expected_transfers:
+                raise RuntimeError(f"unexpected transfers: {counts} expected {expected_transfers}")
         if not broken:
             tests = subprocess.check_output([tree / "out/seed-abc.exe", "--exact", "check"],
                                             cwd=tree, env=child, text=True)
@@ -91,6 +95,11 @@ pub fn pause(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     previous = finalized(base)
     size = sum((previous / f).stat().st_size for f in METADATA)
     unit = base.parent
+    bits = list(previous.glob("*.pre-lto.bc"))
+    extra_bytes = sum((previous / f).stat().st_size for f in ("work-products.bin", "thin-lto-past-keys.bin"))
+    bit_bytes = sum(p.stat().st_size for p in bits)
+    expected_transfers = dict(seed_copied_bytes=extra_bytes + (0 if thin else bit_bytes),
+                              seed_bitcode_bytes=bit_bytes if thin else 0, seed_bitcode_links=len(bits) if thin else 0)
 
     def verify(count, orphans=0):
         unchanged(base, original)
@@ -120,7 +129,10 @@ pub fn pause(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
                 continue
             moved.rename(locked)
             raise RuntimeError("a directory could be swapped during a borrow")
-        for name in METADATA:
+        protected = [*METADATA, next(previous.glob("*.o")).name]
+        if thin:
+            protected.append(bits[0].name)
+        for name in protected:
             alias = active / name
             if not alias.samefile(previous / name):
                 raise RuntimeError("missing metadata link")
@@ -129,9 +141,8 @@ pub fn pause(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
                     raise RuntimeError("borrowed metadata was writable")
             except PermissionError:
                 pass
-        bitcode = list(previous.glob("*.pre-lto.bc"))
-        if not bitcode or any(p.samefile(active / p.name) for p in bitcode):
-            raise RuntimeError("shared mutable bitcode")
+        if not bits or any(p.samefile(active / p.name) != thin for p in bits):
+            raise RuntimeError("bitcode sharing did not match the compiler namespace")
 
     # Keep the first reader open while a second compiler invalidates the
     # same previous graph and a third compiler fails a type check.
@@ -147,7 +158,16 @@ pub fn pause(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
         (trees[1] / "release").touch()
         finish(first, "borrowed")
     verify(2)
+    histories = list(unit.glob("tree-*"))
+    if any((".thin-" in p.name) != thin for p in histories):
+        raise RuntimeError("wrong compiler namespace")
+    shared = sum((finalized(p) / f.name).is_file() and f.samefile(finalized(p) / f.name)
+                 for p in histories for f in bits)
+    if bool(shared) != thin:
+        raise RuntimeError("unexpected bitcode identities after publication")
     finish(start(1, bias=11), "private")
+    finish(start(1, bias=12, broken=True), "private", broken=True)
+    finish(start(1, bias=1), "private")
     finish(start(3, bias=12), "borrowed")
     verify(3)
     with (previous / METADATA[0]).open("r+b"):
@@ -172,12 +192,44 @@ pub fn pause(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     verify(6, orphans=1)
     finish(start(6, bias=13), "borrowed")
     verify(7, orphans=1)
-    print("Verified pinned stock metadata, stale inputs, simultaneous readers, failed edits and interruption")
+    with next(previous.glob("*.o")).open("r+b"):
+        finish(start(8), "private")
+    verify(8, orphans=1)
+    if thin:
+        # A successful warm compile under a different policy must use a
+        # separate history, even when the source and target paths agree.
+        finish(start(1, bias=19, SKYFORGE_BORROW_METADATA="0"), "baseline")
+        finish(start(1, bias=20), "private")
+        verify(9, orphans=1)
+    for fault in ("missing-bc", "bad-key", "incomplete-key", "empty-object", "duplicate-key"):
+        damaged = root / fault
+        donor = damaged / unit.name / base.name
+        shutil.copytree(base, donor)
+        folder = finalized(donor)
+        keys = folder / "thin-lto-past-keys.bin"
+        if fault == "missing-bc":
+            next(folder.glob("*.pre-lto.bc")).unlink()
+        elif fault == "bad-key":
+            keys.write_bytes(b"invalid-key-without-a-space\n")
+        elif fault == "incomplete-key":
+            keys.write_bytes(keys.read_bytes().split(b"\n", 1)[1])
+        elif fault == "duplicate-key":
+            keys.write_bytes(keys.read_bytes() * 2)
+        else:
+            next(folder.glob("*.o")).write_bytes(b"")
+        before = snapshot(donor)
+        finish(start(9, SKYFORGE_INTERNAL_STORE=str(damaged)), "private")
+        unchanged(donor, before)
+        if list(donor.parent.glob("*-working")):
+            raise RuntimeError("aborted borrow left a disposable stage")
+    unchanged(base, original)
+    print(f"Verified pinned stock metadata (thin={thin}), damaged inputs, isolation, failures and interruption")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--wrapper", type=Path, default=ROOT / "target/stable/release/cargo-skyforge.exe")
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(dir=ROOT / "target", prefix="metadata-") as tmp:
-        check(Path(tmp).resolve(), args.wrapper.resolve(strict=True))
+    for mode in (False, True):
+        with tempfile.TemporaryDirectory(dir=ROOT / "target", prefix="metadata-") as tmp:
+            check(Path(tmp).resolve(), args.wrapper.resolve(strict=True), mode)

@@ -1296,6 +1296,86 @@ python @stock > target/guard256-stock3.jsonl
 python @stock --wrapper-maps > target/guard256-pinned3.jsonl
 ```
 
+#### Keeping unchanged bitcode without copying it
+
+On audited Windows x64 rustc 1.100.1, setting
+`SKYFORGE_BORROW_METADATA=thin` changes the first-use protocol for
+eligible optimized test executables on local NTFS. It temporarily
+borrows the same two metadata files. It also links each donor bitcode
+file into the disposable previous session and lets rustc retain links
+to unchanged bitcode. It checks the compiler on **every** use and
+keeps these histories in a separate, compiler-specific directory.
+Switching this option off or using an unsupported compiler cannot
+select that directory. There is an extra `rustc -vV` on eligible
+invocations. Ordinary builds and unpinned compilers keep their existing
+behavior.
+
+This depends specifically on how the pinned compiler
+[sets up separate old and new sessions](https://github.com/rust-lang/rust/blob/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/compiler/rustc_incremental/src/persist/fs.rs)
+and [links previous bitcode](https://github.com/rust-lang/rust/blob/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/compiler/rustc_codegen_ssa/src/back/write.rs#L2255-L2283).
+[New codegen](https://github.com/rust-lang/rust/blob/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/compiler/rustc_codegen_ssa/src/back/write.rs#L839-L855)
+writes a different file. Other compiler versions may overwrite bitcode
+in place. The wrapper verifies that each ThinLTO key has a matching
+object and bitcode file, and pins donor objects and borrowed bitcode
+against writes during initialization and compilation. It rejects
+malformed or incomplete inventories before using them. This does not
+detect arbitrary byte corruption. Rustc and a trusted store are still
+required. The failure tests now include missing bitcode, empty objects,
+broken or duplicate keys, held writers, returning to a previous source
+version and switching the option off and on.
+
+With an existing donor, the wrapper copied only `work-products.bin`
+and `thin-lto-past-keys.bin`, **36,660 bytes per checkout**. Each
+consumer temporarily linked 256 bitcode files. Of the 768 bitcode
+files in the three finished sessions, 747 shared file identities with
+the original producer. Both arms shared 609 of 768 native objects.
+Shared native and bitcode content increased from 20.38 to 57.56 MiB.
+These are physical identities measured after publication. They do
+not count rustc query hits or imply any particular CPU saving.
+
+The next table uses four paired edits per arm and the wrapper's
+dependency maps. Columns are median values per three-checkout wave.
+The six-job sequence also measures the next independent edit to each
+history, keeping the same private Cargo target and checking that no
+wrapper initialization ran on this second edit. The warm test starts
+after running the checks on the first executable. Every build includes
+the final link and excludes test execution. All executables passed
+their worktree-specific oracle and all 187 tests.
+
+| Jobs per checkout | Phase | Previous files | Prepare ms | Wall s | Job CPU s | Compiler CPU s | LINK CPU s | Peak private resident GiB | Private resident GiB·s | Writes MiB |
+| ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [4](results/windows/tuning/guard256-pin4jobs3.jsonl) | First | Fork | 330 | 11.67 | 66.55 | 59.66 | 3.20 | 2.11 | 12.69 | 892 |
+| 4 | First | Metadata only | 611 | 10.86 | 68.95 | 61.52 | 3.33 | 2.23 | 11.82 | 480 |
+| [4](results/windows/tuning/guard256-thin4jobs3.jsonl) | First | Fork | 318 | 11.53 | 66.66 | 59.63 | 3.27 | 2.11 | 12.58 | 892 |
+| 4 | First | Metadata and bitcode | 229 | 10.39 | 67.28 | 61.01 | 3.17 | 2.22 | 11.59 | 442 |
+| [6](results/windows/tuning/guard256-thin-warm3.jsonl) | First | Fork | 300 | 11.20 | 75.17 | 68.59 | 3.13 | 2.11 | 12.27 | 892 |
+| 6 | First | Metadata and bitcode | 242 | 10.07 | 77.09 | 70.69 | 3.29 | 2.27 | 11.40 | 442 |
+| 6 | Next | Fork | — | 6.07 | 19.56 | 13.97 | 3.20 | 2.07 | 5.85 | 432 |
+| 6 | Next | Metadata and bitcode | — | 6.02 | 19.49 | 13.87 | 3.20 | 2.07 | 5.80 | 432 |
+
+Avoiding the copies cut first-build logical writes by 451 MiB per
+wave. The first builds finished sooner in all four six-job pairs.
+The preparation interval shrank by about 58 ms, explaining only
+part of the 1.13 s median wall change. CPU and peak resident memory
+**increased** on the first build. The next edit retained all 747
+shared bitcode identities and took about the same time, memory and
+CPU as the ordinary fork. This option stays off by default. These
+are matched comparisons inside Skyforge with warm dependencies.
+The unrestricted Cargo comparisons are [separate](scaling.md).
+
+To reproduce the paired experiment, use a prepared Cargo fixture with
+at least four worktrees. Build the current wrapper and use the same
+`$stock` arguments as above for six jobs. In the first command here
+both the first and second edits have their own Job observations.
+
+```powershell
+python @stock --wrapper-maps --borrow-bitcode --follow-up > target/guard256-thin-warm3.jsonl
+$four = 'tools/bench_seeds.py','--root','target/sf-scale','--count','3','--prime-cache','--pairs','4','--cargo-jobs','4','--first-edit','8820','--stock-wrapper',$wrapper,'--wrapper-maps'
+python @four --borrow-bitcode > target/guard256-thin4jobs3.jsonl
+python @four > target/guard256-pin4jobs3.jsonl
+python tools/bench_seeds.py --summarize target/guard256-thin-warm3.jsonl
+```
+
 ### Opening the previous graph without a private copy
 
 Rust's pinned Windows file mapping for incremental state reserves private

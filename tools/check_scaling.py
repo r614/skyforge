@@ -35,6 +35,31 @@ class Scaling(unittest.TestCase):
                 seeds.check_stock(dict(row, **changes), 1, "borrowed", 12345)
         with self.assertRaises(ValueError):
             seeds.check_stock(row, 1, "fork", 12345)
+        transfers = dict(seed_copied_bytes=42, seed_bitcode_bytes=230, seed_bitcode_links=3)
+        details = dict(row, seed_transfers=[transfers])
+        seeds.check_stock(details, 1, "borrowed", 12345, transfers)
+        for change in ([], [None], [dict(transfers, seed_bitcode_links=4)]):
+            with self.assertRaises(ValueError):
+                seeds.check_stock(dict(row, seed_transfers=change), 1, "borrowed", 12345, transfers)
+        with self.assertRaises(ValueError):
+            seeds.check_stock(details, 1, "borrowed", 12345)
+
+    def test_seed_follow_up_needs_a_warm_private_candidate(self):
+        import bench_seeds as seeds
+        source = BASE / "tuning/guard256-thin-warm3.jsonl"
+        results = list(seeds.summaries(source))
+        self.assertEqual([r["mode"] for r in results], ["fork", "borrowed"])
+        self.assertTrue(all(r["warm_wall_s"] > 0 for r in results))
+        data = [json.loads(line) for line in source.read_bytes().splitlines()]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "incomplete.jsonl"
+            warm = data[1]["follow_up"]
+            for bad in (dict(private_candidates=2), dict(seed_preparations=1), dict(edit=data[1]["edit"]),
+                        dict(donor_unchanged=False), dict(tests_sha256="0" * 64)):
+                data[1]["follow_up"] = dict(warm, **bad)
+                path.write_text("\n".join(map(json.dumps, data)), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    list(seeds.summaries(path))
 
     def test_frontend_tables(self):
         for name, values, invalid in (("bridge", [1, 4, 5, 7, 2, 7], ("streams", "spans")),

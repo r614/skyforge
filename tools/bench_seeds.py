@@ -146,7 +146,10 @@ def check_path(sample):
             raise ValueError("inconsistent ThinLTO audit")
 
 
-def check_stock(row, count, mode, size):
+SEED_FIELDS = ("seed_copied_bytes", "seed_bitcode_bytes", "seed_bitcode_links")
+
+
+def check_stock(row, count, mode, size, transfers=None):
     if (mode not in ("borrowed", "fork") or row.get("graph_reads") != []
             or row.get("selections") != [None] * count
             or type(size) is not int or size <= 0
@@ -158,6 +161,34 @@ def check_stock(row, count, mode, size):
                 or any(type(v) is not int for v in sample.values()) or sample["seed_prepare_us"] <= 0
                 or sample["metadata_borrowed_bytes"] != (size if mode == "borrowed" else 0)):
             raise ValueError("missing or inconsistent metadata borrowing")
+    if transfers is not None:
+        if (not isinstance(transfers, dict) or set(transfers) != set(SEED_FIELDS)
+                or any(type(v) is not int or v < 0 for v in transfers.values())
+                or transfers["seed_copied_bytes"] <= 0
+                or bool(transfers["seed_bitcode_links"]) != bool(transfers["seed_bitcode_bytes"])
+                or row.get("seed_transfers") != [transfers if mode == "borrowed" else None] * count
+                or any(s and any(type(v) is not int for v in s.values()) for s in row["seed_transfers"])):
+            raise ValueError("unexpected stock seed transfers")
+    elif "seed_transfers" in row:
+        raise ValueError("unexpected transfer counts without a checked donor layout")
+
+
+def check_trial(row, count, mode, trial, edit):
+    if ((row["mode"], row["trial"], row["scenario"], row["edit"]) != (mode, trial, "edit", edit)
+            or row["donor_unchanged"] is not True or row["tests_passed"] != 187
+            or not re.fullmatch("[a-f0-9]{64}", row["tests_sha256"])
+            or any(len(row[k]) != count for k in ("events_us", "durations_us", "start_offsets_us"))
+            or any(start < 0 or duration <= 0 or start + duration > row["wall_us"]
+                   for start, duration in zip(row["start_offsets_us"], row["durations_us"]))
+            or any("compile" not in ev or "executable" not in ev or {"run", "harness", "result"} & ev.keys()
+                   for ev in row["events_us"])
+            or not 0 <= row["same_object"] <= row["objects"]
+            or not 0 <= row["same_bitcode"] <= row["bitcode"]):
+        raise ValueError(f"invalid {mode} trial {trial}")
+    scaling.check_compiler_observations(row, count)
+    metrics = scaling.wave_metrics(row)
+    metrics.update({k: row[k] for k in ("same_object", "objects", "same_bitcode", "bitcode")})
+    return metrics
 
 
 def summaries(path):
@@ -194,20 +225,26 @@ def summaries(path):
                                               or info.get("observe") or info.get("lean") or not storage):
         raise ValueError("incompatible compiler setup")
     alternative = "borrowed" if stock else "direct"
+    transfers = info.get("expected_seed_transfers")
+    if (type(info.get("borrow_bitcode", False)) is not bool
+            or transfers is not None and (not stock or not isinstance(transfers, dict))
+            or info.get("borrow_bitcode", False) != bool((transfers or {}).get("seed_bitcode_links"))):
+        raise ValueError("inconsistent seed transfer policy")
     metrics = {"fork": [], alternative: []}
+    follow = info.get("follow_up", False)
+    if type(follow) is not bool or follow and (not stock or first + 2 * pairs > 65535):
+        raise ValueError("invalid follow-up arm")
     tests = set()
     for trial, ((mode, edit), row) in enumerate(zip(design(first, pairs, alternative), rows), 1):
-        if ((row["mode"], row["trial"], row["scenario"], row["edit"]) != (mode, trial, "edit", edit)
-                or row["donor_unchanged"] is not True or row["tests_passed"] != 187
-                or not re.fullmatch("[a-f0-9]{64}", row["tests_sha256"])
-                or any(len(row[k]) != count for k in ("events_us", "durations_us", "start_offsets_us"))
-                or any(start < 0 or duration <= 0 or start + duration > row["wall_us"]
-                       for start, duration in zip(row["start_offsets_us"], row["durations_us"]))
-                or any("compile" not in ev or "executable" not in ev or {"run", "harness", "result"} & ev.keys()
-                       for ev in row["events_us"])
-                or not 0 <= row["same_object"] <= row["objects"]
-                or not 0 <= row["same_bitcode"] <= row["bitcode"]):
-            raise ValueError(f"invalid {mode} trial {trial}")
+        measured = check_trial(row, count, mode, trial, edit)
+        if ("follow_up" in row) != follow:
+            raise ValueError("missing or unexpected follow-up arm")
+        if follow:
+            warm = row["follow_up"]
+            if (warm.get("private_candidates") != count or warm.get("seed_preparations") != 0
+                    or warm["tests_sha256"] != row["tests_sha256"]):
+                raise ValueError("expected a private follow-up build in each checkout")
+            measured["warm"] = check_trial(warm, count, mode, trial, edit + pairs)
         if info.get("lean"):
             check_frontend(row, count)
         if info.get("observe"):
@@ -220,10 +257,11 @@ def summaries(path):
                 if info.get("thin_audit") and "thin" not in observation:
                     raise ValueError("missing ThinLTO handoff")
         tests.add(row["tests_sha256"])
-        scaling.check_compiler_observations(row, count)
-        measured = scaling.wave_metrics(row)
         if stock:
-            check_stock(row, count, mode, info["metadata_bytes"])
+            check_stock(row, count, mode, info["metadata_bytes"], transfers)
+            if transfers is not None and mode == "borrowed":
+                if row["same_bitcode"] > count * transfers["seed_bitcode_links"]:
+                    raise ValueError("more shared bitcode than links")
             measured["prepare_ms"] = median(s["seed_prepare_us"] for s in row["preparation"]) / 1000
         else:
             scaling.check_graph_reads(row["graph_reads"], count, info["graph_read"])
@@ -237,7 +275,6 @@ def summaries(path):
                 raise ValueError(f"inconsistent donor observations at trial {trial}")
             for k in ("shared_native", "native", "private_metadata"):
                 measured[k + "_mib"] = row[k + "_bytes"] / 2**20
-        measured.update({k: row[k] for k in ("same_object", "objects", "same_bitcode", "bitcode")})
         metrics[mode].append(measured)
     if len(tests) != 1:
         raise ValueError("test outcomes differ")
@@ -249,6 +286,8 @@ def summaries(path):
         result["cargo_jobs"] = info.get("cargo_jobs")
         if stock:
             result["prepare_ms"] = median(s["prepare_ms"] for s in samples)
+            if transfers is not None and mode == "borrowed":
+                result.update({k: count * v for k, v in transfers.items()})
         if storage:
             for k in ("shared_native_mib", "native_mib", "private_metadata_mib"):
                 result[k] = median(s[k] for s in samples)
@@ -256,8 +295,12 @@ def summaries(path):
                   "peak_private_gib", "private_ws_gib_seconds", "read_mib", "write_mib", "same_object", "objects",
                   "same_bitcode", "bitcode"):
             result[k] = median(s[k] for s in samples)
+            if follow:
+                result["warm_" + k] = median(s["warm"][k] for s in samples)
         for k in ("wall_s", "cpu_s", "compiler_cpu_s", "linker_cpu_s"):
             result["total_" + k] = sum(s[k] for s in samples)
+            if follow:
+                result["warm_total_" + k] = sum(s["warm"][k] for s in samples)
         yield result
 
 
@@ -286,6 +329,10 @@ def run(args):
     driver = DEST / "skyforge-rustc.exe"
     wrapper = DEST / "cargo-skyforge.exe"
     stock = args.stock_wrapper is not None
+    if args.follow_up and (not stock or args.first_edit + 2 * args.pairs > 65535):
+        raise ValueError("--follow-up needs a stock wrapper and two edit numbers per pair")
+    if args.borrow_bitcode and not stock:
+        raise ValueError("--borrow-bitcode needs a stock wrapper")
     if stock:
         if args.observe or args.lean or args.graph_read != "control":
             raise ValueError("unmodified rustc cannot report compiler experiment counters")
@@ -363,6 +410,14 @@ def run(args):
             raise RuntimeError("unknown producer")
         snapshot = inventory(baseline)
         size = sum(item[1] for p, item in snapshot.items() if p.name in {"dep-graph.bin", "query-cache.bin"})
+        transfers = None
+        if stock:
+            bits = [v[1] for p, v in snapshot.items() if p.name.endswith(".pre-lto.bc")]
+            indexes = sum(v[1] for p, v in snapshot.items()
+                          if p.name in {"thin-lto-past-keys.bin", "work-products.bin"})
+            transfers = dict(seed_copied_bytes=indexes + (0 if args.borrow_bitcode else sum(bits)),
+                             seed_bitcode_bytes=sum(bits) if args.borrow_bitcode else 0,
+                             seed_bitcode_links=len(bits) if args.borrow_bitcode else 0)
         oss.emit(project=info["project"], revision=info["revision"], lock_sha256=info["lock_sha256"],
                  command=command, rustc=benchmark.output(env, "rustc", "-vV"),
                  cargo=benchmark.output(env, "cargo", "-Vv"), platform=platform.platform(),
@@ -372,7 +427,8 @@ def run(args):
                  baseline_files=len(snapshot), observe=args.observe, thin_audit=args.observe,
                  donor_mir=donor_mir, cargo_jobs=args.cargo_jobs,
                  remap_dependencies=args.remap_dependencies or args.wrapper_maps, wrapper_maps=args.wrapper_maps,
-                 stock=stock, metadata_bytes=size,
+                 stock=stock, metadata_bytes=size, follow_up=args.follow_up,
+                 borrow_bitcode=args.borrow_bitcode, expected_seed_transfers=transfers,
                  baseline_bytes=sum(v[1] for v in snapshot.values()))
         meter = Meter(CpuProfile(), timeline=True)
         alternative = "borrowed" if stock else "direct"
@@ -391,6 +447,8 @@ def run(args):
                 child = dict(env, SKYFORGE_INTERNAL_STORE=str(store))
                 child["SKYFORGE_BORROW_METADATA" if stock else "SKYFORGE_DIRECT_SEED"] = (
                     "1" if mode == alternative else "0")
+                if mode == "borrowed" and args.borrow_bitcode:
+                    child["SKYFORGE_BORROW_METADATA"] = "thin"
 
                 def invoke(tree):
                     return oss.timed_test(tree, dict(child, SKYFORGE_INTERNAL_SOURCE=str(tree)), command)
@@ -414,6 +472,7 @@ def run(args):
                 if stock:
                     stats.update(preparation=[scaling.measurement(out, "seed_prepare_us", "metadata_borrowed_bytes")
                                               for out in outputs],
+                                 seed_transfers=[scaling.measurement(out, *SEED_FIELDS) for out in outputs],
                                  private_checkpoints=sum(scaling.measurement(out, "private_checkpoint")
                                                          == {"private_checkpoint": 1} for out in outputs))
                 images = []
@@ -434,19 +493,41 @@ def run(args):
                     selected.append(chosen)
                     images.append(oss.image(tree, target, log))
                 if stock:
-                    check_stock(dict(stats, graph_reads=reads, selections=selected), len(trees), mode, size)
-                with ThreadPoolExecutor(max_workers=len(trees)) as pool:
-                    results = set(pool.map(lambda t, p: oss.verify(t, env, p, full=True), trees, images))
-                if len(results) != 1 or next(iter(results))[0] != 187:
-                    raise RuntimeError("different tests or outcomes")
-                if active.resolve() != active or unit.resolve() != unit or snapshot != inventory(active):
-                    raise RuntimeError("compilation changed the donor")
-                work = shared(unit, len(trees), snapshot, compare_bytes=args.observe)
+                    check_stock(dict(stats, graph_reads=reads, selections=selected), len(trees), mode, size, transfers)
+
+                def confirm(row, programs):
+                    with ThreadPoolExecutor(max_workers=len(trees)) as pool:
+                        results = set(pool.map(lambda t, p: oss.verify(t, env, p, full=True), trees, programs))
+                    if len(results) != 1 or next(iter(results))[0] != 187:
+                        raise RuntimeError("different tests or outcomes")
+                    if active.resolve() != active or unit.resolve() != unit or snapshot != inventory(active):
+                        raise RuntimeError("compilation changed the donor")
+                    row["tests_passed"], row["tests_sha256"] = results.pop()
+                    row.update(donor_unchanged=True, **shared(unit, len(trees), snapshot, compare_bytes=args.observe))
+
+                confirm(stats, images)
+                if args.follow_up:
+                    # Leave every private history, Cargo target and lock in
+                    # place. Give both arms exactly the same second edit.
+                    next_edit = edit + args.pairs
+                    for i, tree in enumerate(trees):
+                        scaling.edit(tree, project, original, f"{next_edit:04x}{i:02x}")
+                    warm, logs = scaling.wave(trees, invoke, meter)
+                    warm.update(mode=mode, trial=trial, scenario="edit", edit=next_edit,
+                                private_candidates=sum(bool(re.search(
+                                    r"^skyforge: candidate .+ source=private(?:\s|$)", log, re.M)) for log in logs),
+                                seed_preparations=sum("seed_prepare_us=" in log for log in logs))
+                    if warm["private_candidates"] != len(trees) or warm["seed_preparations"]:
+                        raise RuntimeError("follow-up unexpectedly initialized a new history")
+                    confirm(warm, [oss.image(tree, target, log) for tree, log in zip(trees, logs)])
+                    check_trial(warm, len(trees), mode, trial, next_edit)
+                    if warm["tests_sha256"] != stats["tests_sha256"]:
+                        raise RuntimeError("changed test set in follow-up")
+                    stats["follow_up"] = warm
                 if baseline.exists() or baseline.parent.resolve() != baseline.parent:
                     raise RuntimeError("producer directory changed")
                 active.rename(baseline)
-                stats["tests_passed"], stats["tests_sha256"] = results.pop()
-                oss.emit(**stats, **work, graph_reads=reads, selections=selected, donor_unchanged=True)
+                oss.emit(**stats, graph_reads=reads, selections=selected)
                 print(f"{trial} {mode} {stats['wall_us'] / 1e6:.3f}s", file=sys.stderr, flush=True)
 
 
@@ -463,6 +544,10 @@ if __name__ == "__main__":
     parser.add_argument("--prime-cache", action="store_true", help="use fixture sccache only for preparation")
     parser.add_argument("--stock-wrapper", type=Path, metavar="EXE",
                         help="compare metadata links with copies using this wrapper and stock rustc")
+    parser.add_argument("--borrow-bitcode", action="store_true",
+                        help="also borrow bitcode in a separate pinned stock-compiler history")
+    parser.add_argument("--follow-up", action="store_true",
+                        help="also measure the next edit independently in every stock private history")
     paths = parser.add_mutually_exclusive_group()
     paths.add_argument("--remap-dependencies", action="store_true",
                        help="apply encoded rustflags in an isolated fixture (changes absolute file!())")

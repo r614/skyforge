@@ -1,12 +1,13 @@
 //! Opt-in, first use only on the audited stock compiler. Its old and new
 //! session directories are distinct. In particular, invalidation unlinks
-//! old names rather than truncating them. Do not extend this to an unknown
-//! compiler, mutable work products or a published private directory.
+//! old names rather than truncating them. Only the versioned private
+//! directory can retain green ThinLTO inputs across compiler sessions.
 use crate::storage::{file_info, local_ntfs, FileId};
 use std::{
+    collections::BTreeMap,
     ffi::{OsStr, OsString},
     fs::{self, File},
-    io,
+    io::{self, Read},
     os::windows::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::Command,
@@ -19,6 +20,50 @@ const DELETE: u32 = 4;
 const BACKUP: u32 = 0x0200_0000;
 const NO_FOLLOW: u32 = 0x0020_0000;
 const REPARSE: u32 = 0x400;
+
+// Do not infer the ThinLocal layout for other codegen modes. Only the
+// ordinary Cargo spelling of the incremental argument is eligible.
+pub(super) fn units(args: &[OsString]) -> Option<usize> {
+    let mut incremental = 0;
+    let mut count = None;
+    let mut optimized = false;
+    let mut separate = false;
+    for arg in args {
+        let a = arg.to_str()?;
+        if a.starts_with('@')
+            || a.starts_with("--codegen")
+            || a.starts_with("-o")
+            || a.starts_with("-C=")
+            || a == "--"
+        {
+            return None;
+        }
+        let cg = if separate {
+            separate = false;
+            a
+        } else if a == "-C" {
+            separate = true;
+            continue;
+        } else if let Some(cg) = a.strip_prefix("-C") {
+            cg
+        } else {
+            continue;
+        };
+        let (name, value) = cg.split_once('=').unwrap_or((cg, ""));
+        if name.contains('_') {
+            return None;
+        }
+        match name {
+            "incremental" => incremental += 1,
+            "opt-level" => optimized = matches!(value, "1" | "2" | "3" | "s" | "z"),
+            "codegen-units" if count.is_none() => count = Some(value.parse::<usize>().ok()?),
+            "codegen-units" | "save-temps" | "lto" | "linker" | "linker-plugin-lto" => return None,
+            _ => {}
+        }
+    }
+    (optimized && !separate && incremental == 1 && count.is_none_or(|n| (2..=4096).contains(&n)))
+        .then_some(count.unwrap_or(0))
+}
 
 pub(super) fn supported(compiler: &OsStr) -> bool {
     if !matches!(
@@ -96,6 +141,70 @@ fn artifact(name: &OsStr) -> bool {
         })
 }
 
+// rustc's work-product list does not include the separate bitcode files.
+// An incomplete set can fail late in codegen, and malformed key lines
+// can panic the LLVM backend. Accept only the audited ThinLocal layout.
+// This is a structural check. The compiler still validates the inputs.
+fn inventory(dir: &Path) -> io::Result<()> {
+    let mut keys = String::new();
+    const MAX: u64 = 1024 * 1024;
+    pin(&dir.join("thin-lto-past-keys.bin"))?
+        .take(MAX + 1)
+        .read_to_string(&mut keys)?;
+    require(keys.len() as u64 <= MAX && keys.ends_with('\n'))?;
+    let mut units = BTreeMap::new();
+    for line in keys.lines() {
+        let (name, key) = line
+            .split_once(' ')
+            .ok_or_else(|| io::Error::other("invalid ThinLTO key"))?;
+        require(
+            digits(name, 25)
+                && key.len() == 40
+                && key.bytes().all(|c| c.is_ascii_hexdigit())
+                && units.len() < 4096
+                && units.insert(name, 0_u8).is_none(),
+        )?;
+    }
+    let mut work = false;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let meta = entry.metadata()?;
+        let name = entry.file_name();
+        require(meta.is_file() && meta.len() > 0 && meta.file_attributes() & REPARSE == 0)?;
+        if METADATA.iter().any(|file| name == *file) || name == "thin-lto-past-keys.bin" {
+            continue;
+        }
+        if name == "work-products.bin" {
+            work = true;
+            continue;
+        }
+        let (stem, ext) = name
+            .to_str()
+            .and_then(|n| n.split_once('.'))
+            .ok_or_else(|| io::Error::other("invalid codegen unit"))?;
+        let flags = units
+            .get_mut(stem)
+            .ok_or_else(|| io::Error::other("unexpected codegen unit"))?;
+        *flags |= match ext {
+            "o" => 1,
+            "pre-lto.bc" => 2,
+            "asm.o" => 4,
+            _ => return Err(io::Error::other("unrecognized work product")),
+        };
+    }
+    require(work && !units.is_empty() && units.values().all(|v| v & 3 == 3))
+}
+
+fn alias(from: &Path, to: &Path, pins: &mut Vec<File>) -> io::Result<(FileId, u64)> {
+    let input = pin(from)?;
+    let (id, size, _) = file_info(&input)?;
+    fs::hard_link(from, to)?;
+    let link = pin(to)?;
+    require(file_info(&link)?.0 == id && id != FileId::default())?;
+    pins.push(input);
+    Ok((id, size))
+}
+
 fn lock_for(name: &str) -> Option<String> {
     let (stem, hash) = name.rsplit_once('-')?;
     let (time, nonce) = stem.strip_prefix("s-")?.split_once('-')?;
@@ -151,6 +260,9 @@ pub(super) struct Borrow {
     previous: (String, String),
     ids: [FileId; 2],
     pub(super) bytes: u64,
+    copied: u64,
+    bitcode: u64,
+    links: usize,
 }
 
 impl Borrow {
@@ -158,7 +270,14 @@ impl Borrow {
         &self.stage.0
     }
 
-    pub(super) fn make(base: &Path, dest: &Path) -> io::Result<Self> {
+    pub(super) fn trace(&self) {
+        eprintln!(
+            "skyforge: measurements seed_copied_bytes={} seed_bitcode_bytes={} seed_bitcode_links={}",
+            self.copied, self.bitcode, self.links
+        );
+    }
+
+    pub(super) fn make(base: &Path, dest: &Path, thin: bool) -> io::Result<Self> {
         // The declaration order releases every deny-delete handle before
         // disposing of a partially populated stage on any error below.
         let stage;
@@ -199,19 +318,18 @@ impl Borrow {
         for (i, file) in METADATA.iter().enumerate() {
             let from = source.join(file);
             let to = target.join(file);
-            let input = pin(&from)?;
-            let (id, size, _) = file_info(&input)?;
-            fs::hard_link(&from, &to)?;
-            let alias = pin(&to)?;
-            require(file_info(&alias)?.0 == id && id != FileId::default())?;
+            let (id, size) = alias(&from, &to, &mut pins)?;
             ids[i] = id;
             bytes = bytes
                 .checked_add(size)
                 .ok_or_else(|| io::Error::other("invalid metadata length"))?;
-            pins.extend([input, alias]);
         }
         require(ids[0] != ids[1])?;
-        for entry in fs::read_dir(&source)? {
+        let mut copied = 0_u64;
+        let mut bitcode = 0_u64;
+        let mut links = 0;
+        for (index, entry) in fs::read_dir(&source)?.enumerate() {
+            require(index < 8192)?;
             let entry = entry?;
             let name = entry.file_name();
             if METADATA.iter().any(|file| name == *file) {
@@ -222,15 +340,28 @@ impl Borrow {
             require(meta.is_file() && meta.file_attributes() & REPARSE == 0)?;
             let destination = target.join(name);
             if destination.extension() == Some(OsStr::new("o")) {
-                fs::hard_link(entry.path(), destination)?;
+                let (id, _) = alias(&entry.path(), &destination, &mut pins)?;
+                require(!ids.contains(&id))?;
+            } else if thin && destination.extension() == Some(OsStr::new("bc")) {
+                // Red CGUs write a new path. Green CGUs can link to
+                // this input. The pinned compiler never writes it.
+                let (id, size) = alias(&entry.path(), &destination, &mut pins)?;
+                require(!ids.contains(&id))?;
+                bitcode = bitcode
+                    .checked_add(size)
+                    .ok_or_else(|| io::Error::other("invalid bitcode size"))?;
+                links += 1;
             } else {
-                // Bitcode can be overwritten in place. A copy must
-                // create a new file, never truncate an existing alias.
+                // Other compilers may overwrite bitcode in place.
                 let mut input = pin(&entry.path())?;
                 let mut output = File::create_new(destination)?;
                 require(io::copy(&mut input, &mut output)? == meta.len())?;
+                copied = copied
+                    .checked_add(meta.len())
+                    .ok_or_else(|| io::Error::other("invalid copy size"))?;
             }
         }
+        inventory(&target)?;
         Ok(Self {
             _pins: pins,
             stage,
@@ -239,6 +370,9 @@ impl Borrow {
             previous,
             ids,
             bytes,
+            copied,
+            bitcode,
+            links,
         })
     }
 
@@ -251,17 +385,7 @@ impl Borrow {
         let fresh = root.join(&name);
         {
             let _fresh = directory(&fresh)?;
-            for item in fs::read_dir(&fresh)? {
-                let item = item?;
-                let meta = item.metadata()?;
-                let name = item.file_name();
-                require(
-                    meta.is_file()
-                        && meta.file_attributes() & REPARSE == 0
-                        && (artifact(&name) || METADATA.iter().any(|k| name == *k)),
-                )?;
-            }
-            require(fresh.join("work-products.bin").is_file())?;
+            inventory(&fresh)?;
             for file in METADATA {
                 let input = pin(&fresh.join(file))?;
                 require(!self.ids.contains(&file_info(&input)?.0))?;
@@ -274,5 +398,41 @@ impl Borrow {
         fs::rename(fresh, out.join(&name))?;
         fs::rename(root.join(&lock), out.join(&lock))?;
         fs::rename(publish, &self.dest)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qualify_one_optimized_incremental_layout() {
+        let parse = |extra: &[&str]| {
+            let args = ["-C", "incremental=here", "-Copt-level=3"]
+                .iter()
+                .chain(extra)
+                .map(OsString::from)
+                .collect::<Vec<_>>();
+            units(&args)
+        };
+        assert_eq!(parse(&[]), Some(0));
+        assert_eq!(parse(&["-Ccodegen-units=32"]), Some(32));
+        assert_eq!(parse(&["-C", "codegen-units=16"]), Some(16));
+        for args in [
+            &["-Ccodegen-units=1"][..],
+            &["-Ccodegen-units=0"],
+            &["-Ccodegen-units=32", "-Ccodegen-units=16"],
+            &["-Copt-level=0"],
+            &["-C", "incremental=elsewhere"],
+            &["-Cincremental=elsewhere"],
+            &["@arguments"],
+            &["--codegen=save-temps"],
+            &["-C", "save_temps"],
+            &["-Clto"],
+            &["-C=linker=custom"],
+            &["-ooutput"],
+        ] {
+            assert_eq!(parse(args), None, "{args:?}");
+        }
     }
 }

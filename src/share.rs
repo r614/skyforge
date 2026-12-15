@@ -446,7 +446,7 @@ impl Plan {
         let baseline = unit.join(format!("base-{:016x}", fingerprint(&repo.roots)));
         #[cfg(windows)]
         if (variable("SKYFORGE_DIRECT_SEED").as_deref() == Some(OsStr::new("1"))
-            || variable("SKYFORGE_BORROW_METADATA").as_deref() == Some(OsStr::new("1")))
+            || variable("SKYFORGE_BORROW_METADATA").is_some())
             && (!seed_path(&dir) || !seed_path(&baseline))
         {
             return Ok(None);
@@ -533,16 +533,23 @@ impl Plan {
     }
 
     #[cfg(windows)]
-    fn borrow_metadata(&mut self, compiler: &OsStr) -> Option<&'static str> {
-        if variable("SKYFORGE_BORROW_METADATA").as_deref() != Some(OsStr::new("1"))
-            || env::var_os("SKYFORGE_SEMANTIC_DIR").is_some()
-            || env::var_os("SKYFORGE_MSVC_INCREMENTAL").is_some()
-            || !self.seed_layout()
-            || !borrow::supported(compiler)
+    fn stock_session(&self, compiler: &OsStr) -> bool {
+        env::var_os("SKYFORGE_SEMANTIC_DIR").is_none()
+            && env::var_os("SKYFORGE_MSVC_INCREMENTAL").is_none()
+            && self.seed_layout()
+            && borrow::supported(compiler)
+    }
+
+    #[cfg(windows)]
+    fn borrow_metadata(&mut self, compiler: &OsStr, thin: bool) -> Option<&'static str> {
+        if !thin
+            && (variable("SKYFORGE_BORROW_METADATA").as_deref() != Some(OsStr::new("1"))
+                || borrow::units(&self.args).is_none()
+                || !self.stock_session(compiler))
         {
             return None;
         }
-        match borrow::Borrow::make(&self.baseline, &self.dir) {
+        match borrow::Borrow::make(&self.baseline, &self.dir, thin) {
             Ok(guard) => {
                 self.dir = guard.path().to_owned();
                 self.borrowed = Some(guard);
@@ -560,7 +567,7 @@ impl Plan {
     }
 
     #[cfg(not(windows))]
-    fn borrow_metadata(&mut self, _: &OsStr) -> Option<&'static str> {
+    fn borrow_metadata(&mut self, _: &OsStr, _: bool) -> Option<&'static str> {
         None
     }
 
@@ -568,6 +575,27 @@ impl Plan {
     // published. The compiler always writes to a private directory.
     pub fn admit(&mut self, compiler: &OsStr) -> Option<OsString> {
         let start = variable("SKYFORGE_TRACE").map(|_| std::time::Instant::now());
+        // Unlike temporary metadata links, green pre-LTO bitcode can
+        // survive publication. Qualify *every* access, including warm
+        // ones, before selecting this compiler-specific private tree.
+        #[cfg(windows)]
+        let thin = if variable("SKYFORGE_BORROW_METADATA").as_deref() == Some(OsStr::new("thin"))
+            && self.stock_session(compiler)
+        {
+            let count = borrow::units(&self.args)?;
+            let path = self
+                .dir
+                .with_extension(format!("thin-20ddd0171-v1-{count}"));
+            if !seed_path(&path) {
+                return None;
+            }
+            self.dir = path;
+            true
+        } else {
+            false
+        };
+        #[cfg(not(windows))]
+        let thin = false;
         let mut seed = None;
         let mut source = "private";
         if !self.dir.is_dir() {
@@ -575,7 +603,7 @@ impl Plan {
                 seed = self.direct_seed(compiler);
                 if seed.is_some() {
                     source = "direct";
-                } else if let Some(choice) = self.borrow_metadata(compiler) {
+                } else if let Some(choice) = self.borrow_metadata(compiler, thin) {
                     source = choice;
                 } else {
                     source = "baseline";
@@ -600,6 +628,9 @@ impl Plan {
                     "skyforge: measurements seed_prepare_us={} metadata_borrowed_bytes={bytes}",
                     start.elapsed().as_micros()
                 );
+                if let Some(borrow) = &self.borrowed {
+                    borrow.trace();
+                }
             }
             #[cfg(not(windows))]
             let _ = start;
