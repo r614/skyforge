@@ -613,6 +613,7 @@ if ($LASTEXITCODE) { throw 'Experimental compiler build failed' }
 python tools/check_experiment.py
 if ($LASTEXITCODE) { throw 'Compiler checks failed' }
 python tools/bench_warm.py cargo --root target/sf-cp --worktrees-root C:\sf-cp --study checkpoint --batch 1 --timeline --first-edit 7520
+python tools/bench_warm.py cargo --root target/sf-ci --worktrees-root C:\sf-ci --study checkpoint --incremental-link --batch 1 --timeline --first-edit 7640
 python tools/bench_warm.py cargo --root target/sf-mod --worktrees-root C:\sf-mod --study module --batch 1 --timeline --first-edit 7200
 python tools/bench_warm.py cargo --root target/sf-pool --worktrees-root C:\sf-pool --study pool --batch 1 --timeline --first-edit 7290
 python tools/bench_warm.py cargo --root target/sf-delta --worktrees-root C:\sf-delta --study delta --batch 1 --timeline --first-edit 7410
@@ -624,6 +625,9 @@ python tools/bench_warm.py cargo --root target/sf-fed --worktrees-root C:\sf-fed
 The `checkpoint` study repeats the original one-function change with
 compact links. It [batches native object copies and defers up to two saves](tuning.md#saving-a-complete-session-less-often)
 of the incremental session. Each edit still produces a new linked image.
+Adding `--incremental-link` to this study also [names restored objects
+during the copy](tuning.md#naming-objects-during-the-copy) and enables
+the development MSVC link for Skyforge only.
 
 The `module` study uses the default codegen count. It alternates adding
 and removing a submodule and tries to keep its code with its caller.
@@ -770,6 +774,12 @@ previous baseline remains in place. It leaves `same_object` absent
 because there is no new session to compare. The summary counts
 `deferred_saves`. See [checkpoint policy](tuning.md#saving-a-complete-session-less-often).
 
+With digest staging, `digest_inputs` counts objects named by their bytes
+and newly generated objects whose timestamps permit a stable temporary
+name. A null entry means the compiler reported no staging decision.
+These counts describe linker inputs. Only LINK's own diagnostic confirms
+whether it updated an existing image.
+
 Recent experimental builds can also record `link_inputs` for group
 and delta staging. A plan with `planned=0` needed no renames. A null
 entry gives no evidence of a plan. Compare `anchors` with `planned`
@@ -831,7 +841,21 @@ Use `--jobs` and `--link-jobs` to vary Skyforge's admission budgets. The experim
 
 For separate experiments, `--batch-validation 0` and `--batch-validation 1` control simultaneous registry checks. `--incremental-link` requests development-only MSVC incremental linking. Use it together with `--diagnose` in a separate trace to see whether LINK reported an update. A larger file or an ILK database alone cannot confirm an update.
 
-On Windows x64, `--graph-writes control|compare|verify`, `--object-batch control|after|overlap` and `--stage-objects [directory|tag]` select the [isolated experimental compiler](tuning.md#rebuild-the-compiler-experiment) for the session. Direct object staging requires `--incremental-link`. The default staging experiment uses a directory. The [tag variant](tuning.md#changing-only-the-temporary-filename) keeps rustc's existing directory. Keep the same layout for priming and measurement unless measuring a switch. Use `control` to measure the same compiler without the corresponding hook.
+On Windows x64, the following options select the
+[isolated experimental compiler](tuning.md#rebuild-the-compiler-experiment)
+for the session. Use `control` to measure the same compiler without the
+corresponding hook.
+
+* `--graph-writes control|compare|verify|checkpoint` selects the save policy.
+* `--object-batch control|after|overlap|fused` selects the copy strategy.
+  The fused strategy requires digest staging.
+* `--stage-objects [directory|tag|group|delta|digest]` requires
+  `--incremental-link`. The default uses a directory. The
+  [tag variant](tuning.md#changing-only-the-temporary-filename) keeps
+  rustc's existing directory. The checkpoint writer requires digest
+  staging whenever incremental linking is enabled.
+
+Keep the same layout for priming and measurement unless measuring a switch.
 
 The optional `--host-opt-level`, `--codegen-units` and `--lto-off` settings change Cargo's release profile for **every** selected mode. Use matching arguments for `prime` and `run`. These settings can change build-script inputs, the generated machine code and the cost of cold builds. The default HTML comparison rejects these runs.
 

@@ -135,6 +135,8 @@ def experiment(args):
             raise ValueError(f"--stage-objects {args.stage_objects} needs a named --cgu-groups layout")
         options["SKYFORGE_OBJECT_STAGE"] = "1" if args.stage_objects == "directory" else args.stage_objects
     if args.object_batch:
+        if args.object_batch == "fused" and args.stage_objects != "digest":
+            raise ValueError("--object-batch fused requires --stage-objects digest")
         options["SKYFORGE_BATCH_CGU"] = args.object_batch
     if args.isolate_cgu:
         options["SKYFORGE_CGU_ISOLATION"] = args.isolate_cgu
@@ -980,7 +982,7 @@ def main():
         phase.add_argument("--stage-objects", nargs="?", const="directory",
                            choices=("directory", "tag", "group", "delta", "digest"),
                            help="reserve stable temporary names in the experimental MSVC driver")
-        phase.add_argument("--object-batch", choices=("control", "after", "overlap"),
+        phase.add_argument("--object-batch", choices=("control", "after", "overlap", "fused"),
                            help="batch copies of post-ThinLTO objects in the experimental driver")
         phase.add_argument("--isolate-cgu", choices=("control", "one"),
                            help="give one changed function a private unit in a full partition")

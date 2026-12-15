@@ -255,6 +255,48 @@ overlap` to `tools/scaling.py run`. Use the listed `--first-edit`,
 `checkpoint`. For the diagnostic use digest and checkpoint with
 `--first-edit 7545 --rounds 3 --diagnose`.
 
+### Naming objects during the copy
+
+`--object-batch fused` computes each name on the LLVM worker copying
+the object. It holds the source against writes or renames while creating
+the temporary hard link or private copy. A worker claims eight objects
+at a time with a single atomic increment. After all workers finish,
+the driver checks the exact paths against the completed modules before
+linking. It hashes any remaining inputs for which it cannot establish
+fresh generation. No digest list survives the compilation.
+
+These follow-up runs used the same compiler, three worktrees and six
+timed edited waves each. The tag controls saved every build and used
+`--object-batch overlap`. Every digest arm deferred 12 of 18 edited
+saves. The two local digest runs used different points in the cycle for
+the opening build. A previously saved checkpoint can survive session
+shutdown.
+
+| Change | Staging | First edit | Median wall | Wall total | Job CPU | rustc CPU | Link CPU | Median peak private, GiB |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| Local | [Digest after copy](results/windows/tuning/fused256-existing3.jsonl) | 7580 | 4.23 | 25.65 | 85.45 | 73.27 | 5.72 | 3.08 |
+| Local | [Digest during copy](results/windows/tuning/fused256-inline3.jsonl) | 7587 | 4.05 | 24.75 | 82.69 | 71.81 | 4.39 | 3.08 |
+| Local | [Tag](results/windows/tuning/fused256-tag3.jsonl) | 7594 | 4.27 | 25.60 | 87.97 | 77.64 | 4.41 | 3.23 |
+| Moving | [Digest during copy](results/windows/tuning/fused256-move3.jsonl) | 7601 | 4.55 | 27.18 | 96.72 | 78.47 | 12.05 | 3.08 |
+| Moving | [Tag](results/windows/tuning/fused256-reset3.jsonl) | 7608 | 4.35 | 26.30 | 93.73 | 82.62 | 4.80 | 3.23 |
+
+On the local edit, the fused variant saved 0.85 s of wall time and
+5.28 s of job CPU over six waves versus tag staging. On moving edits
+it lost 0.88 s and used 2.99 s more CPU. Moving to another function
+can change which objects receive content names. Twelve nested linker
+processes appeared in those digest waves, versus zero with ordinary tag
+staging. The opening wave also changed the fixture and took 19.50 s.
+Keep this tradeoff in mind when choosing a development linker.
+
+Use the commands above with the listed first edits, replacing `overlap`
+with `fused` for naming during the copy. The moving rows also set
+`--edit-pattern reshape`. A separate [trace](results/windows/tuning/fused256-probe3.jsonl)
+at 7615 used `--rounds 5 --diagnose` and the local fused configuration.
+The changed command took 39.33 s on entry. The first edited wave
+reported three full links. The next four reported twelve incremental
+updates. The single complete save during those five waves retained 254
+of 256 objects in every worktree.
+
 ### Keeping a concurrent reader alive
 
 The [1.85 compiler](https://github.com/rust-lang/rust/blob/1.85.0/compiler/rustc_incremental/src/persist/fs.rs)

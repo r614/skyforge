@@ -36,9 +36,10 @@ def bench(args):
         if args.study in ("function64", "feedback64"):
             profile = ["--codegen-units", "64"]
         if args.study == "checkpoint":
+            changes = ["--graph-writes", "checkpoint", "--object-batch",
+                       "fused" if incremental else "overlap"]
             if incremental:
-                raise ValueError("the checkpoint study needs compact links")
-            changes = ["--graph-writes", "checkpoint", "--object-batch", "overlap"]
+                changes.extend(["--stage-objects", "digest"])
             scaling.launcher({"SKYFORGE_GRAPH_WRITES": "checkpoint"})
         elif args.study == "function64":
             changes = ["--isolate-cgu", "one"]

@@ -75,10 +75,12 @@ def compact(path):
     pattern = info.get("edit_pattern", "single")
     units = info.get("codegen_units")
     feedback = options == {"SKYFORGE_CGU_GROUPS": "feedback"}
+    checkpoint = {"SKYFORGE_GRAPH_WRITES": "checkpoint", "SKYFORGE_BATCH_CGU": "overlap"}
+    if incremental:
+        checkpoint.update(SKYFORGE_BATCH_CGU="fused", SKYFORGE_OBJECT_STAGE="digest")
     if pattern == "single" and units is None and not options:
         study = "local"
-    elif (info["project"] == "cargo" and pattern == "single" and units is None and not incremental
-          and options == {"SKYFORGE_GRAPH_WRITES": "checkpoint", "SKYFORGE_BATCH_CGU": "overlap"}):
+    elif info["project"] == "cargo" and pattern == "single" and units is None and options == checkpoint:
         study = "checkpoint"
     elif (info["project"] == "cargo" and pattern == "module" and units is None
           and incremental == "force"
@@ -628,6 +630,11 @@ function draw(){
   const counts=rows.filter(r=>r.mode==="session").map(r=>r.agents+" worktrees, "+
    r.deferred_saves+" of "+(r.agents*r.trials)+" compiles");
   $("note").textContent+=" Skyforge deferred saving incremental state ("+counts.join(" · ")+").";
+  if(kind==="incremental"){
+   const inputs=rows.filter(r=>r.mode==="session").reduce((n,r)=>n+r.digested_objects,0);
+   $("note").textContent+=" Across the displayed waves, "+inputs.toLocaleString("en-US")+
+    " temporary inputs received names based on their contents. LINK chooses when to do a full link.";
+  }
  }
  $("chart").replaceChildren(); for (const body of [...$("latency").tBodies])body.remove();
  for (const n of widths){

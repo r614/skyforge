@@ -19,6 +19,7 @@ use rustc_codegen_ssa::{
 };
 use rustc_data_structures::profiling::SelfProfilerRef;
 use rustc_errors::DiagCtxtHandle;
+use rustc_interface::stage;
 use rustc_middle::{
     dep_graph::{WorkProduct, WorkProductId, WorkProductMap},
     ty::TyCtxt,
@@ -62,9 +63,32 @@ struct Plan {
     done: AtomicUsize,
     started: Instant,
     error: OnceLock<io::Error>,
+    fresh: std::collections::BTreeSet<String>,
+    direct: Option<Vec<OnceLock<PathBuf>>>,
 }
 
 impl Plan {
+    fn materialize(&self, index: usize, wp: &WorkProduct) -> io::Result<()> {
+        let name = &wp.saved_files["o"];
+        let source = self.old.join(name);
+        if let Some(slots) = &self.direct {
+            let (guard, digest) = stage::digest_name(&source, &wp.cgu_name)?;
+            let dest = self.outputs.temp_path_for_cgu(OutputType::Object, &digest);
+            copy(&source, &dest)?;
+            drop(guard);
+            slots[index].set(dest).expect("duplicated copy job");
+        } else {
+            let dest = self
+                .outputs
+                .temp_path_for_cgu(OutputType::Object, &wp.cgu_name);
+            copy(&source, &dest)?;
+        }
+        if let Some(store) = &self.store {
+            copy(&source, &store.join(name))?;
+        }
+        Ok(())
+    }
+
     // Reserve disjoint chunks without locking or creating any new threads.
     // Only the first IO error is needed to fail the entire compilation.
     fn run(&self) {
@@ -74,16 +98,8 @@ impl Plan {
                 return;
             }
             let slice = &self.jobs[start..self.jobs.len().min(start + CHUNK)];
-            for wp in slice {
-                let name = &wp.saved_files["o"];
-                let source = self.old.join(name);
-                let dest = self
-                    .outputs
-                    .temp_path_for_cgu(OutputType::Object, &wp.cgu_name);
-                if let Err(e) = copy(&source, &dest).and_then(|_| match &self.store {
-                    Some(store) => copy(&source, &store.join(name)),
-                    None => Ok(()),
-                }) {
+            for (offset, wp) in slice.iter().enumerate() {
+                if let Err(e) = self.materialize(start + offset, wp) {
                     let _ = self.error.set(e);
                     return;
                 }
@@ -96,7 +112,7 @@ impl Plan {
 fn batching() -> bool {
     matches!(
         env::var("SKYFORGE_BATCH_CGU").as_deref(),
-        Ok("after" | "overlap")
+        Ok("after" | "overlap" | "fused")
     )
 }
 
@@ -167,6 +183,7 @@ pub(super) fn join(
     incr: Option<&IncrCompSession>,
     out: &OutputFilenames,
     info: &CrateInfo,
+    inputs: &mut stage::DigestInputs,
 ) -> (CompiledModules, WorkProductMap) {
     let (mut modules, mut products) = item
         .downcast::<OngoingCodegen<Batch>>()
@@ -197,8 +214,23 @@ pub(super) fn join(
         }
         // Reconstruct the same index and deterministic module order as
         // rustc_codegen_ssa after all copies and LLVM jobs have succeeded.
+        inputs.fresh = plan.fresh;
+        let mut direct = plan.direct.map(Vec::into_iter);
         for wp in plan.jobs {
-            let dest = out.temp_path_for_cgu(OutputType::Object, &wp.cgu_name);
+            let dest = if let Some(slots) = &mut direct {
+                let alias = slots
+                    .next()
+                    .unwrap()
+                    .into_inner()
+                    .expect("unfinished object copy");
+                assert!(inputs
+                    .copied
+                    .insert(wp.cgu_name.clone(), alias.clone())
+                    .is_none());
+                alias
+            } else {
+                out.temp_path_for_cgu(OutputType::Object, &wp.cgu_name)
+            };
             modules.modules.push(CompiledModule {
                 name: wp.cgu_name.clone(),
                 kind: ModuleKind::Regular,
@@ -329,7 +361,6 @@ impl WriteBackendMethods for Batch {
             })
             .collect();
         let (todo, mut copies) = Llvm::run_thin_lto(c, prof, dcx, symbols, libs, inputs);
-        rustc_interface::stage::optimizing(todo.iter().map(|m| m.name().to_owned()));
         // Observe the real LLVM decision before any changes to scheduling.
         // The files leave the working directory only if rustc publishes it.
         if feedback() {
@@ -375,7 +406,15 @@ impl WriteBackendMethods for Batch {
                         .is_some_and(|s| *s == format!("{n}.o"))
             })
         {
+            let digest = stage::digest_reserved();
             let p = Arc::new(Plan {
+                direct: (digest && env::var("SKYFORGE_BATCH_CGU").as_deref() == Ok("fused"))
+                    .then(|| (0..copies.len()).map(|_| OnceLock::new()).collect()),
+                fresh: if digest {
+                    todo.iter().map(|m| m.name().to_owned()).collect()
+                } else {
+                    Default::default()
+                },
                 old: c.old_incr_comp_session_dir.clone().unwrap(),
                 store: c
                     .new_incr_comp_session_dir

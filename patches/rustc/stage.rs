@@ -15,9 +15,9 @@ use rustc_structures::CrateType;
 mod cleanup;
 pub use cleanup::Pending;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     env, fs, io,
-    os::windows::fs::MetadataExt,
+    os::windows::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::Mutex,
     time::SystemTime,
@@ -29,7 +29,6 @@ enum Reservation {
 }
 
 static OWNED: Mutex<Option<Reservation>> = Mutex::new(None);
-static FRESH: Mutex<Option<BTreeSet<String>>> = Mutex::new(None);
 
 // The pinned compiler only generates alphanumeric invocation tags. Two
 // hyphens cannot collide with it. Check *all* directory entries, including
@@ -98,13 +97,17 @@ pub fn reserve(config: &Config) {
     };
 }
 
-/// LLVM's actual optimization list, captured before the work is dispatched.
-/// An absent list means every regular input must get a content name.
-pub fn optimizing(names: impl Iterator<Item = String>) {
-    if rustc_incremental::graph::digest_reserved() {
-        assert!(FRESH.lock().unwrap().replace(names.collect()).is_none());
-    }
+/// Evidence passed directly from one successful backend join to LINK.
+/// An absent plan requires hashing every input at the end of codegen.
+#[derive(Default)]
+pub struct DigestInputs {
+    /// Modules that LLVM actually optimized this invocation.
+    pub fresh: BTreeSet<String>,
+    /// Content names already produced by this invocation's copy workers.
+    pub copied: BTreeMap<String, PathBuf>,
 }
+
+pub use rustc_incremental::graph::digest_reserved;
 
 /// Use rustc's original randomized names if the reservation failed.
 pub fn unreserved_digest() -> bool {
@@ -114,15 +117,26 @@ pub fn unreserved_digest() -> bool {
 
 // Name the exact LINK input. The name is scoped to the current invocation's
 // reserved tag. It never grants a cache hit or overwrites another object.
-fn digest_name(path: &Path, name: &str) -> io::Result<String> {
-    let mut input = fs::File::open(path)?;
+/// Hold the checked source against writes and renames through native
+/// materialization. Reject redirections even inside a trusted target.
+pub fn digest_name(path: &Path, name: &str) -> io::Result<(fs::File, String)> {
+    const FILE_SHARE_READ: u32 = 1;
+    const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    let mut input = fs::File::options()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(OPEN_REPARSE_POINT)
+        .open(path)?;
+    let meta = input.metadata()?;
+    if !meta.is_file() || meta.file_attributes() & 0x400 != 0 {
+        return Err(io::Error::other("expected a regular object"));
+    }
     let mut hash = blake3::Hasher::new();
     hash.update(name.as_bytes()).update(&[0]);
-    let size = input.metadata()?.len();
-    if io::copy(&mut input, &mut hash)? != size {
+    if io::copy(&mut input, &mut hash)? != meta.len() {
         return Err(io::Error::other("incomplete native object"));
     }
-    Ok(format!("-h{}", hash.finalize().to_hex()))
+    Ok((input, format!("-h{}", hash.finalize().to_hex())))
 }
 
 /// Keep the synthesized symbol list disjoint across link modes as well.
@@ -139,9 +153,9 @@ fn digest_inputs(
     outputs: &OutputFilenames,
     info: &CrateInfo,
     modules: &mut CompiledModules,
+    mut names: DigestInputs,
     move_if_vacant: fn(&Path, &Path) -> bool,
 ) -> io::Result<()> {
-    let fresh = FRESH.lock().unwrap().take().unwrap_or_default();
     let prior = match rustc_session::output::out_filename(
         sess,
         CrateType::Executable,
@@ -164,6 +178,15 @@ fn digest_inputs(
             ("asm.o", &mut module.global_asm_object),
         ] {
             let Some(path) = input else { continue };
+            if ext == "o"
+                && let Some(ready) = names.copied.remove(&module.name)
+            {
+                if ready != *path || path.parent() != Some(stage.as_path()) {
+                    return Err(io::Error::other("mismatched digest staging record"));
+                }
+                digested += 1;
+                continue;
+            }
             if path.parent() != Some(stage.as_path())
                 || *path != outputs.temp_path_ext_for_cgu(ext, &module.name)
             {
@@ -175,7 +198,7 @@ fn digest_inputs(
             // that is strictly newer than the image. The coarse-clock check
             // in prepare() still applies. A reversion cannot take that path.
             if ext == "o"
-                && fresh.contains(&module.name)
+                && names.fresh.contains(&module.name)
                 && prior.is_some_and(|time| {
                     path.metadata()
                         .and_then(|m| m.modified())
@@ -185,7 +208,7 @@ fn digest_inputs(
                 generated += 1;
                 continue;
             }
-            let name = digest_name(path, &module.name)?;
+            let name = digest_name(path, &module.name)?.1;
             let target = outputs.temp_path_ext_for_cgu(ext, &name);
             if !move_if_vacant(path, &target) {
                 return Err(io::Error::other("cannot reserve an immutable object name"));
@@ -193,6 +216,9 @@ fn digest_inputs(
             *path = target;
             digested += 1;
         }
+    }
+    if !names.copied.is_empty() {
+        return Err(io::Error::other("unused digest staging record"));
     }
     if env::var_os("SKYFORGE_TRACE").is_some() || env::var_os("SKYFORGE_SESSION_TRACE").is_some() {
         eprintln!("skyforge: measurements digested={digested} generated={generated}");
@@ -273,10 +299,11 @@ pub fn anchor(
     info: &CrateInfo,
     modules: &mut CompiledModules,
     products: &WorkProductMap,
+    names: DigestInputs,
     move_if_vacant: fn(&Path, &Path) -> bool,
 ) {
     if rustc_incremental::graph::digest_reserved() {
-        if let Err(error) = digest_inputs(sess, outputs, info, modules, move_if_vacant) {
+        if let Err(error) = digest_inputs(sess, outputs, info, modules, names, move_if_vacant) {
             let _cleanup = pending(modules);
             sess.dcx()
                 .fatal(format!("could not name LINK inputs: {error}"));
@@ -410,7 +437,6 @@ pub fn pending(modules: &CompiledModules) -> Pending {
 /// Remove only the empty directory we created. Never remove a peer's files.
 pub fn clear() {
     rustc_incremental::graph::digest_link(false);
-    FRESH.lock().unwrap().take();
     if let Some(Reservation::Directory(path) | Reservation::Tag(path, _)) =
         OWNED.lock().unwrap().take()
     {

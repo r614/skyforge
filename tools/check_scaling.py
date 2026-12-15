@@ -188,6 +188,8 @@ class Scaling(unittest.TestCase):
         self.assertEqual(scaling.experiment(args), dict(SKYFORGE_OBJECT_STAGE="digest",
                                                         SKYFORGE_GRAPH_WRITES="checkpoint",
                                                         SKYFORGE_BATCH_CGU="overlap"))
+        args.object_batch = "fused"
+        self.assertEqual(scaling.experiment(args)["SKYFORGE_BATCH_CGU"], "fused")
         scaling.check_digest_inputs([None, dict(digested=52, generated=2)], 2)
         for case in ([], [dict(digested=1)], [dict(digested=0, generated=0)],
                      [dict(digested=-1, generated=3)], [dict(digested=True, generated=3)]):
@@ -195,6 +197,9 @@ class Scaling(unittest.TestCase):
                 scaling.check_digest_inputs(case, 1)
         args.stage_objects = "directory"
         args.graph_writes = None
+        with self.assertRaises(ValueError):
+            scaling.experiment(args)
+        args.object_batch = "overlap"
         self.assertEqual(scaling.experiment(args), dict(SKYFORGE_OBJECT_STAGE="1",
                                                         SKYFORGE_BATCH_CGU="overlap"))
         args.stage_objects = "tag"
@@ -469,11 +474,12 @@ class Scaling(unittest.TestCase):
                 render_scaling.render([control, path], collection=True)
 
     def test_canonical_study_commands(self):
-        for study in ("local", "checkpoint", "module", "mixed", "pool", "delta", "feedback", "function64", "feedback64"):
-            with self.subTest(study=study), tempfile.TemporaryDirectory() as tmp:
+        cases = ("local", "checkpoint", "module", "mixed", "pool", "delta", "feedback", "function64", "feedback64")
+        for study, digest in [(name, False) for name in cases] + [("checkpoint", True)]:
+            with self.subTest(study=study, digest=digest), tempfile.TemporaryDirectory() as tmp:
                 args = SimpleNamespace(study=study, project="cargo", root=Path(tmp), batch=1,
                                        widths=[3, 5], rounds=6, first_edit=100, prepared=False,
-                                       incremental_link=False, timeline=True, worktrees_root=None)
+                                       incremental_link=digest, timeline=True, worktrees_root=None)
                 with (patch.object(bench_warm, "sys", SimpleNamespace(platform="win32", executable="python",
                                                                      stderr=StringIO())),
                       patch.dict("sys.modules", {"psutil": object()}),
@@ -503,15 +509,17 @@ class Scaling(unittest.TestCase):
                     self.assertEqual("--codegen-units" in s, study in ("function64", "feedback64"))
                     self.assertEqual("--timeline" in s, s[0] == "run")
                     donor = pool and s[0] == "prime" and s[s.index("--count") + 1] == "1"
-                    self.assertEqual("--stage-objects" in s, study == "delta" and s[0] == "run")
-                    self.assertEqual("--incremental-link" in s, study == "delta" and s != prime[0])
+                    self.assertEqual("--stage-objects" in s, (study == "delta" or digest) and s[0] == "run")
+                    if "--stage-objects" in s:
+                        self.assertEqual(s[s.index("--stage-objects") + 1], "digest" if digest else "delta")
+                    self.assertEqual("--incremental-link" in s, digest or (study == "delta" and s != prime[0]))
                     self.assertEqual("--cgu-groups" in s,
                                      donor or (s[0] == "run" and study not in ("local", "checkpoint", "function64")))
                     self.assertEqual("--graph-writes" in s, study == "checkpoint" and s[0] == "run")
                     self.assertEqual("--object-batch" in s, study == "checkpoint" and s[0] == "run")
                     if "--graph-writes" in s:
                         self.assertEqual(s[s.index("--graph-writes") + 1], "checkpoint")
-                        self.assertEqual(s[s.index("--object-batch") + 1], "overlap")
+                        self.assertEqual(s[s.index("--object-batch") + 1], "fused" if digest else "overlap")
                     if "--cgu-groups" in s:
                         self.assertEqual(s[s.index("--cgu-groups") + 1], "pool" if pool else "feedback")
                     self.assertEqual("--edit-pattern" in s, s[0] == "run" and (pool or study in ("module", "mixed")))

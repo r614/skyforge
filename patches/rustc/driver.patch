@@ -48,25 +48,26 @@ diff --git a/driver/src/main.rs b/driver/src/main.rs
          registry::attest(tcx);
          if self.trace {
              cpu::report("submitted");
-@@ -366,7 +376,16 @@
+@@ -366,7 +376,17 @@
          info: &CrateInfo,
      ) -> (CompiledModules, WorkProductMap) {
          let start = Instant::now();
 -        let result = self.inner.join_codegen(work, sess, incr, outputs, info);
++        let mut names = rustc_interface::stage::DigestInputs::default();
 +        let mut result = if batch::handles(&*work) {
-+            batch::join(work, sess, incr, outputs, info)
++            batch::join(work, sess, incr, outputs, info, &mut names)
 +        } else {
 +            self.inner.join_codegen(work, sess, incr, outputs, info)
 +        };
 +        if self.incremental_link {
 +            rustc_interface::stage::anchor(
-+                sess, incr, outputs, info, &mut result.0, &result.1, link::move_if_vacant,
++                sess, incr, outputs, info, &mut result.0, &result.1, names, link::move_if_vacant,
 +            );
 +        }
          if self.trace {
              cpu::report("joined");
              eprintln!(
-@@ -402,7 +421,9 @@
+@@ -402,7 +422,9 @@
          } else {
              modules
          };
@@ -76,7 +77,7 @@ diff --git a/driver/src/main.rs b/driver/src/main.rs
          if self.trace {
              eprintln!(
                  "skyforge: backend phase_slot={} link_wait_us={} link_us={}",
-@@ -505,6 +526,7 @@
+@@ -505,6 +527,7 @@
              }
          }
      }

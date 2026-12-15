@@ -483,6 +483,16 @@ def object_test(root):
     if inventory() != hashes:
         raise RuntimeError("failed digest link damaged its baseline")
     compile(35, "overlap", **digest, step=2)
+    compile(37, "fused", **digest, step=0, require_fresh=True)
+    baseline = products()
+    stats, staged = compile(38, "fused", **digest, step=1, require_fresh=True)
+    if not stats or not staged or products() != baseline:
+        raise RuntimeError("unexpected fused checkpoint state")
+    compile(37, "fused", **digest, step=2)
+    compile(39, "fused", **digest, step=0)
+    compile(40, "fused", **digest, step=1, missing_lib=True)
+    compile(39, "fused", **digest, step=2)
+    compile(41, "stock")
     if list(root.glob("*.--*")) or marker.exists():
         raise RuntimeError("a digest input or reservation survived linking")
     print("Verified incremental checkpoint reversion, competing reservations and stock interchange")
