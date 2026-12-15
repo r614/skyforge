@@ -150,6 +150,10 @@ test programs separately.
 * [Experimental incremental links](docs/scaling.md#experimental-incremental-links)
   reached 1.67× at ten worktrees. The development setting changes linker
   optimizations and roughly triples the test image size.
+* With ten worktrees and [five compiler slots](docs/tuning.md#changing-only-the-temporary-filename),
+  the experimental driver and incremental linker used 36% less total CPU
+  and halved median peak private memory. Median wall time went from
+  15.85 to 12.29 seconds.
 
 After [setting up the benchmark](docs/scaling.md#reproduce), run
 `python tools/bench_warm.py cargo --root target/sf-scale`.

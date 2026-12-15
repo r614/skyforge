@@ -128,13 +128,19 @@ def experiment(args):
         options["SKYFORGE_OBJECT_STAGE"] = "tag" if args.stage_objects == "tag" else "1"
     if args.object_batch:
         options["SKYFORGE_BATCH_CGU"] = args.object_batch
+    if args.prefetch_hir:
+        if args.frontend_jobs is None or args.frontend_jobs < 2:
+            raise ValueError("--prefetch-hir requires at least two --frontend-jobs")
+        options["SKYFORGE_PREFETCH_HIR"] = "1"
     if options and "session" not in args.modes:
         raise ValueError("compiler experiments require session mode")
     return options
 
 
 def launcher(options):
-    if not {"SKYFORGE_GRAPH_WRITES", "SKYFORGE_OBJECT_STAGE", "SKYFORGE_BATCH_CGU"}.intersection(options):
+    switches = {"SKYFORGE_GRAPH_WRITES", "SKYFORGE_OBJECT_STAGE", "SKYFORGE_BATCH_CGU",
+                "SKYFORGE_PREFETCH_HIR"}
+    if switches.isdisjoint(options):
         return LAUNCHER
     from build_experiment import DEST
     path = DEST / LAUNCHER.name
@@ -377,6 +383,9 @@ def worker(cfg):
                     usage["graph_writes"] = [graph_counters(out) for out in outputs]
                 if "SKYFORGE_BATCH_CGU" in cfg["options"] and case != "unchanged":
                     usage["object_batches"] = [object_counters(out) for out in outputs]
+                if "SKYFORGE_PREFETCH_HIR" in cfg["options"] and case != "unchanged":
+                    usage["hir_prefetch"] = [measurement(out, "hir_prefetched", "index_us", "prefetch_us")
+                                             for out in outputs]
             if case != "unchanged" or request["full"]:
                 with ThreadPoolExecutor(max_workers=len(trees)) as pool:
                     outcomes = set(pool.map(lambda t: verify(t, env, paths[t], request["full"]), trees))
@@ -694,6 +703,9 @@ def main():
     measure.add_argument("--lld-jobs", type=int, help="use rust-lld at this thread budget")
     measure.add_argument("--batch-validation", type=int, choices=(0, 1),
                          help="coalesce simultaneous checks on the default sparse registry")
+    warm.set_defaults(prefetch_hir=False)
+    measure.add_argument("--prefetch-hir", action="store_true",
+                         help="ask rustc to lower HIR owners on its frontend pool in the experimental driver")
     for phase in (warm, measure):
         phase.add_argument("--graph-writes", choices=("control", "compare", "verify"),
                            help="use the isolated Windows compiler from build_experiment.py")

@@ -1,15 +1,16 @@
 diff --git a/driver/src/main.rs b/driver/src/main.rs
 --- a/driver/src/main.rs
 +++ b/driver/src/main.rs
-@@ -25,6 +25,7 @@
+@@ -25,6 +25,8 @@
  };
  use rustc_structures::CrateType;
  
 +mod batch;
++mod lowering;
  mod cpu;
  mod functions;
  mod inputs;
-@@ -174,6 +175,9 @@
+@@ -174,6 +176,9 @@
          // Preserve the same test runtime and incremental identity when
          // comparing linkers. Explicit project linker settings still win.
          let incremental_link = link::configure(config, self.trace, select_lld);
@@ -19,7 +20,22 @@ diff --git a/driver/src/main.rs b/driver/src/main.rs
          if select_lld {
              config.opts.cg.linker = Some("rust-lld".into());
              if let Some(cap) = job_cap("SKYFORGE_LLD_JOBS", config) {
-@@ -332,7 +336,11 @@
+@@ -220,12 +225,13 @@
+         }));
+     }
+ 
+-    fn after_expansion<'tcx>(&mut self, _: &Compiler, _: TyCtxt<'tcx>) -> Compilation {
++    fn after_expansion<'tcx>(&mut self, _: &Compiler, tcx: TyCtxt<'tcx>) -> Compilation {
+         self.expanded = Some(Instant::now());
+         if self.trace {
+             cpu::report("expanded");
+         }
++        lowering::prefetch(tcx);
+         Compilation::Continue
+     }
+ 
+     fn after_analysis<'tcx>(&mut self, _: &Compiler, tcx: TyCtxt<'tcx>) -> Compilation {
+@@ -332,7 +338,11 @@
  
      fn codegen_crate<'tcx>(&self, tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
          let start = Instant::now();
@@ -32,7 +48,7 @@ diff --git a/driver/src/main.rs b/driver/src/main.rs
          registry::attest(tcx);
          if self.trace {
              cpu::report("submitted");
-@@ -366,7 +374,11 @@
+@@ -366,7 +376,11 @@
          info: &CrateInfo,
      ) -> (CompiledModules, WorkProductMap) {
          let start = Instant::now();
@@ -45,7 +61,7 @@ diff --git a/driver/src/main.rs b/driver/src/main.rs
          if self.trace {
              cpu::report("joined");
              eprintln!(
-@@ -505,6 +517,7 @@
+@@ -505,6 +519,7 @@
              }
          }
      }

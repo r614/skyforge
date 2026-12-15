@@ -10,7 +10,7 @@ import tempfile
 import benchmark
 from build_experiment import DEST
 from rustc import ROOT, STABLE
-from scaling import graph_counters, object_counters
+from scaling import graph_counters, measurement, object_counters
 
 
 def check(root):
@@ -151,6 +151,8 @@ def object_test(root):
         src.write_text(code, encoding="utf-8")
         compiler = "rustc" if mode == "stock" else driver
         child = dict(env, SKYFORGE_BATCH_CGU=mode)
+        if mode == "prefetch":
+            child.update(SKYFORGE_FRONTEND_JOBS="4", SKYFORGE_PREFETCH_HIR="1")
         if reserve:
             child.update(SKYFORGE_OBJECT_STAGE=reserve, SKYFORGE_MSVC_INCREMENTAL="force")
         cmd = [compiler, src, "--test", "--edition=2021", opt, "-C", f"incremental={inc}",
@@ -158,6 +160,10 @@ def object_test(root):
         result = subprocess.run(cmd, cwd=root, env=child, capture_output=True, text=True)
         if result.returncode:
             raise RuntimeError(result.stderr)
+        if mode == "prefetch":
+            counters = measurement(result.stderr, "hir_prefetched", "index_us", "prefetch_us")
+            if not counters or counters["hir_prefetched"] < functions:
+                raise RuntimeError(f"missing HIR owners: {counters}")
         expected = str(number + sum(range(functions)))
         subprocess.run([exe], cwd=root, env=dict(env, EXPECTED=expected), check=True,
                        stdout=subprocess.PIPE)
@@ -177,7 +183,7 @@ def object_test(root):
     if len(old) < 32:
         raise RuntimeError("expected many codegen units")
     expected = None
-    for index, mode in enumerate(("stock", "after", "overlap")):
+    for index, mode in enumerate(("stock", "after", "overlap", "prefetch")):
         if index:
             inc.rename(root / f"finished-{index}")
             shutil.copytree(baseline, inc, copy_function=os.link)
@@ -188,7 +194,7 @@ def object_test(root):
         hashes = {name: hashlib.sha256(p.read_bytes()).digest() for name, p in files.items()}
         if mode == "stock":
             expected = identities, hashes
-        elif not stats or stats["batched_cgus"] != len(identities):
+        elif mode != "prefetch" and (not stats or stats["batched_cgus"] != len(identities)):
             raise RuntimeError(f"expected {len(identities)} reused objects, got {stats}")
         if staged or expected != (identities, hashes):
             raise RuntimeError("object bytes or identities differ from stock rustc")
@@ -247,7 +253,70 @@ def object_test(root):
     print(f"Verified {len(old)} objects against stock rustc, batch fallback, staging conflicts and warm tag changes")
 
 
+def lowering_test(root):
+    """Exercise owner dependencies, new definitions and error recovery."""
+    driver = DEST / "skyforge-rustc.exe"
+    env = dict(benchmark.environment(STABLE), SKYFORGE_TRACE="1")
+    flags = ["owners.rs", "--test", "--edition=2021", "-O", "--out-dir", root]
+    # Generate independent modules with nested owners, lifetimes, return-
+    # position impl Trait, async bodies, closures and derived impls.
+    (root / "owners.rs").write_text("""
+#![allow(dead_code)]
+macro_rules! sample {
+    ($module:ident, $id:expr) => {
+        mod $module {
+            #[derive(Clone, PartialEq, Debug)]
+            pub struct Cell<'a, const N: usize>(pub &'a [i32; N]);
+            pub trait HasValues {
+                fn values(&self) -> impl Iterator<Item = i32> + '_;
+            }
+            impl<const N: usize> HasValues for Cell<'_, N> {
+                fn values(&self) -> impl Iterator<Item = i32> + '_ {
+                    self.0.iter().copied().map(|n| n + $id)
+                }
+            }
+            pub async fn later(a: &Cell<'_, 2>) -> i32 {
+                async { a.values().sum() }.await
+            }
+            #[test] fn check() {
+                fn nested(x: i32) -> i32 { x + 1 }
+                let a = Cell(&[nested(0), include!("value.in")]);
+                assert_eq!(a, a.clone());
+                let expect = std::env::var("ORACLE").unwrap().parse::<i32>().unwrap();
+                assert_eq!(a.values().sum::<i32>(), 1 + expect + 2 * $id);
+            }
+        }
+    };
+}
+""" + "".join(f"sample!(x{i}, {i});\n" for i in range(40)), encoding="ascii")
+    for index, value in enumerate(("7", "11", '"wrong"', "42")):
+        (root / "value.in").write_text(value, encoding="ascii")
+        for mode in ("stock", "parallel"):
+            compiler = "rustc" if mode == "stock" else driver
+            child = dict(env, ORACLE=value)
+            if mode == "parallel":
+                child.update(SKYFORGE_FRONTEND_JOBS="4", SKYFORGE_PREFETCH_HIR="1")
+            args = [compiler, *flags, "-C", f"incremental={root / mode}"]
+            result = subprocess.run(args, cwd=root, env=child, capture_output=True, text=True)
+            if index == 2:
+                if result.returncode != 1 or "mismatched types" not in result.stderr:
+                    raise RuntimeError(f"unexpected {mode} diagnostic: {result.stderr[-800:]}")
+                continue
+            if result.returncode:
+                raise RuntimeError(result.stderr[-2400:])
+            if mode == "parallel":
+                stats = measurement(result.stderr, "hir_prefetched", "index_us", "prefetch_us")
+                if not stats or stats["hir_prefetched"] < 300:
+                    raise RuntimeError(f"missing parallel lowering evidence: {stats}")
+            tests = subprocess.run([root / "owners.exe"], cwd=root, env=child, capture_output=True,
+                                   text=True, check=True)
+            if "40 passed" not in tests.stdout:
+                raise RuntimeError(tests.stdout)
+    print("Verified parallel lowering on macro output, traits, generics, nested owners and errors")
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(dir=ROOT / "target", prefix="compiler-test-") as tmp:
         check(Path(tmp))
         object_test(Path(tmp))
+        lowering_test(Path(tmp))

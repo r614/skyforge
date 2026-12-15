@@ -305,3 +305,10 @@ For separate experiments, `--batch-validation 0` and `--batch-validation 1` cont
 On Windows x64, `--graph-writes control|compare|verify`, `--object-batch control|after|overlap` and `--stage-objects [directory|tag]` select the [isolated experimental compiler](tuning.md#rebuild-the-compiler-experiment) for the session. Direct object staging requires `--incremental-link`. The default staging experiment uses a directory. The [tag variant](tuning.md#changing-only-the-temporary-filename) keeps rustc's existing directory. Keep the same layout for priming and measurement unless measuring a switch. Use `control` to measure the same compiler without the corresponding hook.
 
 The optional `--host-opt-level`, `--codegen-units` and `--lto-off` settings change Cargo's release profile for **every** selected mode. Use matching arguments for `prime` and `run`. These settings can change build-script inputs, the generated machine code and the cost of cold builds. The default HTML comparison rejects these runs.
+
+For the [parallel lowering experiment](tuning.md#asking-rustc-to-lower-items-in-parallel),
+use `--prefetch-hir --frontend-jobs 4` on the session run. Compare with
+`--object-batch control --frontend-jobs 4` to keep the same experimental
+compiler and frontend pool. The driver reports how many items it requested,
+time through indexing and total time spent in the hook. These intervals
+include work that the usual crate walk would have requested later.

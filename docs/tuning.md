@@ -243,6 +243,46 @@ Only the opening control has four edits. All others have three.
 Four threads finished only 70 ms ahead of the second control while using
 more CPU and memory. The default leaves the frontend setting with rustc.
 
+### Asking rustc to lower items in parallel
+
+The pinned compiler [converts each syntax tree owner](https://github.com/rust-lang/rust/blob/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/compiler/rustc_ast_lowering/src/lib.rs#L704-L781)
+into high-level intermediate representation (HIR). The
+[query declaration](https://github.com/rust-lang/rust/blob/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/compiler/rustc_middle/src/queries.rs#L237-L252)
+requires evaluation each session. The [experimental callback](../patches/rustc/lowering.rs)
+requests these queries on rustc's existing frontend pool after expansion.
+It collects owner IDs before starting work, leaves every computation to
+rustc and still runs the usual crate walk. The driver retains no HIR
+between requests.
+
+Each row uses three worktrees with compact links and four edited waves
+except the final control, which uses three. In every timed prefetch
+invocation, the driver requested 15,874 owners. Median time inside the
+hook was 405 ms with two threads and 396 ms with four.
+
+| Frontend threads | Lowering | Wall, s | Job CPU, s | rustc CPU, s | Peak private, GiB |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Default | [Opening control](results/windows/tuning/hir-control3.jsonl) | 5.29 | 18.42 | 13.93 | 3.19 |
+| 2 | [Stock order](results/windows/tuning/hir-pool-dual3.jsonl) | 5.51 | 19.69 | 14.55 | 3.26 |
+| 2 | [Prefetch](results/windows/tuning/hir-dual3.jsonl) | 5.22 | 19.34 | 14.73 | 3.32 |
+| 4 | [Stock order](results/windows/tuning/hir-pool3.jsonl) | 5.34 | 19.62 | 14.57 | 3.26 |
+| 4 | [Prefetch](results/windows/tuning/hir-four3.jsonl) | 5.21 | 21.87 | 16.96 | 3.40 |
+| Default | [Closing control](results/windows/tuning/hir-control-end3.jsonl) | 5.38 | 18.38 | 14.08 | 3.19 |
+
+Separate two-wave traces recorded 1,304 ms for analysis with the
+[default pool](results/windows/tuning/hir-plain-probe3.jsonl),
+1,249 ms with [four frontend threads](results/windows/tuning/hir-pool-probe3.jsonl)
+and 1,183 ms with [four threads and early requests](results/windows/tuning/hir-probe3.jsonl).
+These are medians per compiler. Aggregate CPU during that phase rose
+from 3.89 to 4.38 and 6.99 seconds per wave. All 18 compilers kept
+254 of their 256 objects by identity.
+
+Both settings used more CPU and memory than the default. The compiler
+experiment also compares all 82 objects in the small fixture to stock
+rustc and runs 40 generated tests on each successful edit. Those tests
+exercise nested items, derives, const generics, traits, async bodies,
+included source and recovery after an intentional type error. Changed
+query order can affect diagnostics. This remains an opt-in experiment.
+
 ## Keeping Cargo warm
 
 The prepared Cargo now discards the default sparse registry's in-memory

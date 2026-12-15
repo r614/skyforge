@@ -40,7 +40,8 @@ def patch(stage, env):
                        input=data, check=True, cwd=stage, env=isolated)
     shutil.copyfile(PATCHES / "graph.rs", stage / "rustc_incremental/src/graph.rs")
     shutil.copyfile(PATCHES / "stage.rs", stage / "rustc_interface/src/stage.rs")
-    shutil.copyfile(PATCHES / "batch.rs", stage / "driver/src/batch.rs")
+    for name in ("batch.rs", "lowering.rs"):
+        shutil.copyfile(PATCHES / name, stage / "driver/src" / name)
 
 
 def build(stage):

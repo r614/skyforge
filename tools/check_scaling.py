@@ -30,7 +30,7 @@ class Scaling(unittest.TestCase):
                 scaling.graph_counters(malformed)
 
     def test_experimental_compiler_options(self):
-        args = SimpleNamespace(stage_objects="directory", incremental_link=False,
+        args = SimpleNamespace(stage_objects="directory", incremental_link=False, prefetch_hir=False,
                                graph_writes=None, object_batch="overlap", modes=["session"])
         with self.assertRaises(ValueError):
             scaling.experiment(args)
@@ -39,6 +39,12 @@ class Scaling(unittest.TestCase):
                                                         SKYFORGE_BATCH_CGU="overlap"))
         args.stage_objects = "tag"
         self.assertEqual(scaling.experiment(args)["SKYFORGE_OBJECT_STAGE"], "tag")
+        args.prefetch_hir = True
+        args.frontend_jobs = 1
+        with self.assertRaises(ValueError):
+            scaling.experiment(args)
+        args.frontend_jobs = 2
+        self.assertEqual(scaling.experiment(args)["SKYFORGE_PREFETCH_HIR"], "1")
         args.modes = ["cargo"]
         with self.assertRaises(ValueError):
             scaling.experiment(args)
