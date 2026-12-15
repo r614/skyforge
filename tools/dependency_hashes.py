@@ -56,12 +56,17 @@ def inventory(tree, target):
     return files
 
 
-def compare(root, remap):
+def compare(root, remap, wrapper_roots=None):
     env = scaling.environment(root)
     info, _, _, trees = scaling.load(root, env)
     if info["project"] != "cargo" or len(trees) < 2:
         raise ValueError("expected the Cargo fixture with at least two checkouts")
     target = "seedmap" if remap else "seed"
+    if wrapper_roots is not None:
+        from bench_seeds import wrapper_target
+        if remap or not 2 <= wrapper_roots <= len(trees):
+            raise ValueError("expected the number of roots in the wrapper run including the donor")
+        target = wrapper_target(trees[:wrapper_roots])
     left, right = (inventory(t, target) for t in trees[:2])
     if left.keys() != right.keys():
         raise ValueError("library sets do not match, check the priming flags")
@@ -81,7 +86,8 @@ def compare(root, remap):
         results = list(pool.map(diff, sorted(left)))
     rows = [row for _, row in results if row]
     return dict(project=info["project"], revision=info["revision"], rustc=benchmark.output(env, "rustc", "-vV"),
-                remap_dependencies=remap, libraries=len(left), different_bytes=sum(v for v, _ in results),
+                remap_dependencies=remap or wrapper_roots is not None, wrapper_roots=wrapper_roots,
+                libraries=len(left), different_bytes=sum(v for v, _ in results),
                 different_hashes=len(rows), without_changed_inputs=[r["crate"] for r in rows if not r["changed_inputs"]],
                 differences=rows)
 
@@ -89,6 +95,8 @@ def compare(root, remap):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, required=True)
-    parser.add_argument("--remap-dependencies", action="store_true")
+    paths = parser.add_mutually_exclusive_group()
+    paths.add_argument("--remap-dependencies", action="store_true")
+    paths.add_argument("--wrapper-roots", type=int, help="root count for --wrapper-maps, including the donor")
     args = parser.parse_args()
-    print(json.dumps(compare(args.root.resolve(strict=True), args.remap_dependencies), indent=2))
+    print(json.dumps(compare(args.root.resolve(strict=True), args.remap_dependencies, args.wrapper_roots), indent=2))

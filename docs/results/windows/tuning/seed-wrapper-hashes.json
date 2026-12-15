@@ -1,0 +1,21 @@
+{
+  "project": "cargo",
+  "revision": "3acc79c0c841844675bc53a605922dbfc441e750",
+  "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)\nbinary: rustc\ncommit-hash: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf\ncommit-date: 2026-11-25\nhost: x86_64-pc-windows-msvc\nrelease: 1.100.1\nLLVM version: 23.1.5",
+  "remap_dependencies": true,
+  "wrapper_roots": 4,
+  "libraries": 321,
+  "different_bytes": 16,
+  "different_hashes": 1,
+  "without_changed_inputs": [
+    "cargo_test_support-79256d16ee074454"
+  ],
+  "differences": [
+    {
+      "crate": "cargo_test_support-79256d16ee074454",
+      "left": "f7fed852556f7cdf44a9718d53118c17",
+      "right": "149d4a168af4021d16f4586351386272",
+      "changed_inputs": []
+    }
+  ]
+}

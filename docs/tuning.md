@@ -1154,6 +1154,106 @@ python @three --pairs 4 --cargo-jobs 6 > target/direct256-deps3.jsonl
 python @three --pairs 2 --cargo-jobs 4 --remap-dependencies > target/direct256-remap4jobs.jsonl
 ```
 
+#### What changes with the wrapper's dependency maps?
+
+The [wrapper maps](results/windows/tuning/seed-wrapper-hashes.json)
+reproduced the result from encoded flags. Sixteen of 321 rlibs had
+different bytes, and one had a different rustc crate hash. These
+[ordinary](results/windows/tuning/direct256-wcontrol3.jsonl) and
+[mapped](results/windows/tuning/direct256-wrapper3.jsonl) pilot runs
+used the same experimental compiler built with `--bitcode --frontend`,
+front-end experiments off, two edits per arm and six jobs per checkout.
+A separate donor and warm dependencies preceded the three simultaneous
+first builds. All edited binaries passed their oracles and 187 tests
+after timing.
+
+| Wrapper mapping | History | Wall s | Job CPU s | Compiler CPU s | Peak private resident GiB | Writes MiB | Shared objects | Shared bitcode |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Local only | Fork | 15.56 | 113.03 | 105.83 | 2.53 | 906 | 549 | 0 |
+| Local only | Direct | 13.75 | 117.74 | 111.55 | 2.70 | 455 | 549 | 666 |
+| Including dependencies | Fork | 11.81 | 76.56 | 69.41 | 1.92 | 892 | 609 | 0 |
+| Including dependencies | Direct | 9.93 | 78.77 | 72.38 | 2.17 | 442 | 609 | 747 |
+
+Counts use file identities out of 768 possible files of each type. The
+benchmark passes the same roots to the wrapper when priming dependencies
+and building each arm. `--wrapper-maps` exercises the path policy of
+`share --remap-dependencies` and selects a separate target per root list.
+Mapping remains opt-in because absolute source paths can be observable.
+
+```powershell
+python tools/build_experiment.py --bitcode --frontend
+python @three --pairs 2 --cargo-jobs 6 --wrapper-maps > target/direct256-wrapper3.jsonl
+python @three --pairs 2 --cargo-jobs 6 > target/direct256-wcontrol3.jsonl
+python tools/dependency_hashes.py --root target/sf-scale --wrapper-roots 4 > target/seed-wrapper-hashes.json
+```
+
+#### Borrowing two files with stock rustc
+
+The Windows pilot `SKYFORGE_BORROW_METADATA=1` applies only when
+`share` finds a closed donor and no private history. It checks the
+x86_64 MSVC rustc 1.100.1 release and commit, a local NTFS volume, a
+test executable invocation and the donor's session layout. It holds
+[read handles that deny writes](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew)
+on `dep-graph.bin` and `query-cache.bin` and creates temporary hardlinks
+to those two files. Delete sharing permits ordinary invalidation. Rustc
+still decides which previous results to use. Mutable ThinLTO bitcode
+stays private. No borrowed metadata name enters a published history.
+
+A failed pin or unexpected file layout results in a private build.
+A compiler failure discards the stage. Only a new finalized session
+with distinct metadata can become the private history. A killed wrapper
+may leave an unreferenced working directory. The store must be local
+and trusted, like Cargo's target directory. The wrapper cannot sandbox
+build scripts, replace rustc's validation or authenticate another
+program claiming the same compiler version. The
+[interruption test](../tools/check_borrow.py) checks file identities
+while a macro is blocked, attempts writes and renames, overlaps a stale
+compilation and a failing one, forces a failed preparation and retries
+after killing the wrapper.
+
+Four paired edits per arm on the same Cargo fixture, three new histories,
+one warm donor, six jobs each. `Prepare` measures the median across
+waves of the median wrapper admission time. Reads and writes are Windows
+Job transfer counts, including cached I/O. Each executable passed its
+oracle and full library tests outside the timed interval.
+
+| Dependency maps | History | Prepare ms | Wall s | Four waves s | Job CPU s | Compiler CPU s | Link CPU s | Peak private resident GiB | Reads MiB | Writes MiB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [Local only](results/windows/tuning/guard256-stock3.jsonl) | Fork | 318 | 15.02 | 60.46 | 114.44 | 107.70 | 3.19 | 2.67 | 1,202 | 905 |
+| Local only | Borrow | 305 | 14.94 | 63.16 | 114.64 | 107.73 | 3.17 | 2.66 | 790 | 493 |
+| [Including dependencies](results/windows/tuning/guard256-wrapper3.jsonl) | Fork | 316 | 11.30 | 45.30 | 75.88 | 69.23 | 3.25 | 2.11 | 1,203 | 892 |
+| Including dependencies | Borrow | 293 | 11.26 | 44.96 | 75.38 | 69.03 | 3.21 | 2.11 | 790 | 480 |
+
+The two files saved 412 MiB of reads and 412 MiB of writes per wave.
+There is little evidence of a latency improvement. The first borrow
+with local maps took 18.37 s, including 2.33 s with just 0.17 CPU s
+before linking. This outlier stays in the totals. The current wrapper
+also pins directory ancestors and creates private bitcode files
+exclusively. In the [repeat with those checks](results/windows/tuning/guard256-pinned3.jsonl)
+and wrapper maps, preparation rose from 315 to 601 ms but the time from
+the first test rustc starting to the first LINK starting fell from
+8.55 to 7.45 s. This run changed the bitcode copying API as well as
+the directory checks. It does not isolate either change.
+
+| Six jobs per checkout | Wall s | Four waves s | Job CPU s | Compiler CPU s | Link CPU s | Peak private resident GiB | Peak private commit GiB | Writes MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Fork | 11.28 | 45.29 | 75.27 | 68.68 | 3.16 | 2.11 | 3.42 | 892 |
+| Borrow | 10.47 | 41.91 | 79.08 | 71.66 | 3.10 | 2.26 | 3.55 | 480 |
+
+The faster arm used more CPU and had a higher peak. Both arms shared
+609 of 768 native objects by file identity and zero bitcode files after
+publication. Stock rustc supplies no graph-acceptance counter here.
+The borrowing option stays off by default.
+
+```powershell
+cargo +1.100.1 build --release --locked --target-dir target/guard
+$wrapper = 'target/guard/release/cargo-skyforge.exe'
+python tools/check_borrow.py --wrapper $wrapper
+$stock = 'tools/bench_seeds.py','--root','target/sf-scale','--count','3','--prime-cache','--pairs','4','--cargo-jobs','6','--first-edit','8820','--stock-wrapper',$wrapper
+python @stock > target/guard256-stock3.jsonl
+python @stock --wrapper-maps > target/guard256-pinned3.jsonl
+```
+
 ### Opening the previous graph without a private copy
 
 Rust's pinned Windows file mapping for incremental state reserves private

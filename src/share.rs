@@ -2,6 +2,8 @@
 //! private working directories, publication protocol and codegen work products.
 //! We select a *candidate* incremental history. We never skip a compiler.
 use crate::{fingerprint, value, variable};
+#[cfg(windows)]
+mod borrow;
 use std::{
     env,
     ffi::{OsStr, OsString},
@@ -292,6 +294,8 @@ pub struct Plan {
     baseline: PathBuf,
     idx: usize,
     publishing: bool,
+    #[cfg(windows)]
+    borrowed: Option<borrow::Borrow>,
     pub cold_key: u64,
 }
 
@@ -441,7 +445,8 @@ impl Plan {
         let dir = unit.join(format!("tree-{owner:016x}"));
         let baseline = unit.join(format!("base-{:016x}", fingerprint(&repo.roots)));
         #[cfg(windows)]
-        if variable("SKYFORGE_DIRECT_SEED").as_deref() == Some(OsStr::new("1"))
+        if (variable("SKYFORGE_DIRECT_SEED").as_deref() == Some(OsStr::new("1"))
+            || variable("SKYFORGE_BORROW_METADATA").as_deref() == Some(OsStr::new("1")))
             && (!seed_path(&dir) || !seed_path(&baseline))
         {
             return Ok(None);
@@ -476,6 +481,8 @@ impl Plan {
             cold_key,
             idx,
             publishing: false,
+            #[cfg(windows)]
+            borrowed: None,
         }))
     }
 
@@ -494,9 +501,20 @@ impl Plan {
             || !Path::new(compiler)
                 .with_file_name("skyforge-seed-v1")
                 .is_file()
-            || !self.args.iter().any(|a| a == "--test")
-            || !self.args.iter().any(|a| a == "--emit=dep-info,link")
-            || self.args.iter().any(|a| {
+            || !self.seed_layout()
+        {
+            return None;
+        }
+        let key = self.baseline.file_name()?.to_str()?.strip_prefix("base-")?;
+        fs::create_dir(&self.dir).ok()?;
+        Some(format!("--skyforge-seed={key}").into())
+    }
+
+    #[cfg(windows)]
+    fn seed_layout(&self) -> bool {
+        self.args.iter().any(|a| a == "--test")
+            && self.args.iter().any(|a| a == "--emit=dep-info,link")
+            && !self.args.iter().any(|a| {
                 let a = a.to_string_lossy();
                 let codegen = a.strip_prefix("-C").unwrap_or(&a);
                 a.starts_with("--target")
@@ -507,12 +525,6 @@ impl Plan {
                     || codegen.starts_with("linker")
                     || codegen.starts_with("lto")
             })
-        {
-            return None;
-        }
-        let key = self.baseline.file_name()?.to_str()?.strip_prefix("base-")?;
-        fs::create_dir(&self.dir).ok()?;
-        Some(format!("--skyforge-seed={key}").into())
     }
 
     #[cfg(not(windows))]
@@ -520,9 +532,42 @@ impl Plan {
         None
     }
 
+    #[cfg(windows)]
+    fn borrow_metadata(&mut self, compiler: &OsStr) -> Option<&'static str> {
+        if variable("SKYFORGE_BORROW_METADATA").as_deref() != Some(OsStr::new("1"))
+            || env::var_os("SKYFORGE_SEMANTIC_DIR").is_some()
+            || env::var_os("SKYFORGE_MSVC_INCREMENTAL").is_some()
+            || !self.seed_layout()
+            || !borrow::supported(compiler)
+        {
+            return None;
+        }
+        match borrow::Borrow::make(&self.baseline, &self.dir) {
+            Ok(guard) => {
+                self.dir = guard.path().to_owned();
+                self.borrowed = Some(guard);
+                Some("borrowed")
+            }
+            Err(err) => {
+                if variable("SKYFORGE_TRACE").is_some() {
+                    eprintln!("skyforge: metadata borrowing unavailable ({err})");
+                }
+                // A redirect or a concurrent writer can be the reason.
+                // Never retry an unchecked copy of that same candidate.
+                Some("private")
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn borrow_metadata(&mut self, _: &OsStr) -> Option<&'static str> {
+        None
+    }
+
     // Recheck after acquiring the lease. An earlier producer may just have
     // published. The compiler always writes to a private directory.
     pub fn admit(&mut self, compiler: &OsStr) -> Option<OsString> {
+        let start = variable("SKYFORGE_TRACE").map(|_| std::time::Instant::now());
         let mut seed = None;
         let mut source = "private";
         if !self.dir.is_dir() {
@@ -530,6 +575,8 @@ impl Plan {
                 seed = self.direct_seed(compiler);
                 if seed.is_some() {
                     source = "direct";
+                } else if let Some(choice) = self.borrow_metadata(compiler) {
+                    source = choice;
                 } else {
                     source = "baseline";
                     if let Err(e) = fork(&self.baseline, &self.dir) {
@@ -545,7 +592,17 @@ impl Plan {
         let mut incr = OsString::from("incremental=");
         incr.push(&self.dir);
         self.args[self.idx] = incr;
-        if variable("SKYFORGE_TRACE").is_some() {
+        if let Some(start) = start {
+            #[cfg(windows)]
+            if matches!(source, "baseline" | "borrowed") {
+                let bytes = self.borrowed.as_ref().map_or(0, |borrow| borrow.bytes);
+                eprintln!(
+                    "skyforge: measurements seed_prepare_us={} metadata_borrowed_bytes={bytes}",
+                    start.elapsed().as_micros()
+                );
+            }
+            #[cfg(not(windows))]
+            let _ = start;
             let state = if seed.is_some() || has_seed(&self.dir) {
                 "candidate"
             } else {
@@ -561,6 +618,17 @@ impl Plan {
     }
 
     pub fn finish(&self, success: bool) {
+        #[cfg(windows)]
+        if let Some(borrow) = &self.borrowed {
+            if success {
+                if let Err(err) = borrow.publish() {
+                    eprintln!("skyforge: unable to publish private checkpoint ({err})");
+                } else if variable("SKYFORGE_TRACE").is_some() {
+                    eprintln!("skyforge: measurements private_checkpoint=1");
+                }
+            }
+            return;
+        }
         if !self.publishing {
             return;
         }
@@ -669,6 +737,8 @@ mod tests {
                     baseline: baseline.clone(),
                     idx: 0,
                     publishing: true,
+                    #[cfg(windows)]
+                    borrowed: None,
                     cold_key: 1,
                 }
             })

@@ -21,6 +21,21 @@ BASE = Path(__file__).resolve().parents[1] / "docs/results/windows"
 
 
 class Scaling(unittest.TestCase):
+    def test_stock_measurements(self):
+        import bench_seeds as seeds
+        self.assertEqual(list(seeds.design(7, 2, "borrowed")),
+                         [("fork", 7), ("borrowed", 8), ("borrowed", 7), ("fork", 8)])
+        sample = dict(seed_prepare_us=120, metadata_borrowed_bytes=12345)
+        row = dict(graph_reads=[], selections=[None], private_checkpoints=1, preparation=[sample])
+        seeds.check_stock(row, 1, "borrowed", 12345)
+        for changes in (dict(graph_reads=[{}]), dict(selections=[]), dict(private_checkpoints=0),
+                        dict(preparation=[dict(sample, seed_prepare_us=-1)]),
+                        dict(preparation=[dict(sample, metadata_borrowed_bytes=100)])):
+            with self.assertRaises(ValueError):
+                seeds.check_stock(dict(row, **changes), 1, "borrowed", 12345)
+        with self.assertRaises(ValueError):
+            seeds.check_stock(row, 1, "fork", 12345)
+
     def test_frontend_tables(self):
         for name, values, invalid in (("bridge", [1, 4, 5, 7, 2, 7], ("streams", "spans")),
                                       ("decoded", [3, 4, 20, 9, 16], ("roots", "spans"))):

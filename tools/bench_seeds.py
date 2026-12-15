@@ -22,7 +22,13 @@ import compare
 import oss
 import scaling
 from build_experiment import DEST
+from rustc import STABLE
 from session_bench import Meter
+
+
+def wrapper_target(roots):
+    mappings = os.pathsep.join(map(str, sorted(roots)))
+    return "sfm-" + hashlib.sha256(mappings.encode()).hexdigest()[:16]
 
 
 def inventory(baseline):
@@ -74,11 +80,11 @@ def shared(unit, count, snapshot, *, compare_bytes=False):
     return counters
 
 
-def design(first, pairs):
+def design(first, pairs, alternative="direct"):
     # ABBA / BAAB blocks with the same edit in both modes. The preceding
     # source always differs so Cargo must actually build each harness.
     for block in range(pairs // 2):
-        a, b = ("fork", "direct") if block % 2 == 0 else ("direct", "fork")
+        a, b = ("fork", alternative) if block % 2 == 0 else (alternative, "fork")
         for index, mode in enumerate((a, b, b, a)):
             yield mode, first + 2 * block + index % 2
 
@@ -140,6 +146,20 @@ def check_path(sample):
             raise ValueError("inconsistent ThinLTO audit")
 
 
+def check_stock(row, count, mode, size):
+    if (mode not in ("borrowed", "fork") or row.get("graph_reads") != []
+            or row.get("selections") != [None] * count
+            or type(size) is not int or size <= 0
+            or len(row.get("preparation", ())) != count
+            or row.get("private_checkpoints") != (count if mode == "borrowed" else 0)):
+        raise ValueError("invalid stock compiler trace")
+    for sample in row["preparation"]:
+        if (not isinstance(sample, dict) or set(sample) != {"seed_prepare_us", "metadata_borrowed_bytes"}
+                or any(type(v) is not int for v in sample.values()) or sample["seed_prepare_us"] <= 0
+                or sample["metadata_borrowed_bytes"] != (size if mode == "borrowed" else 0)):
+            raise ValueError("missing or inconsistent metadata borrowing")
+
+
 def summaries(path):
     """Refuse incomplete pairs and mismatched edits before comparing work."""
     with path.open(encoding="utf-8-sig") as stream:
@@ -169,9 +189,14 @@ def summaries(path):
     if (type(info.get("wrapper_maps", False)) is not bool
             or info.get("wrapper_maps") and not info.get("remap_dependencies")):
         raise ValueError("inconsistent wrapper remapping")
-    metrics = {"fork": [], "direct": []}
+    stock = info.get("stock", False)
+    if type(stock) is not bool or stock and (info["graph_read"] != "control"
+                                              or info.get("observe") or info.get("lean") or not storage):
+        raise ValueError("incompatible compiler setup")
+    alternative = "borrowed" if stock else "direct"
+    metrics = {"fork": [], alternative: []}
     tests = set()
-    for trial, ((mode, edit), row) in enumerate(zip(design(first, pairs), rows), 1):
+    for trial, ((mode, edit), row) in enumerate(zip(design(first, pairs, alternative), rows), 1):
         if ((row["mode"], row["trial"], row["scenario"], row["edit"]) != (mode, trial, "edit", edit)
                 or row["donor_unchanged"] is not True or row["tests_passed"] != 187
                 or not re.fullmatch("[a-f0-9]{64}", row["tests_sha256"])
@@ -196,10 +221,14 @@ def summaries(path):
                     raise ValueError("missing ThinLTO handoff")
         tests.add(row["tests_sha256"])
         scaling.check_compiler_observations(row, count)
-        scaling.check_graph_reads(row["graph_reads"], count, info["graph_read"])
-        if not all(item["graph_decoded"] for item in row["graph_reads"]):
-            raise ValueError("missing graph decode")
         measured = scaling.wave_metrics(row)
+        if stock:
+            check_stock(row, count, mode, info["metadata_bytes"])
+            measured["prepare_ms"] = median(s["seed_prepare_us"] for s in row["preparation"]) / 1000
+        else:
+            scaling.check_graph_reads(row["graph_reads"], count, info["graph_read"])
+            if not all(item["graph_decoded"] for item in row["graph_reads"]):
+                raise ValueError("missing graph decode")
         if storage:
             choice = dict(seed_selected=1, seed_loaded=1) if mode == "direct" else None
             if (row.get("selections") != [choice] * count
@@ -218,6 +247,8 @@ def summaries(path):
         result["remap_dependencies"] = info.get("remap_dependencies", False)
         result["wrapper_maps"] = info.get("wrapper_maps", False)
         result["cargo_jobs"] = info.get("cargo_jobs")
+        if stock:
+            result["prepare_ms"] = median(s["prepare_ms"] for s in samples)
         if storage:
             for k in ("shared_native_mib", "native_mib", "private_metadata_mib"):
                 result[k] = median(s[k] for s in samples)
@@ -254,12 +285,18 @@ def run(args):
     origin = roots[0] if args.include_producer else roots[-1]
     driver = DEST / "skyforge-rustc.exe"
     wrapper = DEST / "cargo-skyforge.exe"
+    stock = args.stock_wrapper is not None
+    if stock:
+        if args.observe or args.lean or args.graph_read != "control":
+            raise ValueError("unmodified rustc cannot report compiler experiment counters")
+        driver = Path(benchmark.output(env, "rustup", "which", "--toolchain", STABLE, "rustc"))
+        wrapper = args.stock_wrapper.resolve(strict=True)
     target = "target/seed"
     mappings = os.pathsep.join(map(str, sorted(roots)))
     if args.wrapper_maps:
         # Exercise the share subcommand's actual wrapper path. Rustflags
         # remain Cargo's. Keep different untracked root lists disjoint.
-        target = "target/sfm-" + hashlib.sha256(mappings.encode()).hexdigest()[:16]
+        target = "target/" + wrapper_target(roots)
         env.update(SKYFORGE_INTERNAL_MAP_DEPS="1", SKYFORGE_INTERNAL_ROOTS=mappings)
     elif args.remap_dependencies:
         # Explicit experiment only. Mapping every crate changes file!()
@@ -325,6 +362,7 @@ def run(args):
                 or baseline.resolve() != baseline or base not in baseline.parents):
             raise RuntimeError("unknown producer")
         snapshot = inventory(baseline)
+        size = sum(item[1] for p, item in snapshot.items() if p.name in {"dep-graph.bin", "query-cache.bin"})
         oss.emit(project=info["project"], revision=info["revision"], lock_sha256=info["lock_sha256"],
                  command=command, rustc=benchmark.output(env, "rustc", "-vV"),
                  cargo=benchmark.output(env, "cargo", "-Vv"), platform=platform.platform(),
@@ -334,9 +372,11 @@ def run(args):
                  baseline_files=len(snapshot), observe=args.observe, thin_audit=args.observe,
                  donor_mir=donor_mir, cargo_jobs=args.cargo_jobs,
                  remap_dependencies=args.remap_dependencies or args.wrapper_maps, wrapper_maps=args.wrapper_maps,
+                 stock=stock, metadata_bytes=size,
                  baseline_bytes=sum(v[1] for v in snapshot.values()))
         meter = Meter(CpuProfile(), timeline=True)
-        for trial, (mode, edit) in enumerate(design(args.first_edit, args.pairs), 1):
+        alternative = "borrowed" if stock else "direct"
+        for trial, (mode, edit) in enumerate(design(args.first_edit, args.pairs, alternative), 1):
             with tempfile.TemporaryDirectory(dir=base, prefix="wave-") as tmp_wave:
                 store = Path(tmp_wave).resolve()
                 unit = store / unit_name
@@ -348,8 +388,9 @@ def run(args):
                 baseline.rename(active)
                 for i, tree in enumerate(trees):
                     scaling.edit(tree, project, original, f"{edit:04x}{i:02x}")
-                child = dict(env, SKYFORGE_DIRECT_SEED="1" if mode == "direct" else "0",
-                             SKYFORGE_INTERNAL_STORE=str(store))
+                child = dict(env, SKYFORGE_INTERNAL_STORE=str(store))
+                child["SKYFORGE_BORROW_METADATA" if stock else "SKYFORGE_DIRECT_SEED"] = (
+                    "1" if mode == alternative else "0")
 
                 def invoke(tree):
                     return oss.timed_test(tree, dict(child, SKYFORGE_INTERNAL_SOURCE=str(tree)), command)
@@ -370,20 +411,30 @@ def run(args):
                                                  for log in outputs])
                     check_frontend(stats, len(trees))
                 reads, selected = [], []
+                if stock:
+                    stats.update(preparation=[scaling.measurement(out, "seed_prepare_us", "metadata_borrowed_bytes")
+                                              for out in outputs],
+                                 private_checkpoints=sum(scaling.measurement(out, "private_checkpoint")
+                                                         == {"private_checkpoint": 1} for out in outputs))
                 images = []
                 for tree, log, event in zip(trees, outputs, stats["events_us"]):
-                    wanted = "direct" if mode == "direct" else "baseline"
+                    wanted = "baseline" if mode == "fork" else mode
                     chosen = scaling.measurement(log, "seed_selected", "seed_loaded")
                     read = scaling.measurement(log, *scaling.GRAPH_READ_FIELDS)
-                    scaling.check_graph_reads([read], 1, args.graph_read)
+                    if not stock:
+                        scaling.check_graph_reads([read], 1, args.graph_read)
                     if (f"source={wanted}" not in log or "compile" not in event or "executable" not in event
                             or set(event).intersection(("harness", "run", "result"))
                             or (mode == "direct" and chosen != dict(seed_selected=1, seed_loaded=1))
-                            or (mode == "fork" and chosen is not None) or not read["graph_decoded"]):
+                            or (mode != "direct" and chosen is not None)
+                            or (stock and read is not None) or (not stock and not read["graph_decoded"])):
                         raise RuntimeError(f"unexpected {mode} compilation in {tree}\n{log[-3600:]}")
-                    reads.append(read)
+                    if not stock:
+                        reads.append(read)
                     selected.append(chosen)
                     images.append(oss.image(tree, target, log))
+                if stock:
+                    check_stock(dict(stats, graph_reads=reads, selections=selected), len(trees), mode, size)
                 with ThreadPoolExecutor(max_workers=len(trees)) as pool:
                     results = set(pool.map(lambda t, p: oss.verify(t, env, p, full=True), trees, images))
                 if len(results) != 1 or next(iter(results))[0] != 187:
@@ -410,6 +461,8 @@ if __name__ == "__main__":
     parser.add_argument("--pairs", type=int, default=4)
     parser.add_argument("--first-edit", type=int)
     parser.add_argument("--prime-cache", action="store_true", help="use fixture sccache only for preparation")
+    parser.add_argument("--stock-wrapper", type=Path, metavar="EXE",
+                        help="compare metadata links with copies using this wrapper and stock rustc")
     paths = parser.add_mutually_exclusive_group()
     paths.add_argument("--remap-dependencies", action="store_true",
                        help="apply encoded rustflags in an isolated fixture (changes absolute file!())")

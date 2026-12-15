@@ -122,15 +122,27 @@ fn info(_: &Path, m: &fs::Metadata) -> io::Result<((u64, u64), u64, u64)> {
 #[cfg(windows)]
 #[derive(Clone, Copy, Default, Hash, PartialEq, Eq)]
 #[repr(C)]
-struct FileId {
+pub(crate) struct FileId {
     volume: u64,
     id: [u8; 16],
 }
 
 #[cfg(windows)]
-#[allow(unsafe_code)]
 fn info(path: &Path, _: &fs::Metadata) -> io::Result<(FileId, u64, u64)> {
-    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_READ_ATTRIBUTES: u32 = 0x80;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x00200000;
+    let file = fs::File::options()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    file_info(&file)
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub(crate) fn file_info(file: &fs::File) -> io::Result<(FileId, u64, u64)> {
+    use std::os::windows::io::AsRawHandle;
     use std::{ffi::c_void, mem::size_of};
 
     #[derive(Default)]
@@ -151,14 +163,8 @@ fn info(path: &Path, _: &fs::Metadata) -> io::Result<(FileId, u64, u64)> {
             size: u32,
         ) -> i32;
     }
-    const FILE_READ_ATTRIBUTES: u32 = 0x80;
-    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x00200000;
     const FILE_STANDARD_INFO: i32 = 1;
     const FILE_ID_INFO: i32 = 18;
-    let file = fs::File::options()
-        .access_mode(FILE_READ_ATTRIBUTES)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)?;
     let handle = file.as_raw_handle();
     let mut standard = Standard::default();
     let mut id = FileId::default();
@@ -186,6 +192,61 @@ fn info(path: &Path, _: &fs::Metadata) -> io::Result<(FileId, u64, u64)> {
         standard.end_of_file as u64,
         standard.allocation_size as u64,
     ))
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub(crate) fn local_ntfs(file: &fs::File) -> bool {
+    use std::{ffi::c_void, os::windows::io::AsRawHandle, ptr::null_mut};
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFinalPathNameByHandleW(h: *mut c_void, path: *mut u16, len: u32, flags: u32) -> u32;
+        fn GetVolumeInformationByHandleW(
+            h: *mut c_void,
+            volume: *mut u16,
+            volume_len: u32,
+            serial: *mut u32,
+            max_component: *mut u32,
+            flags: *mut u32,
+            fs: *mut u16,
+            fs_len: u32,
+        ) -> i32;
+    }
+    const VOLUME_NAME_NT: u32 = 2;
+    let handle = file.as_raw_handle();
+    let mut name = [0; 1024];
+    let mut fs = [0; 32];
+    // SAFETY: the handle remains live, the two writable buffers are
+    // bounded in UTF-16 units, and unused optional outputs are null.
+    let size = unsafe {
+        if GetVolumeInformationByHandleW(
+            handle,
+            null_mut(),
+            0,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            fs.as_mut_ptr(),
+            fs.len() as u32,
+        ) == 0
+            || !fs[..5].iter().copied().eq("NTFS\0".encode_utf16())
+        {
+            return false;
+        }
+        GetFinalPathNameByHandleW(handle, name.as_mut_ptr(), name.len() as u32, VOLUME_NAME_NT)
+            as usize
+    };
+    if size == 0 || size >= name.len() {
+        return false;
+    }
+    let Ok(path) = String::from_utf16(&name[..size]) else {
+        return false;
+    };
+    path.strip_prefix(r"\Device\HarddiskVolume")
+        .and_then(|s| s.split_once('\\'))
+        .is_some_and(|(n, rest)| {
+            !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()) && !rest.contains(':')
+        })
 }
 
 #[cfg(test)]
