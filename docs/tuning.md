@@ -182,6 +182,77 @@ python @base --count 10 --rounds 3 --first-edit 7972 --object-batch fused --phas
 python tools/phase_costs.py tasks256-work10.jsonl --backend
 ```
 
+### Keeping linker inputs across commands
+
+Creating and removing thousands of hard links took appreciable kernel
+CPU, even though the files already shared their storage. In a second
+experiment the [driver](../patches/rustc/kept.rs) kept one link per
+content name under `.sf-objects-v1` in the output directory. It used the
+same optimization level, checkpoint schedule, codegen count and metadata
+policy for all of these measurements. Only Skyforge ran in these trials.
+
+| Strategy | Wall s | p95 s | Job CPU s | rustc CPU s | Kernel CPU s | Private resident GiB | Six waves s | Total CPU s |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| [Temporary names](results/windows/tuning/retained256-regular10.jsonl) | 7.72 | 8.44 | 73.46 | 64.84 | 27.95 | 5.76 | 47.09 | 457.08 |
+| [Retained names](results/windows/tuning/retained256-hold10.jsonl) | 6.88 | 8.01 | 66.60 | 57.70 | 20.66 | 5.75 | 42.87 | 421.94 |
+| [Retained names, five backend slots](results/windows/tuning/retained256-limited10.jsonl) | 7.00 | 7.91 | 59.70 | 51.17 | 17.62 | 5.60 | 43.47 | 376.09 |
+
+Medians cover six waves of ten edits. The p95 covers individual requests.
+Retaining the inputs reduced total wall time by 9.0% and total CPU by
+7.7%. Limiting concurrent backend work too brought the CPU reduction to
+17.7%. Between the temporary and retained runs, the median per-compiler
+span of object preparation dropped from 678 to 88 ms on deferred edits
+and from 1,432 to 814 ms on full checkpoints. Publication still needs
+its own work products. These spans exclude the final identity check at
+link time, which is included in wall time.
+
+Each compiler still selected its own 254 reusable units. The first
+temporary supplies the path for rustc's native helper inputs. LINK could
+read the other 253 through existing names. Of the 2,530 inputs per
+wave, 1,771 were direct file identity matches. Three targets had
+recreated their incremental histories after a diagnostic run. Their
+759 mappings needed a second content hash each time. This raised median
+logical reads from 416 to 444 MiB. The [three-worktree check](results/windows/tuning/retained256-compare3.jsonl)
+exercised this case on its own. No new aliases were created during
+these timed edits. The opening commands took 13.69, 11.92 and 13.48 s
+respectively. Switching from temporary to retained filenames can make
+LINK perform a full link.
+
+The experiment is restricted to trusted targets on local NTFS. It takes
+the existing exclusive output reservation and checks each compiler-selected
+object through a write-denying file handle. If file IDs differ, both
+objects must have the same length and BLAKE3 digest scoped to the unit.
+An unexpected file is left untouched. The final guard rechecks identity
+after rustc's directory cleanup and prevents replacement while LINK runs.
+Rustc only receives disposable names as outputs. To retain the original
+order the driver emits all local objects as verbatim linker arguments
+before local libraries. The build checks hashes of the pinned argument
+and allocator implementations. Fresh temporary objects are removed by
+verified handle on both success and failure.
+
+The directory will accept at most 512 links totaling at most 64 MiB,
+charging each file at full length. A full directory can still supply
+existing inputs. New misses use ordinary temporary staging. No directory
+entry is replaced or evicted, so old objects can stay pinned until Cargo
+cleans the target. The [compiler checks](../tools/check_experiment.py)
+exercise both limits, wrong bytes under a matching name, equal copies,
+an unrecognized directory, reversions, a failed link and stock rustc.
+
+To repeat on the prepared fixture, run one opening wave and edit with
+`--object-batch retain` to populate each directory first. Use a separate
+three-way `--diagnose` run and return to normal options to exercise
+regenerated object IDs. The exact counts depend on previous publications.
+
+```powershell
+$base = 'tools/scaling.py','run','--root','target/sf-scale','--modes','session',
+        '--timeline','--cpu-profile','--graph-writes','checkpoint','--incremental-link',
+        '--metadata-view','read','--stage-objects','digest','--phase-profile'
+python @base --count 3 --rounds 3 --first-edit 7995 --object-batch retain > retained256-compare3.jsonl
+python @base --count 10 --rounds 6 --first-edit 7999 --object-batch retain > retained256-hold10.jsonl
+python @base --count 10 --rounds 6 --first-edit 8006 --object-batch fused > retained256-regular10.jsonl
+python @base --count 10 --rounds 6 --first-edit 8013 --object-batch retain --phase-limit backend > retained256-limited10.jsonl
+```
+
 ### Reserving less memory for dependency metadata
 
 At ten worktrees the compiler's median private commitment at the end
