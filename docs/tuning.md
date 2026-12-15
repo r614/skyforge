@@ -10,17 +10,45 @@ settings and tool hashes. Timing and profiling runs are separate.
 
 ## Why reusing nearly every object still takes seconds
 
-The [one-worktree trace](results/windows/tuning/profile-one.jsonl) ran two
-edits. The second finished in 4.46 s. The [self-profile events](results/windows/tuning/profile-events.json)
-include 289 proc-macro calls taking 241 ms, 26,376 calls to lower code to
-HIR and about 300 ms dropping AST nodes. Rustc still has to expand the crate
-and resolve names. A macro can read files or its environment, even when its
-input tokens look identical.
+On the second edit in a [one-worktree self-profile](results/windows/tuning/profile-clean.jsonl),
+the build took 3.92 s. Expanding the crate took 849 ms, including 233 ms
+for 289 procedural macro calls. Rustc also lowered 26,376 owners to HIR.
+Macros can read files or their environment even when the input tokens
+look identical.
 
-Rustc also recorded 4,630 ms of intervals copying 254 work products out of
-the previous cache. Those intervals overlap across backend threads. Their
-sum exceeds the wall time of the whole build. They include filesystem waits
-and cannot be treated as CPU time saved by object reuse.
+### Checking for measurement overhead
+
+The [first trace](results/windows/tuning/profile-one.jsonl) combined the
+compiler's self-profiler and verbose pass timing. Its [event summary](results/windows/tuning/profile-events.json)
+appeared to show about 300 ms dropping syntax trees. Rustc
+[times each owner](https://github.com/rust-lang/rust/blob/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/compiler/rustc_ast_lowering/src/lib.rs#L778)
+and the [verbose timer](https://github.com/rust-lang/rust/blob/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/compiler/rustc_data_structures/src/profiling.rs#L825-L858)
+samples resident memory twice and prints a record for each timed scope.
+
+We retested with identical binaries and two edits per setting. The table
+reports milliseconds summed over events per build. Lowering includes
+the nested drop intervals. Never add those columns together.
+
+| Trace | Wall, s | Drop 25,738 owners, ms | Lower to HIR, ms | Expand crate, ms |
+| --- | ---: | ---: | ---: | ---: |
+| [Self-profile only](results/windows/tuning/profile-clean-events.json) | 4.08, 3.92 | 29, 30 | 367, 370 | 881, 849 |
+| [Both](results/windows/tuning/profile-both-events.json) | 4.33, 4.52 | 287, 292 | 652, 689 | 829, 920 |
+
+The apparent 10× difference in drop time is instrumentation overhead.
+The compiler still dropped all the same owners. Neither series measures
+a product speedup. The [combined run](results/windows/tuning/profile-both.jsonl)
+recorded 66 distinct pass names on each edit. Repeated pass names in
+the JSONL pass map keep the final value only. The event summaries above
+use `summarize summarize --json` from measureme on the two edited traces
+per setting, excluding the opening builds. Use `--count 1 --modes session
+--rounds 2 --cpu-profile --diagnose` with `--self-profile --first-edit 6970`
+or `--self-profile both --first-edit 7060`.
+
+In the first trace rustc also recorded 4,630 ms of intervals copying 254
+work products. The fresh self-profile recorded 276 and 357 ms for the
+same count. These events overlap across backend threads, include waits
+and vary with scheduling. Their sum can exceed the wall time of a build.
+They cannot be treated as CPU time saved by object reuse.
 
 The pinned compiler [materializes work products](https://github.com/rust-lang/rust/blob/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/compiler/rustc_codegen_ssa/src/back/write.rs)
 under temporary output names and publishes a separate incremental directory.

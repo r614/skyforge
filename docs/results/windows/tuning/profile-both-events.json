@@ -1,0 +1,326 @@
+[
+  {
+    "run_linker": {
+      "count": 1,
+      "inclusive_ms": 564.623,
+      "self_ms": 564.623
+    },
+    "expand_crate": {
+      "count": 1,
+      "inclusive_ms": 828.851,
+      "self_ms": 471.366
+    },
+    "codegen_copy_artifacts_from_incr_cache": {
+      "count": 254,
+      "inclusive_ms": 324.519,
+      "self_ms": 324.519
+    },
+    "drop_ast": {
+      "count": 25738,
+      "inclusive_ms": 286.629,
+      "self_ms": 286.629
+    },
+    "lower_to_hir": {
+      "count": 26376,
+      "inclusive_ms": 651.608,
+      "self_ms": 280.875
+    },
+    "expand_proc_macro": {
+      "count": 289,
+      "inclusive_ms": 230.276,
+      "self_ms": 230.276
+    },
+    "codegen_crate": {
+      "count": 1,
+      "inclusive_ms": 428.776,
+      "self_ms": 195.82
+    },
+    "LLVM_thinlto": {
+      "count": 1,
+      "inclusive_ms": 223.43,
+      "self_ms": 182.655
+    },
+    "copy_all_cgu_workproducts_to_incr_comp_cache_dir": {
+      "count": 1,
+      "inclusive_ms": 173.62,
+      "self_ms": 173.62
+    },
+    "late_resolve_crate": {
+      "count": 1,
+      "inclusive_ms": 144.528,
+      "self_ms": 134.919
+    },
+    "incr_comp_encode_dep_graph": {
+      "count": 1794914,
+      "inclusive_ms": 119.254,
+      "self_ms": 119.254
+    },
+    "<unknown>": {
+      "count": 0,
+      "inclusive_ms": 83.704,
+      "self_ms": 83.705
+    },
+    "metadata_register_crate": {
+      "count": 314,
+      "inclusive_ms": 232.642,
+      "self_ms": 80.948
+    },
+    "encode_query_results_for": {
+      "count": 58,
+      "inclusive_ms": 69.107,
+      "self_ms": 69.107
+    },
+    "incr_comp_load_dep_graph": {
+      "count": 1,
+      "inclusive_ms": 65.194,
+      "self_ms": 65.194
+    },
+    "LLVM_passes": {
+      "count": 1,
+      "inclusive_ms": 60.128,
+      "self_ms": 60.128
+    },
+    "incr_comp_finalize_session_directory": {
+      "count": 1,
+      "inclusive_ms": 59.075,
+      "self_ms": 59.075
+    },
+    "MIR_borrow_checking": {
+      "count": 1,
+      "inclusive_ms": 115.087,
+      "self_ms": 57.682
+    },
+    "LLVM_lto_optimize": {
+      "count": 2,
+      "inclusive_ms": 55.255,
+      "self_ms": 55.255
+    },
+    "monomorphization_collector_graph_walk": {
+      "count": 1,
+      "inclusive_ms": 106.357,
+      "self_ms": 54.192
+    },
+    "typeck_root": {
+      "count": 1,
+      "inclusive_ms": 76.233,
+      "self_ms": 53.024
+    },
+    "incr_comp_load_dep_graph_reverse_index": {
+      "count": 219,
+      "inclusive_ms": 48.364,
+      "self_ms": 48.364
+    },
+    "incr_comp_query_cache_promotion": {
+      "count": 1,
+      "inclusive_ms": 131.269,
+      "self_ms": 47.566
+    },
+    "LLVM_thin_lto_import": {
+      "count": 2,
+      "inclusive_ms": 45.803,
+      "self_ms": 45.803
+    },
+    "live_symbols_and_ignored_derived_traits": {
+      "count": 1,
+      "inclusive_ms": 99.544,
+      "self_ms": 44.343
+    },
+    "link_binary": {
+      "count": 1,
+      "inclusive_ms": 637.591,
+      "self_ms": 40.689
+    },
+    "LLVM_thin_lto_global_analysis": {
+      "count": 1,
+      "inclusive_ms": 40.648,
+      "self_ms": 40.648
+    },
+    "LLVM_module_codegen_emit_obj": {
+      "count": 2,
+      "inclusive_ms": 40.521,
+      "self_ms": 40.521
+    },
+    "LLVM_module_optimize": {
+      "count": 1,
+      "inclusive_ms": 37.603,
+      "self_ms": 37.603
+    },
+    "type_check_crate": {
+      "count": 1,
+      "inclusive_ms": 294.393,
+      "self_ms": 33.635
+    },
+    "cgu_partitioning_place_items": {
+      "count": 1,
+      "inclusive_ms": 45.043,
+      "self_ms": 32.843
+    },
+    "incr_comp_serialize_result_cache": {
+      "count": 1,
+      "inclusive_ms": 74.964,
+      "self_ms": 5.801
+    }
+  },
+  {
+    "run_linker": {
+      "count": 1,
+      "inclusive_ms": 555.429,
+      "self_ms": 555.429
+    },
+    "expand_crate": {
+      "count": 1,
+      "inclusive_ms": 919.739,
+      "self_ms": 527.546
+    },
+    "codegen_copy_artifacts_from_incr_cache": {
+      "count": 254,
+      "inclusive_ms": 331.462,
+      "self_ms": 331.462
+    },
+    "lower_to_hir": {
+      "count": 26376,
+      "inclusive_ms": 688.948,
+      "self_ms": 302.306
+    },
+    "drop_ast": {
+      "count": 25738,
+      "inclusive_ms": 292.04,
+      "self_ms": 292.04
+    },
+    "expand_proc_macro": {
+      "count": 289,
+      "inclusive_ms": 259.551,
+      "self_ms": 259.551
+    },
+    "copy_all_cgu_workproducts_to_incr_comp_cache_dir": {
+      "count": 1,
+      "inclusive_ms": 192.254,
+      "self_ms": 192.254
+    },
+    "LLVM_thinlto": {
+      "count": 1,
+      "inclusive_ms": 234.422,
+      "self_ms": 190.054
+    },
+    "codegen_crate": {
+      "count": 1,
+      "inclusive_ms": 448.881,
+      "self_ms": 181.405
+    },
+    "late_resolve_crate": {
+      "count": 1,
+      "inclusive_ms": 177.338,
+      "self_ms": 166.333
+    },
+    "incr_comp_encode_dep_graph": {
+      "count": 1794914,
+      "inclusive_ms": 124.454,
+      "self_ms": 124.454
+    },
+    "<unknown>": {
+      "count": 0,
+      "inclusive_ms": 90.685,
+      "self_ms": 90.686
+    },
+    "metadata_register_crate": {
+      "count": 314,
+      "inclusive_ms": 234.394,
+      "self_ms": 83.11
+    },
+    "encode_query_results_for": {
+      "count": 58,
+      "inclusive_ms": 71.805,
+      "self_ms": 71.805
+    },
+    "incr_comp_load_dep_graph": {
+      "count": 1,
+      "inclusive_ms": 66.29,
+      "self_ms": 66.29
+    },
+    "monomorphization_collector_graph_walk": {
+      "count": 1,
+      "inclusive_ms": 128.053,
+      "self_ms": 65.507
+    },
+    "typeck_root": {
+      "count": 1,
+      "inclusive_ms": 86.549,
+      "self_ms": 62.056
+    },
+    "MIR_borrow_checking": {
+      "count": 1,
+      "inclusive_ms": 120.684,
+      "self_ms": 60.965
+    },
+    "incr_comp_finalize_session_directory": {
+      "count": 1,
+      "inclusive_ms": 58.237,
+      "self_ms": 58.237
+    },
+    "LLVM_lto_optimize": {
+      "count": 2,
+      "inclusive_ms": 54.565,
+      "self_ms": 54.565
+    },
+    "incr_comp_query_cache_promotion": {
+      "count": 1,
+      "inclusive_ms": 141.744,
+      "self_ms": 51.058
+    },
+    "incr_comp_load_dep_graph_reverse_index": {
+      "count": 219,
+      "inclusive_ms": 50.483,
+      "self_ms": 50.483
+    },
+    "live_symbols_and_ignored_derived_traits": {
+      "count": 1,
+      "inclusive_ms": 114.556,
+      "self_ms": 50.396
+    },
+    "LLVM_thin_lto_import": {
+      "count": 2,
+      "inclusive_ms": 46.561,
+      "self_ms": 46.561
+    },
+    "LLVM_thin_lto_global_analysis": {
+      "count": 1,
+      "inclusive_ms": 44.248,
+      "self_ms": 44.248
+    },
+    "link_binary": {
+      "count": 1,
+      "inclusive_ms": 630.857,
+      "self_ms": 40.311
+    },
+    "LLVM_passes": {
+      "count": 1,
+      "inclusive_ms": 39.239,
+      "self_ms": 39.239
+    },
+    "LLVM_module_codegen_emit_obj": {
+      "count": 2,
+      "inclusive_ms": 38.971,
+      "self_ms": 38.971
+    },
+    "cgu_partitioning_place_items": {
+      "count": 1,
+      "inclusive_ms": 52.015,
+      "self_ms": 38.24
+    },
+    "LLVM_module_optimize": {
+      "count": 1,
+      "inclusive_ms": 37.67,
+      "self_ms": 37.67
+    },
+    "type_check_crate": {
+      "count": 1,
+      "inclusive_ms": 310.722,
+      "self_ms": 32.503
+    },
+    "incr_comp_serialize_result_cache": {
+      "count": 1,
+      "inclusive_ms": 77.92,
+      "self_ms": 6.038
+    }
+  }
+]
