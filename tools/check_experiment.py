@@ -502,7 +502,7 @@ def group_test(root):
 
     def compile(value, *, second=1, heavy=False, renamed=False, mode="keep", reused=False, fail=False,
                 helper=None, extra=0, delta=(0, 0, 0), drop_first=False, direct=0, colocated=0,
-                shared=0, published=0, bad_link=False, anchors=None):
+                shared=0, published=0, bad_link=False, anchors=None, stage="group"):
         names = [f"m{i}" for i in range(count + extra)]
         if drop_first:
             names.pop(0)
@@ -543,7 +543,7 @@ def group_test(root):
         suffix = ""
         if anchors is not None:
             suffix = "-fedcba9876543210"
-            env.update(SKYFORGE_OBJECT_STAGE="group", SKYFORGE_MSVC_INCREMENTAL="force")
+            env.update(SKYFORGE_OBJECT_STAGE=stage, SKYFORGE_MSVC_INCREMENTAL="force")
             cmd.extend(["-C", f"extra-filename={suffix}"])
         if bad_link:
             cmd.extend(["-C", f"linker={root / 'missing-linker.exe'}"])
@@ -561,7 +561,7 @@ def group_test(root):
         subprocess.run([root / f"groups{suffix}.exe"], cwd=root, env=env, check=True, stdout=subprocess.PIPE)
         if anchors is not None:
             observed = measurement(result.stderr, "anchors")
-            if observed != (dict(anchors=8) if anchors else None):
+            if observed != (dict(anchors=anchors) if anchors >= 0 else None):
                 raise RuntimeError(f"unexpected link input renames at {value}: {observed}")
         folder, = (p for p in inc.glob("*/s-*") if p.is_dir() and not p.name.endswith("-working"))
         objects = {p.name: hashlib.sha256(p.read_bytes()).digest() for p in folder.glob("*.o")}
@@ -785,19 +785,34 @@ def group_test(root):
     print("Verified concurrent publications from four independent compilers")
 
     inc = root / "anchored"
-    before, _ = compile(72, mode="adapt", anchors=True)
-    added, _ = compile(73, mode="adapt", anchors=True, extra=1, reused=True, delta=(1, 0, 0))
-    compile(74, mode="adapt", anchors=True, fail=True)
-    after, _ = compile(74, mode="adapt", anchors=True, reused=True, delta=(0, 1, 0))
+    before, _ = compile(72, mode="adapt", anchors=8)
+    added, _ = compile(73, mode="adapt", anchors=8, extra=1, reused=True, delta=(1, 0, 0))
+    compile(74, mode="adapt", anchors=8, fail=True)
+    after, _ = compile(74, mode="adapt", anchors=8, reused=True, delta=(0, 1, 0))
     if before.keys() != after.keys() or len(before.keys() & added.keys()) != 7:
         raise RuntimeError("temporary names changed the underlying cached object names")
     blocked = root / "groups-fedcba9876543210.-gconflict.--.rcgu.o"
     blocked.write_bytes(b"reserved")
-    compile(75, mode="adapt", anchors=False, reused=True)
+    compile(75, mode="adapt", anchors=-1, reused=True)
     if blocked.read_bytes() != b"reserved":
         raise RuntimeError("the linker touched an occupied alias")
     blocked.unlink()
-    compile(76, mode="adapt", anchors=True, reused=True)
+    compile(76, mode="adapt", anchors=8, reused=True)
+    stable = dict(mode="adapt", stage="delta", reused=True)
+    _, path = compile(77, **stable, anchors=0)
+    original = path.read_bytes()
+    _, path = compile(78, **stable, anchors=1, extra=1, delta=(1, 0, 0))
+    compile(79, **stable, anchors=1, extra=1)
+    _, path = compile(80, **stable, anchors=0, delta=(0, 1, 0))
+    hint = path.parent / "skyforge-link-v1.bin"
+    if hint.read_bytes() != original or hint.samefile(path):
+        raise RuntimeError("lost the independent original grouping")
+    replace_hint(hint.name, original[:-1])
+    _, path = compile(81, **stable, anchors=0, extra=1, delta=(1, 0, 0))
+    if (path.parent / hint.name).read_bytes() != path.read_bytes():
+        raise RuntimeError("incomplete temporary naming hint did not reset")
+    compile(82, **stable, anchors=1, delta=(0, 1, 0))
+    compile(83, **stable, anchors=0, extra=1, delta=(1, 0, 0))
     if list(root.glob("*.--.rcgu.o")) or (root / ".sf-temporaries").exists():
         raise RuntimeError("a staged object or reservation survived linking")
     print("Verified temporary group names, compiler recovery, collision fallback and object cleanup")

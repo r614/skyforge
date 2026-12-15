@@ -1120,24 +1120,37 @@ It checks older inputs against the previous session by file identity.
 The normal reservation and timestamp checks still apply. An occupied
 destination cannot be replaced.
 
+The `delta` variant keeps a separate copy of the original grouping in the
+private session (12,836 bytes for this crate). It renames a temporary
+object only if that group now has a different name. The root modules
+must match one to one and no destination may coincide with a different
+source object. The compiler starts a new naming baseline when the old
+one is absent, incomplete or incompatible. No link naming hint is used
+for code generation or shared with another worktree.
+
 Three warm checkouts alternately extracted and removed a helper submodule
-for six waves. Both runs retained 4,524 of 4,608 objects by file identity.
-LINK's own messages confirmed all 18 full links and all 18 updates.
-Each full link also launched a second LINK process. Opening commands
-are separate. Entering group mode required three full links.
+for six waves. All three runs retained 4,524 of 4,608 objects by file
+identity. LINK's messages confirmed all 18 full links in the tag run
+and all 36 updates in the other two. Each full link also launched a
+second LINK process. Opening commands are separate. Both transitions
+between schemes required three full links.
 
 | Temporary naming | Updates | Median wall, s | Job CPU, s | rustc CPU, s | Linker CPU, s | Job reads, MiB | Six waves, s |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | [Invocation tag](results/windows/tuning/pool256-taglink3.jsonl) | 0 | 5.79 | 23.11 | 16.70 | 2.62 | 1,004 | 34.80 |
 | [Group](results/windows/tuning/pool256-groupprobe3.jsonl) | 18 | 5.66 | 22.31 | 17.54 | 0.81 | 130 | 39.84 |
+| [Delta](results/windows/tuning/pool256-deltaprobe3.jsonl) | 18 | 5.43 | 21.64 | 17.14 | 0.77 | 131 | 32.95 |
 
 One group wave took 11.70 s. The six-wave total regressed even though
-linker CPU fell. These diagnostics include pass timers and file probes.
+linker CPU fell. Delta reduced the number of temporary renames from 4,608
+to nine. Its six edited waves finished in 5.39–5.49 s. These diagnostics
+include pass timers and file probes.
 To repeat on a prepared root, run `tools/scaling.py run` with `--count
 3 --modes session --incremental-link --edit-pattern module --cgu-groups
 pool --rounds 6 --diagnose --cpu-profile --timeline`. Keep flags constant
-between `--stage-objects tag --first-edit 7380` and `--stage-objects group
---first-edit 7390`. Allow an earlier command to warm the diagnostic
+between `--stage-objects tag --first-edit 7380`, `--stage-objects group
+--first-edit 7390` and `--stage-objects delta --first-edit 7397`.
+Allow an earlier command to warm the diagnostic
 configuration and the placement plan.
 
 ### Trading concurrency for CPU and memory

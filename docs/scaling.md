@@ -499,6 +499,7 @@ python tools/check_experiment.py
 if ($LASTEXITCODE) { throw 'Compiler checks failed' }
 python tools/bench_warm.py cargo --root target/sf-mod --worktrees-root C:\sf-mod --study module --batch 1 --timeline --first-edit 7200
 python tools/bench_warm.py cargo --root target/sf-pool --worktrees-root C:\sf-pool --study pool --batch 1 --timeline --first-edit 7290
+python tools/bench_warm.py cargo --root target/sf-delta --worktrees-root C:\sf-delta --study delta --batch 1 --timeline --first-edit 7410
 python tools/bench_warm.py cargo --root target/sf-mix --worktrees-root C:\sf-mix --study mixed --widths 10 --batch 1 --timeline --first-edit 7230
 python tools/bench_warm.py cargo --root target/sf-fn --worktrees-root C:\sf-fn --study function64 --batch 1 --timeline --first-edit 7103
 python tools/bench_warm.py cargo --root target/sf-fed --worktrees-root C:\sf-fed --study feedback64 --widths 3 --batch 1 --timeline --first-edit 7180
@@ -513,6 +514,8 @@ The `pool` study repeats the module workload with a
 The first Skyforge worktree records the layout during priming. Later
 widths start with ordinary private compiler histories in every worktree
 and can consult the same original publication.
+The `delta` study adds [stable object filenames](tuning.md#keeping-link-incremental-after-a-module-change)
+and development-only incremental MSVC links to the Skyforge arm.
 Use `feedback` or `feedback64` to test the same policy with ordinary
 local edits at the default or 64 units, respectively. In these studies
 the report also shows the observed LLVM decisions per edited wave.

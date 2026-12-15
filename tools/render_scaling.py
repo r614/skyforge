@@ -77,6 +77,11 @@ def compact(path):
     if pattern == "single" and units is None and not options:
         study = "local"
     elif (info["project"] == "cargo" and pattern == "module" and units is None
+          and incremental == "force"
+          and options == {"SKYFORGE_CGU_GROUPS": "pool", "SKYFORGE_OBJECT_STAGE": "delta"}):
+        study = "delta"
+        feedback = True
+    elif (info["project"] == "cargo" and pattern == "module" and units is None
           and options == {"SKYFORGE_CGU_GROUPS": "pool"}):
         study = "pool"
         feedback = True
@@ -157,7 +162,7 @@ def render(paths, *, collection=False):
     if not studies or (len(studies) != 1 and not collection):
         raise ValueError("expected a single study unless --collection is selected")
     result = [comparison(sorted(studies[study], key=lambda pair: pair[1][0]["agents"]))
-              for study in ("local", "module", "pool", "mixed", "feedback", "function64", "feedback64")
+              for study in ("local", "module", "pool", "delta", "mixed", "feedback", "function64", "feedback64")
               if study in studies]
     return PAGE.replace("__DATA__", json.dumps(result, separators=(",", ":")).replace("<", "\\u003c"))
 
@@ -285,6 +290,7 @@ const cases={edit:"Edited",unchanged:"Unchanged",open:"First edit on entry"};
 let scenario="edit";
 let data,widths;
 const studyNames={local:"Local edit",module:"Add or remove a module",pool:"Module edit · shared layout",mixed:"One module change per wave",
+ delta:"Module edit · incremental LINK",
  feedback:"Local edit · compiler feedback",function64:"Isolate a function · 64 units",feedback64:"Compiler feedback · 64 units"};
 for(const item of studies)$("study").add(new Option(studyNames[item.study],item.study));
 $("studyLabel").hidden=studies.length===1;
@@ -306,7 +312,7 @@ $("linkageLabel").hidden=$("linkage").length===1;
 $("host").textContent="Windows  ·  "+data.cores+" logical CPUs  ·  "+data.ram+" GiB RAM";
 $("description").textContent=data.project+" @ "+data.rev+"  /  Independent Git worktrees, synchronized starts, incremental release compilation.";
 if(data.study==="local")$("description").textContent+=" Each worktree changes the same function differently.";
-if(data.study==="module"||data.study==="pool") {
+if(["module","pool","delta"].includes(data.study)) {
  $("description").textContent+=" Each edit adds or removes a helper submodule. Skyforge runs an experimental compiler that tries to place new code with its caller. All three modes use the default codegen unit count.";
 }
 if(data.study==="mixed") {
@@ -317,9 +323,10 @@ if(data.study==="function64") {
 }
 if(data.study==="feedback64")$("description").textContent+=" All modes use 64 codegen units.";
 if(data.feedback)$("description").textContent+=" The experimental compiler can separate a repeatedly edited module after an expensive LLVM rebuild.";
-if(data.study==="pool") {
+if(data.study==="pool"||data.study==="delta") {
  $("description").textContent+=" A worktree with no local layout can check a shared placement hint against its own compiler history.";
 }
+if(data.study==="delta")$("description").textContent+=" The driver keeps a private layout to stabilize changed object filenames for LINK.";
 $("command").textContent=data.command;
 $("details").textContent=data.compiler+"  ·  "+data.cache+". Each target was primed before measurement. The harness checked every edit and ran all "+data.runs[0].passed+" selected tests per final binary outside timing. The first edit on entry includes Skyforge session setup. Later commands reuse the prepared session.";
 if (data.rebuilt) $("details").textContent+=" The report includes different Skyforge builds. Compare the three modes within a width and comparison.";
@@ -531,7 +538,7 @@ function draw(){
  const interactive=scenario==="edit"&&rows.some(r=>r.processes.some(Boolean));
  $("note").textContent=(interactive?"Select a dot to inspect that wave. ":"Each dot is one wave. ")+note+
   " The right column compares each mode with Cargo at the same width.";
- if(data.study==="pool"&&scenario!=="unchanged"){
+ if((data.study==="pool"||data.study==="delta")&&scenario!=="unchanged"){
   const counts=rows.filter(r=>r.mode==="session").map(r=>r.agents+" worktrees, "+
    (r.layout_shared??0)+" of "+(r.agents*r.trials)+" compiles");
   $("note").textContent+=" Skyforge accepted a shared layout in these builds ("+counts.join(" · ")+").";

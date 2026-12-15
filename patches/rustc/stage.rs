@@ -78,7 +78,7 @@ pub fn reserve(config: &Config) {
                 .ok()
                 .map(|_| Reservation::Directory(dir))
         }
-        Ok("tag" | "group") => reserve_tag(out),
+        Ok("tag" | "group" | "delta") => reserve_tag(out),
         _ => None,
     };
 }
@@ -164,13 +164,18 @@ pub fn anchor(
     products: &WorkProductMap,
     move_if_vacant: fn(&Path, &Path) -> bool,
 ) {
-    if env::var("SKYFORGE_OBJECT_STAGE").as_deref() != Ok("group") || suffix() != ".--.rcgu.o" {
+    let delta = match env::var("SKYFORGE_OBJECT_STAGE").as_deref() {
+        Ok("delta") => true,
+        Ok("group") => false,
+        _ => return,
+    };
+    if suffix() != ".--.rcgu.o" {
         return;
     }
     let (Some(incr), Some(stage)) = (incr, current()) else {
         return;
     };
-    let Some(mut names) = rustc_monomorphize::layout::anchors(incr, products) else {
+    let Some(mut names) = rustc_monomorphize::layout::anchors(incr, products, delta) else {
         return;
     };
     let OutFileName::Real(exe) = rustc_session::output::out_filename(
@@ -191,7 +196,7 @@ pub fn anchor(
     }
     let mut moves = Vec::with_capacity(names.len());
     for module in &mut modules.modules {
-        let Some(first) = names.remove(&module.name) else {
+        let Some(name) = names.remove(&module.name) else {
             return;
         };
         let Some(path) = module.object.as_mut() else {
@@ -199,13 +204,17 @@ pub fn anchor(
         };
         if path.parent() != Some(stage.as_path())
             || *path != outputs.temp_path_for_cgu(OutputType::Object, &module.name)
-            || prior.is_some_and(|time| identifiable(path, &module.name, incr, time).is_none())
         {
             return;
         }
-        // Separate namespace from every rustc-generated object. Decoding
-        // validates the 25-character names and their unique membership.
-        let alias = outputs.temp_path_for_cgu(OutputType::Object, &format!("-g{first}"));
+        if name == module.name {
+            continue;
+        }
+        if prior.is_some_and(|time| identifiable(path, &module.name, incr, time).is_none()) {
+            return;
+        }
+        // Decoding guarantees disjoint source and destination names.
+        let alias = outputs.temp_path_for_cgu(OutputType::Object, &name);
         moves.push((path, alias));
     }
     let mut changed = 0;

@@ -175,12 +175,13 @@ class Scaling(unittest.TestCase):
                                                         SKYFORGE_BATCH_CGU="overlap"))
         args.stage_objects = "tag"
         self.assertEqual(scaling.experiment(args)["SKYFORGE_OBJECT_STAGE"], "tag")
-        args.stage_objects = "group"
-        with self.assertRaises(ValueError):
-            scaling.experiment(args)
-        args.cgu_groups = "pool"
-        self.assertEqual(scaling.experiment(args)["SKYFORGE_OBJECT_STAGE"], "group")
-        args.cgu_groups = None
+        for name in ("group", "delta"):
+            args.stage_objects = name
+            with self.assertRaises(ValueError):
+                scaling.experiment(args)
+            args.cgu_groups = "pool"
+            self.assertEqual(scaling.experiment(args)["SKYFORGE_OBJECT_STAGE"], name)
+            args.cgu_groups = None
         args.stage_objects = "tag"
         args.prefetch_hir = True
         args.frontend_jobs = 1
@@ -417,7 +418,7 @@ class Scaling(unittest.TestCase):
                 render_scaling.render([control, path], collection=True)
 
     def test_canonical_study_commands(self):
-        for study in ("local", "module", "mixed", "pool", "feedback", "function64", "feedback64"):
+        for study in ("local", "module", "mixed", "pool", "delta", "feedback", "function64", "feedback64"):
             with self.subTest(study=study), tempfile.TemporaryDirectory() as tmp:
                 args = SimpleNamespace(study=study, project="cargo", root=Path(tmp), batch=1,
                                        widths=[3, 5], rounds=6, first_edit=100, prepared=False,
@@ -433,8 +434,9 @@ class Scaling(unittest.TestCase):
                 steps = [call.args[0][3:] for call in run.call_args_list]
                 prime = [s for s in steps if s[0] == "prime"]
                 timed = [s for s in steps if s[0] == "run"]
-                self.assertEqual(len(prime), {"local": 1, "pool": 4}.get(study, 2))
-                if study == "pool":
+                pool = study in ("pool", "delta")
+                self.assertEqual(len(prime), 4 if pool else 1 if study == "local" else 2)
+                if pool:
                     controls, donor, peers, again = prime
                     self.assertEqual(controls[controls.index("--modes") + 1:][:2], ["cargo", "sccache"])
                     self.assertEqual(donor[donor.index("--count") + 1], "1")
@@ -449,14 +451,16 @@ class Scaling(unittest.TestCase):
                 for s in prime + timed:
                     self.assertEqual("--codegen-units" in s, study in ("function64", "feedback64"))
                     self.assertEqual("--timeline" in s, s[0] == "run")
-                    donor = study == "pool" and s[0] == "prime" and s[s.index("--count") + 1] == "1"
+                    donor = pool and s[0] == "prime" and s[s.index("--count") + 1] == "1"
+                    self.assertEqual("--stage-objects" in s, study == "delta" and s[0] == "run")
+                    self.assertEqual("--incremental-link" in s, study == "delta" and s != prime[0])
                     self.assertEqual("--cgu-groups" in s,
                                      donor or (s[0] == "run" and study not in ("local", "function64")))
                     if "--cgu-groups" in s:
-                        self.assertEqual(s[s.index("--cgu-groups") + 1], "pool" if study == "pool" else "feedback")
-                    self.assertEqual("--edit-pattern" in s, s[0] == "run" and study in ("module", "mixed", "pool"))
+                        self.assertEqual(s[s.index("--cgu-groups") + 1], "pool" if pool else "feedback")
+                    self.assertEqual("--edit-pattern" in s, s[0] == "run" and (pool or study in ("module", "mixed")))
                     if "--edit-pattern" in s:
-                        self.assertEqual(s[s.index("--edit-pattern") + 1], "module" if study == "pool" else study)
+                        self.assertEqual(s[s.index("--edit-pattern") + 1], "module" if pool else study)
                     self.assertEqual("--isolate-cgu" in s, s[0] == "run" and study == "function64")
 
     def test_low_cpu_intervals(self):

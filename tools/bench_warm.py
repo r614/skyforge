@@ -23,11 +23,13 @@ def bench(args):
     if not shutil.which("sccache"):
         raise RuntimeError("sccache is required for the three-way comparison")
     windows = sys.platform == "win32"
-    if args.incremental_link and not windows:
+    incremental = args.incremental_link or args.study == "delta"
+    if incremental and not windows:
         raise ValueError("this linker trial needs Windows MSVC")
     if args.timeline and not windows:
         raise ValueError("timeline sampling needs Windows Job counters")
     profile, changes = [], []
+    pool = args.study in ("pool", "delta")
     if args.study != "local":
         if args.project != "cargo" or not windows:
             raise ValueError("the experimental placement studies use Cargo on Windows MSVC")
@@ -36,11 +38,13 @@ def bench(args):
         if args.study == "function64":
             changes = ["--isolate-cgu", "one"]
             scaling.launcher({"SKYFORGE_CGU_ISOLATION": "one"})
-        elif args.study in ("module", "mixed", "pool", "feedback", "feedback64"):
-            groups = "pool" if args.study == "pool" else "feedback"
+        elif pool or args.study in ("module", "mixed", "feedback", "feedback64"):
+            groups = "pool" if pool else "feedback"
             changes = ["--cgu-groups", groups]
-            if args.study in ("module", "mixed", "pool"):
+            if pool or args.study in ("module", "mixed"):
                 changes.extend(["--edit-pattern", "mixed" if args.study == "mixed" else "module"])
+            if args.study == "delta":
+                changes.extend(["--stage-objects", "delta"])
             scaling.launcher({"SKYFORGE_CGU_GROUPS": groups})
         else:
             raise ValueError("unknown study")
@@ -51,7 +55,7 @@ def bench(args):
         cmd = [sys.executable, "-u", Path(scaling.__file__), action, *options, "--root", args.root]
         subprocess.run(cmd, check=True, stdout=output)
 
-    link = ["--incremental-link"] if args.incremental_link else []
+    link = ["--incremental-link"] if incremental else []
     if not args.prepared:
         paths = ["--worktrees-root", args.worktrees_root] if args.worktrees_root else []
         step("prepare", args.project, "--count", str(max(widths)), *paths)
@@ -71,7 +75,7 @@ def bench(args):
             # Start each width from warm ordinary rustc placement. An earlier
             # width can leave both a grouping hint and a different last edit.
             warm = ["--count", str(width), "--batch", str(args.batch)]
-            if args.study == "pool" and not files:
+            if pool and not files:
                 # Record a single donor during the first warm-up. Prime
                 # later widths with ordinary placement everywhere, including
                 # the donor. They can still consult that initial publication.
@@ -106,8 +110,9 @@ if __name__ == "__main__":
     parser.add_argument("--batch", type=int, default=3, help="parallelism during priming only")
     parser.add_argument("--rounds", type=int, default=6)
     parser.add_argument("--first-edit", type=int, default=1)
-    parser.add_argument("--study", choices=("local", "module", "mixed", "pool", "feedback", "function64", "feedback64"),
-                        default="local", help="ordinary edits, helper submodules, or experimental code placement")
+    parser.add_argument("--study", choices=("local", "module", "mixed", "pool", "delta", "feedback",
+                                            "function64", "feedback64"),
+                        default="local", help="delta adds experimental incremental MSVC links to the pool study")
     parser.add_argument("--incremental-link", action="store_true",
                         help="measure experimental MSVC linking in the Skyforge arm only")
     parser.add_argument("--timeline", action="store_true", help="include detailed Windows resource samples")

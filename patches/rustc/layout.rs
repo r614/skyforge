@@ -68,14 +68,40 @@ pub(crate) fn lookup(products: &WorkProductMap) -> Option<Vec<u8>> {
     bytes(&slot(products, false)?)
 }
 
-/// Validate the working session's own grouping against the products just
-/// produced by the backend. Never consult a previous or shared hint here.
+/// Only the working session's verified layout identifies current groups.
+/// Delta naming remembers one additional layout in the private session.
+/// This extra layout is never published to the pool or used for codegen.
 pub fn anchors(
     session: &IncrCompSession,
     products: &WorkProductMap,
+    delta: bool,
 ) -> Option<std::collections::BTreeMap<String, String>> {
+    use crate::partitioning::groups;
+    const LINK: &str = "skyforge-link-v1.bin";
     let b = bytes(&session.new_session_directory.join(NAMED))?;
-    crate::partitioning::groups::anchors(&b, products)
+    let mut current = groups::anchors(&b, products)?;
+    if !delta {
+        for root in current.values_mut() {
+            root.insert_str(0, "-g");
+        }
+        return Some(current);
+    }
+    let saved = session
+        .old_session_directory
+        .as_ref()
+        .and_then(|dir| bytes(&dir.join(LINK)))
+        .and_then(|old| Some((groups::link_names(&old, &current)?, old)));
+    let (names, baseline) = saved.unwrap_or_else(|| {
+        for (name, root) in &mut current {
+            root.clone_from(name);
+        }
+        (current, b)
+    });
+    File::create_new(session.new_session_directory.join(LINK))
+        .ok()?
+        .write_all(&baseline)
+        .ok()?;
+    Some(names)
 }
 
 /// A copy of an advisory grouping, held from codegen completion until

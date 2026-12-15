@@ -102,6 +102,29 @@ pub(crate) fn anchors(bytes: &[u8], products: &WorkProductMap) -> Option<BTreeMa
     Some(result)
 }
 
+/// The original layout can only suggest temporary filenames. Its
+/// entire set of roots must agree with the verified current partition.
+/// Refuse aliases that would collide with a different current object.
+pub(crate) fn link_names(
+    baseline: &[u8],
+    current: &BTreeMap<String, String>,
+) -> Option<BTreeMap<String, String>> {
+    let mut by_root = BTreeMap::new();
+    parse(baseline, &[], true, current.len(), |key, first| {
+        by_root.insert(first.to_owned(), key.to_owned());
+        Some(())
+    })?;
+    let mut mapped = BTreeMap::new();
+    for (key, first) in current {
+        let alias = by_root.remove(first)?;
+        if alias != *key && current.contains_key(&alias) {
+            return None;
+        }
+        mapped.insert(key.clone(), alias);
+    }
+    Some(mapped)
+}
+
 fn decode<'a>(
     bytes: &'a [u8],
     current: &[&'a str],
@@ -109,7 +132,21 @@ fn decode<'a>(
     products: &WorkProductMap,
     mut visit: impl FnMut(&str, &str),
 ) -> Option<(Vec<Vec<u16>>, Vec<&'a str>)> {
-    let cap = products.len();
+    parse(bytes, current, named, products.len(), |name, first| {
+        let id = WorkProductId::from_cgu_name(name);
+        products.get(&id).filter(|wp| wp.cgu_name == name)?;
+        visit(name, first);
+        Some(())
+    })
+}
+
+fn parse<'a>(
+    bytes: &'a [u8],
+    current: &[&'a str],
+    named: bool,
+    cap: usize,
+    mut visit: impl FnMut(&str, &str) -> Option<()>,
+) -> Option<(Vec<Vec<u16>>, Vec<&'a str>)> {
     if bytes.len() < 12 || cap < 2 {
         return None;
     }
@@ -145,9 +182,11 @@ fn decode<'a>(
     let mut seen = vec![false; inputs];
     let mut names = Vec::new();
     let mut visited = UnordSet::default();
-    let mut known = |name: &str| {
-        let id = WorkProductId::from_cgu_name(name);
-        products.get(&id).is_some_and(|wp| wp.cgu_name == name) && visited.insert(id)
+    let mut unique = |name: &str, first: &str| {
+        visited
+            .insert(WorkProductId::from_cgu_name(name))
+            .then_some(())?;
+        visit(name, first)
     };
     for _ in 0..cap {
         let n = words.next()? as usize;
@@ -166,13 +205,11 @@ fn decode<'a>(
         }
         let first = names[0];
         if names.len() == 1 {
-            known(first).then_some(())?;
-            visit(first, first);
+            unique(first, first)?;
         } else {
             names.sort_unstable();
             let key = CodegenUnit::mangle_name(&names.join("--"));
-            known(&key).then_some(())?;
-            visit(&key, first);
+            unique(&key, first)?;
         }
         layout.push(group);
     }
