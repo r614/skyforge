@@ -6,6 +6,16 @@ from pathlib import Path
 import scaling
 
 
+def resource_points(row):
+    """Keep the measured time, Job CPU and child memory on their original clocks."""
+    points = [[p[k] for k in ("us", "tree_cpu_us", "private_bytes", "ws_bytes")]
+              for p in row.get("timeline", ())]
+    if (any(not isinstance(v, int) or v < 0 for p in points for v in p)
+            or any(b[0] <= a[0] or b[1] < a[1] for a, b in zip(points, points[1:]))):
+        raise ValueError("invalid resource timeline")
+    return points if len(points) > 1 else None
+
+
 def process_windows(row, count):
     """Show lifetimes only for waves with a complete compiler and linker observation."""
     spans = row.get("process_spans_us", ())
@@ -66,6 +76,7 @@ def compact(path):
         group["waves"] = [scaling.wave_metrics(r) for r in selected]
         if group["scenario"] == "edit":
             group["processes"] = [process_windows(r, info["agents"]) for r in selected]
+            group["resources"] = [resource_points(r) for r in selected]
         group["passed"] = next(r["tests_passed"] for r in rows if r["full"])
         group["slowest_s"] = max(t for r in selected for t in r["durations_us"]) / 1e6
         if not {"compiler_cpu_s", "cpu_s", "peak_private_gib"}.issubset(group):
@@ -128,8 +139,9 @@ section{background:white;border:1px solid #d9e1e6;border-radius:13px;margin-bott
 .group{margin-top:18px;padding-top:12px;border-top:1px solid #e1e8ed}.group strong{display:block;margin-bottom:8px}
 .row{display:grid;grid-template-columns:140px minmax(60px,1fr) 98px 88px;align-items:center;gap:8px;margin:9px 0}
 .bar{position:relative;background:#edf2f5;height:15px;border-radius:3px}.fill{background:var(--color);height:100%;border-radius:3px}
-.dot{position:absolute;width:8px;height:8px;border-radius:50%;top:3.5px;border:1.5px solid white;
+.dot{position:absolute;width:8px;height:8px;padding:0;border-radius:50%;top:3.5px;border:1.5px solid white;
 background:#092738;transform:translateX(-50%);box-shadow:0 0 0 1px #0927383f}.name{color:var(--color);font-weight:630}
+button.dot:is(:hover,:focus-visible){transform:translateX(-50%) scale(1.6);z-index:1}
 .number,td{font-variant-numeric:tabular-nums;text-align:right}.up{color:#00695c}.down{color:#9b4229}
 .scroll{overflow-x:auto}table{border-collapse:collapse;width:100%;font-size:14px;white-space:nowrap;margin-top:14px}
 th,td{border-bottom:1px solid #e1e8ed;text-align:right;padding:8px 10px}th{font-size:10px;color:#4b6473}
@@ -141,6 +153,13 @@ footer{line-height:1.6}#note{margin:15px 0 0;font-size:13px}label{font-size:13px
 .tracks{position:relative;background:#f3f6f7 repeating-linear-gradient(90deg,#d2dfe5 0 1px,transparent 1px 25%)}
 .tracks span{position:absolute;height:3px;min-width:1px;border-radius:1px}
 .ticks{display:flex;justify-content:space-between;margin:6px 0 0 63px;color:#455a68;font-size:12px}
+#usage td,#usage th{text-align:right}#usage :is(td,th):first-child{text-align:left}
+#profile{display:grid;grid-template-columns:49px auto;margin-top:18px;font-size:12px;color:#455a68}
+#plot{width:100%;height:180px;display:block;overflow:visible;grid-column:2}
+#yLabels{display:flex;flex-direction:column-reverse;justify-content:space-between;height:198px;margin:-9px 0}
+#xLabels{grid-column:2;margin:9px 0}#keys{display:flex;flex-wrap:wrap;gap:8px 20px;font-size:13px;margin:12px 0 6px}
+#keys span{font-weight:620}#sampleTime{font-variant-numeric:tabular-nums}
+#cursor{width:100%;margin:6px 0;grid-column:2;accent-color:#38516c}
 .budget{margin-top:20px;border-top:1px solid #d9e1e6;padding-top:18px}
 .budgetLine{display:grid;grid-template-columns:145px 1fr 90px;gap:8px;align-items:center;margin:9px 0}
 .budgetLine b{font-size:13px;color:var(--color)}.budgetLine .number{font-size:13px}
@@ -173,6 +192,20 @@ font-size:12px;gap:4px}button,select{padding:8px 7px;font-size:12px}#cases{gap:4
 <p>Each line shows one process from creation to exit. A compiler can wait for its linker. The lines include waiting time and overlap.</p>
 <div id="tracks"></div>
 <small>All three use the same scale in seconds. Process offsets start just before dispatch. Each mode ran separately.</small>
+<div class="scroll"><table id="usage"><thead><tr><th>Mode</th><th>Wall, s</th><th>Job CPU, s</th>
+<th>Avg. CPUs</th><th>rustc CPU, s</th><th>Link CPU, s</th><th>Peak private, GiB</th>
+<th>Peak working set, GiB</th></tr></thead><tbody></tbody></table></div>
+<small>Average CPUs equals job CPU seconds divided by elapsed seconds. The compiler and linker columns are part of the job total.</small>
+<div class="budget" id="samples" hidden>
+<div class="heading"><h2>Resources during the wave</h2>
+<label>Plot <select id="signal"><option value="1">Average CPUs per interval</option>
+<option value="2">Private memory in GiB</option><option value="3">Working set in GiB</option></select></label></div>
+<div id="profile"><div id="yLabels"></div>
+<svg id="plot" role="img" aria-label="Resource use by elapsed time" viewBox="0 0 800 180" preserveAspectRatio="none"></svg>
+<div class="ticks" id="xLabels"></div><input id="cursor" type="range" min="0" max="1000" value="250" aria-label="Inspect elapsed time"></div>
+<div id="keys" aria-live="polite"></div>
+<small id="sampleNote"></small>
+</div>
 <div class="budget" id="budget" aria-live="polite">
 <div class="heading"><h2>CPU budget for this wave</h2>
 <label>Target speedup over Cargo <select id="goal"><option value="2">2×</option><option value="5">5×</option><option value="10" selected>10×</option></select></label></div>
@@ -270,12 +303,70 @@ function drawBudget(runs,i){
   job>ceiling?"The full Skyforge build used "+factor(job):
   "The measured CPU work fits the budget. Its order and available parallelism still determine elapsed time.";
 }
+function drawUsage(runs,i){
+ const body=$("usage").tBodies[0];body.replaceChildren();
+ for(const r of runs){
+  const w=r.waves[i],row=body.insertRow();
+  row.insertCell().textContent=modes[r.mode][0];row.cells[0].style.color=modes[r.mode][1];
+  for(const v of [w.wall_s,w.cpu_s,w.cpu_s/w.wall_s,w.compiler_cpu_s,w.linker_cpu_s,w.peak_private_gib,w.peak_working_set_gib])
+   row.insertCell().textContent=Number.isFinite(v)?v.toFixed(2):"—";
+ }
+ $("samples").hidden=!runs.every(r=>r.resources[i]);
+ if($("samples").hidden)return;
+ const key=Number($("signal").value),cpu=key===1,plot=$("plot");
+ const series=runs.map(r=>{
+  const samples=r.resources[i];
+  const points=cpu?samples.slice(1).map(([t,c],j)=>{
+   const [start,prev]=samples[j];return [start,t,(c-prev)/(t-start)]
+  }):samples.map(p=>[p[0],p[0],p[key]/2**30]);
+  return {label:modes[r.mode][0],color:modes[r.mode][1],points};
+ });
+ const maxTime=Math.ceil(Math.max(...series.map(s=>s.points.at(-1)[1]))/1e6)*1e6;
+ const maxValue=Math.max(1,Math.ceil(Math.max(...series.map(s=>Math.max(...s.points.map(p=>p[2]))))));
+ const x=us=>800*us/maxTime,y=v=>180*(1-v/maxValue);
+ const path=(d,color,width,dash="")=>{
+  const line=document.createElementNS("http://www.w3.org/2000/svg","path");
+  for(const [k,v] of Object.entries({d,stroke:color,fill:"none","stroke-width":width,
+    "vector-effect":"non-scaling-stroke","stroke-dasharray":dash||"none"}))line.setAttribute(k,v);
+  plot.append(line);return line;
+ };
+ plot.replaceChildren();$("xLabels").replaceChildren();$("yLabels").replaceChildren();
+ for(let j=0;j<=4;j++){
+  const tag=(id,text)=>{const el=document.createElement("span");el.textContent=text;$(id).append(el)};
+  tag("xLabels",maxTime/4e6*j+" s");tag("yLabels",maxValue/4*j);
+  path("M0 "+y(maxValue/4*j)+"h800 M"+200*j+" 0v180","#dce4ea",1);
+ }
+ for(const s of series){
+  const d=s.points.map(([a,b,v],j)=>(j?"L":"M")+x(a)+" "+y(v)+(cpu?"H"+x(b):"")).join(" ");
+  path(d,s.color,1.9);
+ }
+ const line=path("","#324454",1,"4 3");
+ const inspect=()=>{
+  const t=Number($("cursor").value)*maxTime/1000;
+  line.setAttribute("d","M"+x(t)+" 0v180");
+  const when=(t/1e6).toFixed(2)+" s";
+  $("cursor").setAttribute("aria-valuetext",when);
+  $("keys").replaceChildren(when);
+  for(const s of series){
+   const p=s.points;
+   const match=t<p[0][0]||t>p.at(-1)[1]?null:cpu?p.find(v=>t<=v[1]):
+    p.reduce((a,b)=>Math.abs(a[0]-t)<=Math.abs(b[0]-t)?a:b);
+   const label=document.createElement("span");label.style.color=s.color;
+   label.textContent=s.label+"  "+(match?match[2].toFixed(2)+(cpu?" CPUs":" GiB"):"—");
+   $("keys").append(label);
+  }
+ };
+ $("cursor").oninput=inspect;inspect();
+ $("sampleNote").textContent="Move the slider to compare the same elapsed time. A dash means no observation. "+
+  (cpu?"Each step uses the job CPU change over one sampling interval, about 250 ms. Windows rounds CPU counters.":
+  "Lines connect samples about 250 ms apart. The slider shows the nearest sample. Peak measurements above use a finer interval.");
+}
 function drawProcesses(){
  const n=Number($("width").value),i=Number($("wave").value)-1;
  const runs=data.runs.filter(r=>r.linkage===$("linkage").value&&r.scenario==="edit"&&r.agents===n);
  $("processes").hidden=scenario!=="edit"||!runs.some(r=>r.processes.some(Boolean));
  if($("processes").hidden)return;
- drawBudget(runs,i);
+ drawBudget(runs,i);drawUsage(runs,i);
  const body=$("tracks");body.replaceChildren();
  if(!runs.every(r=>r.processes[i])){
   body.textContent="Incomplete process observations for this wave.";return
@@ -303,7 +394,7 @@ function drawProcesses(){
  for(let j=0;j<=4;++j){const x=document.createElement("span");x.textContent=(limit*j/4)+" s";ticks.append(x)}
  body.append(ticks);
 }
-$("width").onchange=drawProcesses;$("wave").onchange=drawProcesses;$("goal").onchange=drawProcesses;
+for(const id of ["width","wave","goal","signal"])$(id).onchange=drawProcesses;
 function totals(){
  const k=$("metric").value, [title,unit]=formats[k];
  $("cumulative").hidden=scenario!=="edit"||!(k.endsWith("_s")||k==="read_mib"||k==="write_mib");
@@ -330,7 +421,9 @@ function draw(){
  const ratio=x=>Math.min(100,100*x/top);
  for(const b of $("cases").children)b.setAttribute("aria-pressed",b.dataset.case===scenario);
  $("title").textContent=title; $("legend").textContent=(scenario==="open"?"Single wave":"Median per wave")+"  ·  Lower is better";
- $("note").textContent="Each dot is one wave. "+note+" The right column compares each mode with Cargo at the same width.";
+ const interactive=scenario==="edit"&&rows.some(r=>r.processes.some(Boolean));
+ $("note").textContent=(interactive?"Select a dot to inspect that wave. ":"Each dot is one wave. ")+note+
+  " The right column compares each mode with Cargo at the same width.";
  $("chart").replaceChildren(); for (const body of [...$("latency").tBodies])body.remove();
  for (const n of widths){
   const g=rows.filter(r=>r.agents===n),base=g.find(r=>r.mode==="cargo")[k],group=document.createElement("div");
@@ -344,8 +437,17 @@ function draw(){
     '<span class="number">'+v.toFixed(unit==="MiB"?1:2)+' '+unit+'</span><span class="number '+(change<0?"up":change>0?"down":"")+'">'+diff+'</span>';
    r.waves.forEach((wave,i)=>{
     const v=wave[k];
-    let dot=document.createElement("span");dot.className="dot";dot.style.left=ratio(v)+"%";
-    dot.title="Wave "+(i+1)+" · "+v.toFixed(3)+" "+unit;row.children[1].append(dot)
+    const active=interactive&&g.some(x=>x.processes.some(Boolean));
+    const dot=document.createElement(active?"button":"span");dot.className="dot";dot.style.left=ratio(v)+"%";
+    dot.title=name+" · "+n+" worktrees · Wave "+(i+1)+" · "+v.toFixed(3)+" "+unit;
+    if(active){
+     dot.setAttribute("aria-label",dot.title);dot.setAttribute("aria-controls","processes");
+     dot.onclick=()=>{
+      $("width").value=n;$("wave").value=i+1;drawProcesses();
+      $("wave").focus({preventScroll:true});$("processes").scrollIntoView({block:"start"});
+     };
+    }
+    row.children[1].append(dot)
    });
    group.append(row); const tr=body.insertRow();
    const totals=["wall_s","cpu_s"].map(id=>r.waves.reduce((s,w)=>s+w[id],0).toFixed(2));

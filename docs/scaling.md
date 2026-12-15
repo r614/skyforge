@@ -301,6 +301,15 @@ The same runner also accepts `itoa`, `regex` and `ripgrep` during preparation. U
 
 The HTML report runs offline. Switch between first commands, edits and unchanged builds, then select a time, memory or I/O metric. Hover over a dot to see an individual wave. For edited waves with complete process observations, select a worktree count and wave number to inspect the compilers and linkers. The chart orders processes by start time within each group. Their positions do not identify specific worktrees. The renderer checks the input matrices, tool versions and test outcomes before combining them.
 
+Select a dot on an edited wave to see that wave's compiler and linker
+lifetimes, elapsed time, CPU use and memory peaks. Average CPUs is the
+measured job CPU time divided by wall time. When all three modes have
+`--timeline` samples, the slider compares CPU use and memory at a given
+elapsed time. CPU uses the difference between two counter samples divided
+by the actual interval. The memory plots use the nearest sample and end
+at the last observation. The peak memory table uses the finer sampling
+interval described below.
+
 Use the speedup selector under the process chart to check a target of
 2×, 5× or 10× against the selected Cargo wave. The chart divides the
 measured Cargo wall time by the target speedup, then multiplies by the

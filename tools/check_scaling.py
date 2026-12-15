@@ -397,6 +397,18 @@ class Scaling(unittest.TestCase):
                         self.assertEqual(s[s.index("--edit-pattern") + 1], study)
                     self.assertEqual("--isolate-cgu" in s, s[0] == "run" and study == "function64")
 
+    def test_resource_timeline(self):
+        point = dict(us=466, tree_cpu_us=0, private_bytes=80, ws_bytes=50)
+        later = dict(us=262983, tree_cpu_us=3156250, private_bytes=140, ws_bytes=90)
+        self.assertIsNone(render_scaling.resource_points({}))
+        self.assertIsNone(render_scaling.resource_points({"timeline": [point]}))
+        self.assertEqual(render_scaling.resource_points({"timeline": [point, later]}),
+                         [[466, 0, 80, 50], [262983, 3156250, 140, 90]])
+        for bad in (later, dict(later, us=263002, tree_cpu_us=10),
+                    dict(later, us=263002, private_bytes=-1)):
+            with self.assertRaises(ValueError):
+                render_scaling.resource_points({"timeline": [point, later, bad]})
+
     def test_linker_comparisons(self):
         compact = BASE / "warm-3.jsonl"
         incremental = BASE / "ilk-3.jsonl"
