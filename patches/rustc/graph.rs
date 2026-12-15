@@ -151,11 +151,10 @@ fn flush(bytes: &[u8]) {
     }
 }
 
-// Keep the old finalized state for at most two successful admissions.
+// Keep the old finalized state for at most two admissions by default.
 // An incompatible command or missing work product always takes the normal
 // writer. A failed edit can consume a turn but can never publish a session.
 static DEFERRED: Mutex<Option<(PathBuf, u8)>> = Mutex::new(None);
-const TURNS: u8 = 2;
 const MAGIC: &[u8] = b"SFCP0003";
 
 // Only the patched MSVC driver can grant this after it has checked the
@@ -246,7 +245,16 @@ fn counter(directory: &Path, publish: bool) -> Option<u8> {
         _ => return None,
     }
     .to_le_bytes();
-    let path = directory.parent()?.join("skyforge-checkpoint-v3");
+    // Changing policy starts a new baseline. Even when switching back,
+    // the record must still identify the most recent finalized session.
+    let (period, marker) = match env::var("SKYFORGE_CHECKPOINT_INTERVAL") {
+        Err(env::VarError::NotPresent) => (3, "skyforge-checkpoint-v3"),
+        Ok(s) if s == "3" => (3, "skyforge-checkpoint-v3"),
+        Ok(s) if s == "6" => (6, "skyforge-checkpoint-v3-6"),
+        Ok(s) if s == "12" => (12, "skyforge-checkpoint-v3-12"),
+        _ => return None,
+    };
+    let path = directory.parent()?.join(marker);
     let mut options = File::options();
     options
         .read(true)
@@ -277,11 +285,11 @@ fn counter(directory: &Path, publish: bool) -> Option<u8> {
         file.read_exact(&mut bytes).ok()?;
         let (&count, saved) = bytes.strip_prefix(MAGIC)?.split_first()?;
         let (owner, previous) = saved.split_at(session.len());
-        if !(1..=TURNS + 1).contains(&count) || !finalized(previous) {
+        if !(1..=period).contains(&count) || !finalized(previous) {
             return None;
         }
         if !publish {
-            if previous != name || owner != session || count > TURNS {
+            if previous != name || owner != session || count == period {
                 return None;
             }
             step = count;

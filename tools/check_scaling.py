@@ -119,6 +119,18 @@ class Scaling(unittest.TestCase):
         step = "skyforge: measurements checkpoint_step="
         for i in range(3):
             self.assertEqual(scaling.checkpoint_step(step + str(i)), i)
+        self.assertEqual(scaling.checkpoint_interval({}), 3)
+        for period in (3, 6, 12):
+            opts = dict(SKYFORGE_GRAPH_WRITES="checkpoint", SKYFORGE_CHECKPOINT_INTERVAL=str(period))
+            self.assertEqual(scaling.checkpoint_interval(opts), period)
+            self.assertEqual(scaling.checkpoint_step(step + str(period - 1), period), period - 1)
+            with self.assertRaises(ValueError):
+                scaling.checkpoint_step(step + str(period), period)
+        for bad in ("0", "00", "-1", 6, "600", None):
+            with self.assertRaises(ValueError):
+                scaling.checkpoint_interval(dict(SKYFORGE_GRAPH_WRITES="checkpoint", SKYFORGE_CHECKPOINT_INTERVAL=bad))
+        with self.assertRaises(ValueError):
+            scaling.checkpoint_interval(dict(SKYFORGE_CHECKPOINT_INTERVAL="6"))
         for line in ("", step + "3", step + "1\n" + step + "0", step + "-1"):
             with self.assertRaises(ValueError):
                 scaling.checkpoint_step(line)

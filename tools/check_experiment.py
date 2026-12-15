@@ -488,6 +488,27 @@ fn main() {
     checkpoint(47, 1)
     env.pop("SKYFORGE_CHECKPOINT_SESSION")
     checkpoint(48, 0)
+    env["SKYFORGE_CHECKPOINT_INTERVAL"] = "6"
+    checkpoint(49, 0)
+    previous, = completed()
+    before = contents()
+    for step in range(1, 6):
+        checkpoint(49 + step, step)
+        if completed() != [previous] or contents() != before:
+            raise RuntimeError("longer checkpoint interval changed the baseline")
+    checkpoint(55, 0)
+    if completed() == [previous]:
+        raise RuntimeError("did not refresh at the requested checkpoint interval")
+    env["SKYFORGE_CHECKPOINT_INTERVAL"] = "12"
+    checkpoint(56, 0)
+    checkpoint(57, 1)
+    env["SKYFORGE_CHECKPOINT_INTERVAL"] = "6"
+    checkpoint(58, 0)
+    env["SKYFORGE_CHECKPOINT_INTERVAL"] = "invalid"
+    checkpoint(59, 0)
+    checkpoint(60, 0)
+    env.pop("SKYFORGE_CHECKPOINT_INTERVAL")
+    checkpoint(61, 0)
     print("Verified checkpoint refresh, immutable baselines, failed edits and busy or aliased counters")
 
 

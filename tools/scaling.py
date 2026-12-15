@@ -129,6 +129,10 @@ def experiment(args):
                 and args.stage_objects not in ("digest", "journal")):
             raise ValueError("incremental checkpoints require --stage-objects digest or journal")
         options["SKYFORGE_GRAPH_WRITES"] = args.graph_writes
+    if getattr(args, "checkpoint_interval", None) is not None:
+        if args.graph_writes != "checkpoint" or args.checkpoint_interval not in (3, 6, 12):
+            raise ValueError("--checkpoint-interval requires --graph-writes checkpoint and 3, 6 or 12")
+        options["SKYFORGE_CHECKPOINT_INTERVAL"] = str(args.checkpoint_interval)
     if args.stage_objects:
         if not args.incremental_link:
             raise ValueError("--stage-objects needs --incremental-link")
@@ -472,7 +476,8 @@ def worker(cfg):
             if sessions:
                 usage["session"] = [sessions[t].events for t in trees]
                 if cfg["options"].get("SKYFORGE_GRAPH_WRITES") == "checkpoint" and case != "unchanged":
-                    usage["checkpoint_steps"] = [checkpoint_step(out) for out in outputs]
+                    period = checkpoint_interval(cfg["options"])
+                    usage["checkpoint_steps"] = [checkpoint_step(out, period) for out in outputs]
                 elif "SKYFORGE_GRAPH_WRITES" in cfg["options"] and case != "unchanged":
                     usage["graph_writes"] = [graph_counters(out) for out in outputs]
                 if "SKYFORGE_BATCH_CGU" in cfg["options"] and case != "unchanged":
@@ -637,9 +642,18 @@ def valid_aliases(batch):
     return new + equal <= retained < total
 
 
-def checkpoint_step(output):
+def checkpoint_interval(options):
+    if "SKYFORGE_CHECKPOINT_INTERVAL" not in options:
+        return 3
+    interval = options["SKYFORGE_CHECKPOINT_INTERVAL"]
+    if options.get("SKYFORGE_GRAPH_WRITES") != "checkpoint" or interval not in ("3", "6", "12"):
+        raise ValueError("invalid checkpoint interval")
+    return int(interval)
+
+
+def checkpoint_step(output, period=3):
     item = measurement(output, "checkpoint_step")
-    if not item or item["checkpoint_step"] not in (0, 1, 2):
+    if not item or period not in (3, 6, 12) or not 0 <= item["checkpoint_step"] < period:
         raise ValueError("missing or invalid checkpoint step")
     return item["checkpoint_step"]
 
@@ -982,6 +996,7 @@ def summaries(path):
     expected = {(mode, trial, case) for mode in info["modes"]
                 for trial in range(info["rounds"] + 1)
                 for case in (("edit", "unchanged") if trial else ("open",))}
+    period = checkpoint_interval(info.get("session_options", {}))
     tests, oracles = set(), set()
     for row in rows:
         key = row["mode"], row["trial"], row["scenario"]
@@ -1030,7 +1045,7 @@ def summaries(path):
                          and info.get("session_options", {}).get("SKYFORGE_GRAPH_WRITES") == "checkpoint")
         steps = row.get("checkpoint_steps", [])
         if (should_record != ("checkpoint_steps" in row) or (should_record and len(steps) != count)
-                or any(type(s) is not int or s not in (0, 1, 2) for s in steps)):
+                or any(type(s) is not int or not 0 <= s < period for s in steps)):
             raise ValueError(f"unexpected checkpoint data in {path}: {key}")
         digest = (edited and row["mode"] == "session"
                   and info.get("session_options", {}).get("SKYFORGE_OBJECT_STAGE") == "digest")
@@ -1270,6 +1285,8 @@ def main():
     for phase in (warm, measure):
         phase.add_argument("--graph-writes", choices=("control", "compare", "verify", "checkpoint"),
                            help="use the isolated Windows compiler from build_experiment.py")
+        phase.add_argument("--checkpoint-interval", type=int, choices=(3, 6, 12),
+                           help="maximum number of changes between full checkpoints (default 3)")
         phase.add_argument("--stage-objects", nargs="?", const="directory",
                            choices=("directory", "tag", "group", "delta", "digest", "journal"),
                            help="reserve stable temporary names in the experimental MSVC driver")
