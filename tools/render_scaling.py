@@ -76,6 +76,9 @@ def compact(path):
     feedback = options == {"SKYFORGE_CGU_GROUPS": "feedback"}
     if pattern == "single" and units is None and not options:
         study = "local"
+    elif (info["project"] == "cargo" and pattern == "single" and units is None and not incremental
+          and options == {"SKYFORGE_GRAPH_WRITES": "checkpoint", "SKYFORGE_BATCH_CGU": "overlap"}):
+        study = "checkpoint"
     elif (info["project"] == "cargo" and pattern == "module" and units is None
           and incremental == "force"
           and options == {"SKYFORGE_CGU_GROUPS": "pool", "SKYFORGE_OBJECT_STAGE": "delta"}):
@@ -162,7 +165,8 @@ def render(paths, *, collection=False):
     if not studies or (len(studies) != 1 and not collection):
         raise ValueError("expected a single study unless --collection is selected")
     result = [comparison(sorted(studies[study], key=lambda pair: pair[1][0]["agents"]))
-              for study in ("local", "module", "pool", "delta", "mixed", "feedback", "function64", "feedback64")
+              for study in ("local", "checkpoint", "module", "pool", "delta", "mixed", "feedback",
+                            "function64", "feedback64")
               if study in studies]
     return PAGE.replace("__DATA__", json.dumps(result, separators=(",", ":")).replace("<", "\\u003c"))
 
@@ -311,6 +315,7 @@ const cases={edit:"Edited",unchanged:"Unchanged",open:"First edit on entry"};
 let scenario="edit";
 let data,widths;
 const studyNames={local:"Local edit",module:"Add or remove a module",pool:"Module edit · shared layout",mixed:"One module change per wave",
+ checkpoint:"Local edit · periodic checkpoints",
  delta:"Module edit · incremental LINK",
  feedback:"Local edit · compiler feedback",function64:"Isolate a function · 64 units",feedback64:"Compiler feedback · 64 units"};
 for(const item of studies)$("study").add(new Option(studyNames[item.study],item.study));
@@ -372,7 +377,10 @@ for(const [id,label] of [["compact","Compact link · default"],["incremental","I
 $("linkageLabel").hidden=$("linkage").length===1;
 $("host").textContent="Windows  ·  "+data.cores+" logical CPUs  ·  "+data.ram+" GiB RAM";
 $("description").textContent=data.project+" @ "+data.rev+"  /  Independent Git worktrees, synchronized starts, incremental release compilation.";
-if(data.study==="local")$("description").textContent+=" Each worktree changes the same function differently.";
+if(["local","checkpoint"].includes(data.study))$("description").textContent+=" Each worktree changes the same function differently.";
+if(data.study==="checkpoint"){
+ $("description").textContent+=" The experimental compiler batches native object copies and can defer up to two saves of the incremental cache. Every edit still compiles and links.";
+}
 if(["module","pool","delta"].includes(data.study)) {
  $("description").textContent+=" Each edit adds or removes a helper submodule. Skyforge runs an experimental compiler that tries to place new code with its caller. All three modes use the default codegen unit count.";
 }
@@ -603,6 +611,11 @@ function draw(){
   const counts=rows.filter(r=>r.mode==="session").map(r=>r.agents+" worktrees, "+
    (r.layout_shared??0)+" of "+(r.agents*r.trials)+" compiles");
   $("note").textContent+=" Skyforge accepted a shared layout in these builds ("+counts.join(" · ")+").";
+ }
+ if(data.study==="checkpoint"&&scenario!=="unchanged"){
+  const counts=rows.filter(r=>r.mode==="session").map(r=>r.agents+" worktrees, "+
+   r.deferred_saves+" of "+(r.agents*r.trials)+" compiles");
+  $("note").textContent+=" Skyforge deferred saving incremental state ("+counts.join(" · ")+").";
  }
  $("chart").replaceChildren(); for (const body of [...$("latency").tBodies])body.remove();
  for (const n of widths){

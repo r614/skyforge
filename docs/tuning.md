@@ -136,6 +136,68 @@ graph writes. The extra GiB of reads bought no clear latency win. Total
 CPU at ten fell from 435.08 to 425.67 s, but wall time rose 5.6%.
 The shipping compiler keeps rustc's stock graph writer.
 
+### Saving a complete session less often
+
+The isolated compiler can try `--graph-writes checkpoint` on a warm
+Windows test executable with compact links. It waits for rustc to load
+a compatible graph and find work products. Rustc still parses, expands
+and analyzes the current crate, checks the graph, runs LLVM and links
+the executable on every dirty build. The experiment changes what gets
+written for the *next* compilation.
+
+On entry it establishes a full checkpoint. Up to two subsequent
+admissions can use the last complete session without replacing it.
+They stream the graph to the Windows null device, skip promoting and
+serializing queries, and skip publishing the work-product index.
+The compiler discards only its locked working directory. The next
+build after the budget runs out must refresh the checkpoint. A failed
+edit can consume a turn. A busy, malformed or hard-linked counter
+selects normal saving. The counter is local to the incremental unit.
+It grants no permission to reuse compiler data.
+
+With `--object-batch after` or `overlap`, the deferred builds can also
+omit the second hard link that would put an unchanged native object in
+the disposable cache. They still materialize every temporary LINK input.
+The experiment excludes incremental links because a source reversion
+can restore objects older than the last linked image. It also excludes
+custom linkers and the separate semantic checkpoint exporter.
+
+This trades fewer writes for a potentially older compiler baseline.
+Windows logical writes can include the null device. Neither a skipped
+save nor a smaller file count measures CPU savings. See the
+[rebuild instructions](#rebuild-the-compiler-experiment) for the
+stock interchange, failed compilation and source reversion checks.
+
+The first pilot repeated six literal edits in three concurrent
+worktrees. Each row uses the same isolated compiler, compact links and
+256 codegen units. Times are totals over the edited waves in seconds.
+Memory is the median sampled peak in GiB.
+
+| Saving | Object copies | First edit | Wall | Job CPU | rustc CPU | Private |
+|---|---|---:|---:|---:|---:|---:|
+| [Every build](results/windows/tuning/save-before3.jsonl) | stock | 7440 | 27.70 | 103.11 | 81.86 | 3.24 |
+| [Periodic](results/windows/tuning/save-cycle3.jsonl) | stock | 7447 | 27.23 | 96.50 | 74.78 | 3.07 |
+| [Periodic](results/windows/tuning/save-batch3.jsonl) | overlap | 7454 | 26.17 | 89.44 | 67.97 | 3.09 |
+| [Every build](results/windows/tuning/save-batchbase3.jsonl) | overlap | 7461 | 27.17 | 97.25 | 76.33 | 3.22 |
+| [Every build](results/windows/tuning/save-after3.jsonl) | stock | 7468 | 27.61 | 103.45 | 81.91 | 3.24 |
+
+With batched copies, deferring 12 of 18 saves removed 8.36 s of compiler
+CPU and 1.00 s of elapsed time. Use `tools/scaling.py run` with
+`--count 3 --modes session --rounds 6 --cpu-profile --timeline`, the
+listed `--first-edit`, `--graph-writes control` or `checkpoint`, and
+optionally `--object-batch overlap` on prepared targets.
+
+The pilot counter could start the cycle on an existing stock session.
+The current counter records the exact directory after a successful
+publication by this compiler. A stock publication forces a fresh save.
+In a separate [instrumented run](results/windows/tuning/checkpoint256-probe3.jsonl)
+at edit 7475 with `--diagnose --rounds 3`, all three compilers saved on
+entry and the third edit. Both publications retained 254 of 256 object
+identities per worktree. All six intervening compiles batched 254 native
+objects and left the completed session alone. Those compiles have no
+newly published objects to compare. Their logical job writes were
+339 MiB per wave against 445 MiB on the third edit.
+
 ### Keeping a concurrent reader alive
 
 The [1.85 compiler](https://github.com/rust-lang/rust/blob/1.85.0/compiler/rustc_incremental/src/persist/fs.rs)

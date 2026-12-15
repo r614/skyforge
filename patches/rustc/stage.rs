@@ -3,6 +3,7 @@
 //! the next compiler uses stock temporary names. Only use trusted targets.
 use crate::interface::Config;
 use rustc_codegen_ssa::{CompiledModules, CrateInfo};
+pub use rustc_incremental::graph::transient;
 use rustc_middle::dep_graph::WorkProductMap;
 use rustc_session::{
     IncrCompSession, Session,

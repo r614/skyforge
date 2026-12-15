@@ -32,10 +32,15 @@ def bench(args):
     pool = args.study in ("pool", "delta")
     if args.study != "local":
         if args.project != "cargo" or not windows:
-            raise ValueError("the experimental placement studies use Cargo on Windows MSVC")
+            raise ValueError("the experimental compiler studies use Cargo on Windows MSVC")
         if args.study in ("function64", "feedback64"):
             profile = ["--codegen-units", "64"]
-        if args.study == "function64":
+        if args.study == "checkpoint":
+            if incremental:
+                raise ValueError("the checkpoint study needs compact links")
+            changes = ["--graph-writes", "checkpoint", "--object-batch", "overlap"]
+            scaling.launcher({"SKYFORGE_GRAPH_WRITES": "checkpoint"})
+        elif args.study == "function64":
             changes = ["--isolate-cgu", "one"]
             scaling.launcher({"SKYFORGE_CGU_ISOLATION": "one"})
         elif pool or args.study in ("module", "mixed", "feedback", "feedback64"):
@@ -110,7 +115,7 @@ if __name__ == "__main__":
     parser.add_argument("--batch", type=int, default=3, help="parallelism during priming only")
     parser.add_argument("--rounds", type=int, default=6)
     parser.add_argument("--first-edit", type=int, default=1)
-    parser.add_argument("--study", choices=("local", "module", "mixed", "pool", "delta", "feedback",
+    parser.add_argument("--study", choices=("local", "checkpoint", "module", "mixed", "pool", "delta", "feedback",
                                             "function64", "feedback64"),
                         default="local", help="delta adds experimental incremental MSVC links to the pool study")
     parser.add_argument("--incremental-link", action="store_true",

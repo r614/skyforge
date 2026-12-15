@@ -101,6 +101,12 @@ class Scaling(unittest.TestCase):
             self.assertEqual(state(), {**contents, rotating.SPAN: b"another edit"})
 
     def test_graph_writer_telemetry(self):
+        step = "skyforge: measurements checkpoint_step="
+        for i in range(3):
+            self.assertEqual(scaling.checkpoint_step(step + str(i)), i)
+        for line in ("", step + "3", step + "1\n" + step + "0", step + "-1"):
+            with self.assertRaises(ValueError):
+                scaling.checkpoint_step(line)
         self.assertIsNone(scaling.graph_counters("skyforge: measurements admission_us=1"))
         self.assertEqual(scaling.launcher({}), scaling.LAUNCHER)
         line = "skyforge: measurements graph_bytes=125 graph_written=80 graph_verified=1"
@@ -113,6 +119,10 @@ class Scaling(unittest.TestCase):
 
     def test_grouping_telemetry(self):
         plan = dict(group_inputs=100, group_count=32, plan_reused=1, plan_bytes=276)
+        scaling.check_link_inputs([None, dict(anchors=0, planned=0), dict(anchors=2, planned=3)], [plan] * 3)
+        for bad in ([], [dict(anchors=3, planned=2)], [dict(anchors=0, planned=33)]):
+            with self.assertRaises(ValueError):
+                scaling.check_link_inputs(bad, [plan])
         scaling.check_layouts([None, plan], 2, "keep")
         scaling.check_layouts([{**plan, "plan_reused": 0, "plan_bytes": 0}], 1, "record")
         for layouts, count, mode in (([plan], 1, "record"), ([plan], 2, "keep"),
@@ -171,6 +181,10 @@ class Scaling(unittest.TestCase):
         with self.assertRaises(ValueError):
             scaling.experiment(args)
         args.incremental_link = True
+        args.graph_writes = "checkpoint"
+        with self.assertRaises(ValueError):
+            scaling.experiment(args)
+        args.graph_writes = None
         self.assertEqual(scaling.experiment(args), dict(SKYFORGE_OBJECT_STAGE="1",
                                                         SKYFORGE_BATCH_CGU="overlap"))
         args.stage_objects = "tag"
@@ -283,10 +297,16 @@ class Scaling(unittest.TestCase):
             (other / keys).write_bytes(b"kept A\nfrom-other changed\n")
             prior = scaling.hold_objects(root, env, root)
             self.assertEqual(set(prior), {old, other})
+            scaling.retained_checkpoint(root, env, prior)
+            probe = scaling.diagnostics("skyforge: measurements checkpoint_step=1", root, env, prior,
+                                        compiler_trace=False)
+            self.assertNotIn("same_object", probe["counters"])
             with self.assertRaises(RuntimeError):
                 scaling.reused_objects(root, env, prior)
             current = inc / "cargo-measured/s-after"
             current.mkdir()
+            with self.assertRaises(RuntimeError):
+                scaling.retained_checkpoint(root, env, prior)
             os.link(old / "kept.o", current / "kept.o")
             os.link(other / "from-other.o", current / "from-other.o")
             (current / "same-bytes.o").write_bytes(b"same contents")
@@ -418,7 +438,7 @@ class Scaling(unittest.TestCase):
                 render_scaling.render([control, path], collection=True)
 
     def test_canonical_study_commands(self):
-        for study in ("local", "module", "mixed", "pool", "delta", "feedback", "function64", "feedback64"):
+        for study in ("local", "checkpoint", "module", "mixed", "pool", "delta", "feedback", "function64", "feedback64"):
             with self.subTest(study=study), tempfile.TemporaryDirectory() as tmp:
                 args = SimpleNamespace(study=study, project="cargo", root=Path(tmp), batch=1,
                                        widths=[3, 5], rounds=6, first_edit=100, prepared=False,
@@ -455,7 +475,12 @@ class Scaling(unittest.TestCase):
                     self.assertEqual("--stage-objects" in s, study == "delta" and s[0] == "run")
                     self.assertEqual("--incremental-link" in s, study == "delta" and s != prime[0])
                     self.assertEqual("--cgu-groups" in s,
-                                     donor or (s[0] == "run" and study not in ("local", "function64")))
+                                     donor or (s[0] == "run" and study not in ("local", "checkpoint", "function64")))
+                    self.assertEqual("--graph-writes" in s, study == "checkpoint" and s[0] == "run")
+                    self.assertEqual("--object-batch" in s, study == "checkpoint" and s[0] == "run")
+                    if "--graph-writes" in s:
+                        self.assertEqual(s[s.index("--graph-writes") + 1], "checkpoint")
+                        self.assertEqual(s[s.index("--object-batch") + 1], "overlap")
                     if "--cgu-groups" in s:
                         self.assertEqual(s[s.index("--cgu-groups") + 1], "pool" if pool else "feedback")
                     self.assertEqual("--edit-pattern" in s, s[0] == "run" and (pool or study in ("module", "mixed")))

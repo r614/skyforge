@@ -55,7 +55,7 @@ const CHUNK: usize = 8;
 struct Plan {
     jobs: Vec<WorkProduct>,
     old: PathBuf,
-    store: PathBuf,
+    store: Option<PathBuf>,
     outputs: Arc<OutputFilenames>,
     after: bool,
     next: AtomicUsize,
@@ -77,11 +77,13 @@ impl Plan {
             for wp in slice {
                 let name = &wp.saved_files["o"];
                 let source = self.old.join(name);
-                let store = self.store.join(name);
                 let dest = self
                     .outputs
                     .temp_path_for_cgu(OutputType::Object, &wp.cgu_name);
-                if let Err(e) = copy(&source, &dest).and_then(|_| copy(&source, &store)) {
+                if let Err(e) = copy(&source, &dest).and_then(|_| match &self.store {
+                    Some(store) => copy(&source, &store.join(name)),
+                    None => Ok(()),
+                }) {
                     let _ = self.error.set(e);
                     return;
                 }
@@ -186,6 +188,13 @@ pub(super) fn join(
         }
         let count = plan.jobs.len();
         assert_eq!(plan.done.into_inner(), count);
+        // A working directory without its second copy of these objects
+        // must never become a published session.
+        if plan.store.is_none() {
+            assert!(
+                incr.is_some_and(|s| rustc_interface::stage::transient(&s.new_session_directory))
+            );
+        }
         // Reconstruct the same index and deterministic module order as
         // rustc_codegen_ssa after all copies and LLVM jobs have succeeded.
         for wp in plan.jobs {
@@ -367,7 +376,10 @@ impl WriteBackendMethods for Batch {
         {
             let p = Arc::new(Plan {
                 old: c.old_incr_comp_session_dir.clone().unwrap(),
-                store: c.new_incr_comp_session_dir.clone().unwrap(),
+                store: c
+                    .new_incr_comp_session_dir
+                    .clone()
+                    .filter(|dir| !rustc_interface::stage::transient(dir)),
                 outputs: c.output_filenames.clone(),
                 after: env::var("SKYFORGE_BATCH_CGU").as_deref() == Ok("after"),
                 jobs: std::mem::take(&mut copies),

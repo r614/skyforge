@@ -1,12 +1,12 @@
 //! Experiment for the pinned compiler. Never write into a live incremental
 //! session. Retain one file only as a scratch buffer when rustc collects it.
 use rustc_serialize::opaque::FileEncoder;
-use rustc_session::Session;
+use rustc_session::{IncrCompSession, Session, config::OutputType};
 use std::{
     env,
     fs::{self, File},
     io::{self, Read, Seek, SeekFrom, Write},
-    os::windows::fs::MetadataExt,
+    os::windows::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::Mutex,
 };
@@ -148,7 +148,178 @@ fn flush(bytes: &[u8]) {
     }
 }
 
-pub(crate) fn encoder(sess: &Session, path: &Path) -> io::Result<FileEncoder<'static>> {
+// Keep the old finalized state for at most two successful admissions.
+// An incompatible command or missing work product always takes the normal
+// writer. A failed edit can consume a turn but can never publish a session.
+static DEFERRED: Mutex<Option<(PathBuf, u8)>> = Mutex::new(None);
+const TURNS: u8 = 2;
+const MAGIC: &[u8] = b"SFCP0002";
+
+fn checkpoint(sess: &Session) -> bool {
+    sess.opts.test && env::var("SKYFORGE_GRAPH_WRITES").as_deref() == Ok("checkpoint")
+}
+
+fn eligible(sess: &Session) -> bool {
+    // A reversion can bring back an object older than the previous
+    // executable. This experiment requires a fresh link on every edit.
+    checkpoint(sess)
+        && env::var_os("SKYFORGE_MSVC_INCREMENTAL").is_none()
+        && env::var_os("SKYFORGE_SEMANTIC_DIR").is_none()
+        && env::var_os("LINK").is_none()
+        && env::var_os("_LINK_").is_none()
+        && sess.opts.target_triple.to_string() == "x86_64-pc-windows-msvc"
+        && sess.target.is_like_msvc
+        && !sess.link_dead_code()
+        && sess.opts.unstable_opts.codegen_backend.is_none()
+        && sess.opts.cg.linker_features == Default::default()
+        && sess.opts.cg.linker.is_none()
+        && sess.opts.cg.linker_flavor.is_none()
+        && sess.opts.cg.link_args.iter().all(|s| {
+            matches!(s.as_str(), "/MANIFEST:EMBED" | "/WX") || s.starts_with("/MANIFESTINPUT:")
+        })
+        && sess.opts.unstable_opts.pre_link_args.is_empty()
+        && sess.opts.output_types.contains_key(&OutputType::Exe)
+        && sess
+            .opts
+            .output_types
+            .keys()
+            .all(|k| matches!(k, OutputType::Exe | OutputType::DepInfo))
+        && !sess.opts.cg.save_temps
+        && !sess.opts.unstable_opts.no_link
+}
+
+// The pinned rustc writes a shortened base-36 timestamp, a random u32
+// and a 128-bit crate hash. Never update a partial or foreign record.
+fn finalized(name: &[u8]) -> bool {
+    let mut words = name.split(|&b| b == b'-');
+    words.next() == Some(b"s".as_slice())
+        && [10, 7, 25].into_iter().all(|len| {
+            words.next().is_some_and(|s| {
+                s.len() == len
+                    && s.iter()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            })
+        })
+        && words.next().is_none()
+}
+
+// Tiny, advisory admission counter beside the sessions. Never write
+// into the last completed session. Windows sharing mode zero grants
+// access immediately or fails. A busy, malformed or aliased file simply
+// selects a full checkpoint. The token cannot grant a compiler cache hit.
+fn counter(directory: &Path, publish: bool) -> Option<u8> {
+    const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    let name = directory.file_name()?.to_str()?.as_bytes();
+    if !finalized(name) {
+        return None;
+    }
+    let path = directory.parent()?.join("skyforge-checkpoint-v2");
+    let mut options = File::options();
+    options
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .custom_flags(OPEN_REPARSE_POINT);
+    let (mut file, fresh) = match options.open(&path) {
+        Ok(file) => (file, false),
+        Err(e) if publish && e.kind() == io::ErrorKind::NotFound => {
+            (options.create_new(true).open(&path).ok()?, true)
+        }
+        Err(_) => return None,
+    };
+    let meta = file.metadata().ok()?;
+    if !meta.is_file()
+        || meta.file_attributes() & REPARSE_POINT != 0
+        || meta.number_of_links() != Some(1)
+    {
+        return None;
+    }
+    let mut step = 0;
+    if !fresh {
+        let len = usize::try_from(meta.len()).ok()?;
+        if len != MAGIC.len() + 1 + name.len() {
+            return None;
+        }
+        let mut bytes = vec![0; len];
+        file.read_exact(&mut bytes).ok()?;
+        let (&count, previous) = bytes.strip_prefix(MAGIC)?.split_first()?;
+        if !(1..=TURNS + 1).contains(&count) || !finalized(previous) {
+            return None;
+        }
+        if !publish {
+            if previous != name || count > TURNS {
+                return None;
+            }
+            step = count;
+        }
+    }
+    file.rewind().ok()?;
+    let record = [MAGIC, &[step + 1], name].concat();
+    file.write_all(&record).ok()?;
+    Some(step)
+}
+
+// Only the compiler which published this complete baseline can grant
+// deferrals from it. Switching to stock rustc forces a new checkpoint.
+pub(crate) fn published(sess: &Session, directory: &Path) {
+    if eligible(sess) {
+        let _ = counter(directory, true);
+    }
+}
+
+/// The result belongs to one locked working directory, not a compiler
+/// thread. Membership cannot change between saving and finalizing.
+pub fn deferred(incr: &IncrCompSession) -> bool {
+    transient(&incr.new_session_directory)
+}
+
+/// Check an exact working directory during backend object materialization.
+pub fn transient(dir: &Path) -> bool {
+    DEFERRED
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|(path, _)| path == dir)
+}
+
+pub(crate) fn discard(sess: &Session, incr: &IncrCompSession) -> bool {
+    let mut slot = DEFERRED.lock().unwrap();
+    let step = if slot
+        .as_ref()
+        .is_some_and(|(path, _)| path == &*incr.new_session_directory)
+    {
+        slot.take().unwrap().1
+    } else {
+        0
+    };
+    drop(slot);
+    if checkpoint(sess)
+        && (env::var_os("SKYFORGE_TRACE").is_some()
+            || env::var_os("SKYFORGE_SESSION_TRACE").is_some())
+    {
+        eprintln!("skyforge: measurements checkpoint_step={step}");
+    }
+    step > 0
+}
+
+pub(crate) fn encoder(
+    sess: &Session,
+    path: &Path,
+    warm: Option<&IncrCompSession>,
+) -> io::Result<FileEncoder<'static>> {
+    if let Some(incr) = warm
+        && eligible(sess)
+    {
+        let mut slot = DEFERRED.lock().unwrap();
+        if slot.is_none()
+            && let Some(old) = &incr.old_session_directory
+            && let Some(step) = counter(old, false)
+            && let Ok(sink) = FileEncoder::new(r"\\.\NUL")
+        {
+            *slot = Some((incr.new_session_directory.to_path_buf(), step));
+            return Ok(sink);
+        }
+    }
     if !enabled(sess) {
         return FileEncoder::new(path);
     }

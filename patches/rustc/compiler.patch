@@ -18,7 +18,27 @@ diff --git a/rustc_incremental/src/lib.rs b/rustc_incremental/src/lib.rs
 diff --git a/rustc_incremental/src/persist/fs.rs b/rustc_incremental/src/persist/fs.rs
 --- a/rustc_incremental/src/persist/fs.rs
 +++ b/rustc_incremental/src/persist/fs.rs
-@@ -358,6 +358,13 @@
+@@ -287,5 +287,12 @@
+     let mut incr_comp_session = incr_comp_session.unwrap();
++    if crate::graph::discard(sess, &incr_comp_session) {
++        // Only this compiler's locked working directory. If interrupted,
++        // rustc will still recognize it as an unpublished working session.
++        let _ = std_fs::remove_dir_all(&*incr_comp_session.new_session_directory);
++        return;
++    }
++
+     // The svh is always produced when incr. comp. is enabled.
+     let svh = svh.unwrap();
+ 
+     let _timer = sess.timer("incr_comp_finalize_session_directory");
+@@ -340,5 +347,6 @@
+     match result {
+         Ok(_) => {
++            crate::graph::published(sess, &new_path);
+             debug!("finalize_session_directory() - directory renamed successfully");
+         }
+         Err(e) => {
+@@ -358,6 +366,13 @@
  
  pub(crate) fn invalidate_old_session_dir(sess: &Session, incr_comp_session: &mut IncrCompSession) {
      if let Some(old_incr_comp_session_dir) = incr_comp_session.old_session_directory.take() {
@@ -32,7 +52,7 @@ diff --git a/rustc_incremental/src/persist/fs.rs b/rustc_incremental/src/persist
          let res = try {
              let sess_dir_iterator = old_incr_comp_session_dir.read_dir()?;
              for entry in sess_dir_iterator {
-@@ -753,6 +760,7 @@
+@@ -753,6 +768,7 @@
  
      // Delete all but the most recent of the candidates
      deletion_candidates.all(|(path, lock)| {
@@ -52,15 +72,29 @@ diff --git a/rustc_incremental/src/persist/load.rs b/rustc_incremental/src/persi
  use rustc_serialize::{Decodable, Encodable};
  use rustc_session::config::IncrementalStateAssertion;
  use rustc_session::{IncrCompSession, Session, StableCrateId};
-@@ -219,7 +219,7 @@
+@@ -219,7 +219,8 @@
      // Stream the dep-graph to an alternate file, to avoid overwriting anything in case of errors.
      let path_buf = staging_dep_graph_path(&incr_comp_session);
  
 -    let mut encoder = FileEncoder::new(&path_buf).unwrap_or_else(|err| {
-+    let mut encoder = crate::graph::encoder(sess, &path_buf).unwrap_or_else(|err| {
++    let warm = (!prev_work_products.is_empty()).then_some(&incr_comp_session);
++    let mut encoder = crate::graph::encoder(sess, &path_buf, warm).unwrap_or_else(|err| {
          // We're in incremental mode but couldn't set up streaming output of the dep graph.
          // Exit immediately instead of continuing in an inconsistent and untested state.
          sess.dcx().emit_fatal(diagnostics::CreateDepGraph { path: &path_buf, err })
+diff --git a/rustc_incremental/src/persist/save.rs b/rustc_incremental/src/persist/save.rs
+--- a/rustc_incremental/src/persist/save.rs
++++ b/rustc_incremental/src/persist/save.rs
+@@ -42,5 +42,9 @@
+         sess.time("assert_dep_graph", || assert_dep_graph(tcx));
+         sess.time("check_clean", || clean::check_clean_annotations(tcx));
++        if crate::graph::deferred(incr_comp_session) {
++            tcx.query_system.on_disk_cache.as_ref().unwrap().close_serialized_data_mmap();
++            return;
++        }
+ 
+         par_join(
+             move || {
 diff --git a/rustc_interface/src/lib.rs b/rustc_interface/src/lib.rs
 --- a/rustc_interface/src/lib.rs
 +++ b/rustc_interface/src/lib.rs
@@ -113,9 +147,12 @@ diff --git a/rustc_interface/src/util.rs b/rustc_interface/src/util.rs
 diff --git a/rustc_interface/src/queries.rs b/rustc_interface/src/queries.rs
 --- a/rustc_interface/src/queries.rs
 +++ b/rustc_interface/src/queries.rs
-@@ -114,8 +114,10 @@
+@@ -114,8 +114,13 @@
 -        sess.time("serialize_work_products", || {
 +        let layout = sess.time("serialize_work_products", || {
++            if incr_comp_session.as_ref().is_some_and(rustc_incremental::graph::deferred) {
++                return None;
++            }
 +            let hint = rustc_monomorphize::layout::capture(incr_comp_session.as_ref(), &work_products);
              rustc_incremental::save_work_product_index(
                  sess,
@@ -126,7 +163,7 @@ diff --git a/rustc_interface/src/queries.rs b/rustc_interface/src/queries.rs
 +            );
 +            hint
          });
-@@ -172,6 +174,11 @@
+@@ -172,6 +177,11 @@
              self.crate_info,
              self.metadata,
              &self.output_filenames,

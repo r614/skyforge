@@ -125,6 +125,8 @@ def command(project):
 def experiment(args):
     options = {}
     if args.graph_writes:
+        if args.graph_writes == "checkpoint" and args.incremental_link:
+            raise ValueError("--graph-writes checkpoint requires compact links")
         options["SKYFORGE_GRAPH_WRITES"] = args.graph_writes
     if args.stage_objects:
         if not args.incremental_link:
@@ -309,6 +311,22 @@ def reused_objects(tree, env, prior):
     return stats
 
 
+def retained_checkpoint(tree, env, prior):
+    """A deferred publication leaves the previous session in place.
+
+    The old objects being present is not evidence that LLVM reused them.
+    """
+    completed = object_sessions(tree, env)
+    if completed - prior.keys() or not completed:
+        raise RuntimeError(f"checkpoint baseline was replaced in {tree}")
+    for directory in completed:
+        objects, keys = prior[directory]
+        if (not objects or keys != thin_lto_keys(directory)
+                or {p.name for p in directory.glob("*.o")} != objects.keys()
+                or any(not (directory / name).samefile(ref) for name, ref in objects.items())):
+            raise RuntimeError(f"checkpoint contents changed in {tree}")
+
+
 def diagnostics(out, tree, env, held, *, compiler_trace):
     events = {}
     passes = {}
@@ -329,7 +347,9 @@ def diagnostics(out, tree, env, held, *, compiler_trace):
         full = "performing full link" in message
         events.update(full_link=int(full), link_update=int(
             not full and "modules have changed" in message))
-    if held is not None:
+    if held is not None and events.get("checkpoint_step"):
+        retained_checkpoint(tree, env, held)
+    elif held is not None:
         events.update(reused_objects(tree, env, held))
     return dict(counters=events, pass_seconds=passes)
 
@@ -440,7 +460,9 @@ def worker(cfg):
                         raise RuntimeError(f"compiler probes regenerated in {tree}")
             if sessions:
                 usage["session"] = [sessions[t].events for t in trees]
-                if "SKYFORGE_GRAPH_WRITES" in cfg["options"] and case != "unchanged":
+                if cfg["options"].get("SKYFORGE_GRAPH_WRITES") == "checkpoint" and case != "unchanged":
+                    usage["checkpoint_steps"] = [checkpoint_step(out) for out in outputs]
+                elif "SKYFORGE_GRAPH_WRITES" in cfg["options"] and case != "unchanged":
                     usage["graph_writes"] = [graph_counters(out) for out in outputs]
                 if "SKYFORGE_BATCH_CGU" in cfg["options"] and case != "unchanged":
                     usage["object_batches"] = [object_counters(out) for out in outputs]
@@ -449,6 +471,9 @@ def worker(cfg):
                                            for out in outputs]
                 if "SKYFORGE_CGU_GROUPS" in cfg["options"] and case != "unchanged":
                     usage["layouts"] = [group_counters(out) for out in outputs]
+                if (cfg["options"].get("SKYFORGE_OBJECT_STAGE") in ("group", "delta")
+                        and case != "unchanged"):
+                    usage["link_inputs"] = [measurement(out, "anchors", "planned") for out in outputs]
                 if "SKYFORGE_PREFETCH_HIR" in cfg["options"] and case != "unchanged":
                     usage["hir_prefetch"] = [measurement(out, "hir_prefetched", "index_us", "prefetch_us")
                                              for out in outputs]
@@ -483,6 +508,13 @@ def object_counters(output):
     if row and row["batched_cgus"] == 0:
         raise ValueError("invalid batched object counts")
     return row
+
+
+def checkpoint_step(output):
+    item = measurement(output, "checkpoint_step")
+    if not item or item["checkpoint_step"] not in (0, 1, 2):
+        raise ValueError("missing or invalid checkpoint step")
+    return item["checkpoint_step"]
 
 
 def graph_counters(output):
@@ -738,6 +770,13 @@ def check_layouts(layouts, count, mode):
                 raise ValueError("inconsistent layout changes")
 
 
+def check_link_inputs(inputs, layouts):
+    if (len(inputs) != len(layouts) or any(
+            entry is not None and (not layout or not 0 <= entry["anchors"] <= entry["planned"] <= layout["group_count"])
+            for entry, layout in zip(inputs, layouts))):
+        raise ValueError("invalid temporary object counts")
+
+
 def summaries(path):
     with path.open(encoding="utf-8-sig") as stream:
         info, *rows = map(json.loads, stream)
@@ -795,6 +834,14 @@ def summaries(path):
                 raise ValueError(f"invalid placement counters in {path}: {key}")
         if edited and row["mode"] == "session" and "SKYFORGE_CGU_GROUPS" in info.get("session_options", {}):
             check_layouts(row.get("layouts", []), count, info["session_options"]["SKYFORGE_CGU_GROUPS"])
+            if "link_inputs" in row:
+                check_link_inputs(row["link_inputs"], row["layouts"])
+        should_record = (edited and row["mode"] == "session"
+                         and info.get("session_options", {}).get("SKYFORGE_GRAPH_WRITES") == "checkpoint")
+        steps = row.get("checkpoint_steps", [])
+        if (should_record != ("checkpoint_steps" in row) or (should_record and len(steps) != count)
+                or any(type(s) is not int or s not in (0, 1, 2) for s in steps)):
+            raise ValueError(f"unexpected checkpoint data in {path}: {key}")
         if row["full"]:
             if row["tests_passed"] < 2 or (info["project"] == "cargo" and row["tests_passed"] != 187):
                 raise ValueError("missing final checks")
@@ -844,6 +891,13 @@ def summaries(path):
                         if layouts and all("lto_copy" in c for c in layouts):
                             for key in ("lto_optimize", "lto_copy"):
                                 stats[key] = sum(c[key] for c in layouts)
+                if "checkpoint_steps" in group[0]:
+                    stats["deferred_saves"] = sum(step > 0 for r in group for step in r["checkpoint_steps"])
+                if all("link_inputs" in r for r in group):
+                    inputs = [p for r in group for p in r["link_inputs"] if p is not None]
+                    stats["naming_plans"] = len(inputs)
+                    stats["partial_renames"] = sum(p["anchors"] < p["planned"] for p in inputs)
+                    stats["renamed_objects"] = sum(p["anchors"] for p in inputs)
                 probes = [compiler_cpu(r) for r in group]
                 if all(probes):
                     for start, end in zip(CPU_MARKS, CPU_MARKS[1:]):
@@ -897,7 +951,7 @@ def main():
     measure.add_argument("--prefetch-hir", action="store_true",
                          help="ask rustc to lower HIR owners on its frontend pool in the experimental driver")
     for phase in (warm, measure):
-        phase.add_argument("--graph-writes", choices=("control", "compare", "verify"),
+        phase.add_argument("--graph-writes", choices=("control", "compare", "verify", "checkpoint"),
                            help="use the isolated Windows compiler from build_experiment.py")
         phase.add_argument("--stage-objects", nargs="?", const="directory", choices=("directory", "tag", "group", "delta"),
                            help="reserve stable temporary names in the experimental MSVC driver")

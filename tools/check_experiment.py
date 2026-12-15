@@ -108,7 +108,8 @@ def check(root):
     first.mkdir()
     second.mkdir()
 
-    def compile(tree, number, mode="verify", *, count=130, fail=False, reader=None):
+    def compile(tree, number, mode="verify", *, count=130, fail=False, reader=None,
+                missing_lib=False, keep_dead=False):
         token = f"{tree.name}-{number}"
         (tree / "data").write_text(token, encoding="ascii")
         code = "\n".join(f"pub fn f{i}() -> u32 {{ {i + number} }}" for i in range(count))
@@ -124,14 +125,23 @@ fn reads_own_inputs() {
 """
         if fail:
             code += 'const INVALID: u32 = "expected failure";\n'
+        if missing_lib:
+            code += '#[link(name="missing_skyforge_9164")] extern "C" {}'
         (tree / "main.rs").write_bytes(code.encode())
         compiler = "rustc" if mode == "stock" else driver
         child = dict(env, TREE_TOKEN=token, SKYFORGE_TRACE="1", SKYFORGE_GRAPH_WRITES=mode)
         cmd = [compiler, "main.rs", "--crate-name", "graph_test", "--edition=2021", "--test",
                "-O", "-C", f"incremental={inc}", "--out-dir", tree]
+        if keep_dead:
+            cmd.extend(["-C", "link-dead-code=yes", "-C", "debuginfo=2"])
         if reader:
             cmd = [root / "reader.exe", reader, *cmd, "--cfg", "incompatible"]
         result = subprocess.run(cmd, cwd=tree, capture_output=True, text=True, env=child)
+        if missing_lib:
+            if (not result.returncode or "missing_skyforge_9164" not in result.stderr
+                    or measurement(result.stderr, "checkpoint_step") != dict(checkpoint_step=1)):
+                raise RuntimeError(result.stderr[-1500:])
+            return
         if fail:
             if result.returncode != 1 or "mismatched types" not in result.stderr:
                 raise RuntimeError(result.stderr)
@@ -142,6 +152,8 @@ fn reads_own_inputs() {
                               check=True, env=dict(env, CHECK_TOKEN=token))
         if "1 passed" not in done.stdout:
             raise RuntimeError(done.stdout)
+        if mode == "checkpoint":
+            return measurement(result.stderr, "checkpoint_step")["checkpoint_step"]
         return graph_counters(result.stderr)
 
     def require(row, verified):
@@ -215,6 +227,71 @@ fn main() {
     compile(second, 22, "control")
     print("Verified compiler interchange, graph bytes, aliases, failure recovery and concurrent publication")
 
+    def completed():
+        return [p for p in folder.glob("s-*") if p.is_dir() and not p.name.endswith("-working")]
+
+    def checkpoint(n, expected):
+        observed = compile(first, n, "checkpoint")
+        if observed != expected:
+            raise RuntimeError(f"unexpected checkpoint {observed}, expected {expected} at {n}")
+
+    # A changed working directory and an intervening stock publication
+    # must both start a fresh sequence with an ordinary save.
+    checkpoint(22, 0)
+    compile(first, 22, "stock")
+    checkpoint(23, 0)
+    previous, = completed()
+    before = contents()
+    # The deliberately failed earlier build may still have its own
+    # working directory until rustc's garbage collection grace period.
+    existing = set(folder.glob("s-*-working"))
+    checkpoint(24, 1)
+    checkpoint(25, 2)
+    if completed() != [previous] or contents() != before or set(folder.glob("s-*-working")) - existing:
+        raise RuntimeError("an intermediate compile replaced or changed an earlier checkpoint")
+    checkpoint(26, 0)
+    if completed() == [previous]:
+        raise RuntimeError("exhausted checkpoint budget without publishing")
+    previous, = completed()
+    before = contents()
+    compile(first, 27, "checkpoint", fail=True)
+    if completed() != [previous] or contents() != before:
+        raise RuntimeError("failed edit changed the checkpoint")
+    checkpoint(28, 2)
+    checkpoint(29, 0)
+    token = folder / "skyforge-checkpoint-v2"
+    saved = token.read_bytes()
+    other = root / "checkpoint-alias"
+    os.link(token, other)
+    checkpoint(30, 0)
+    if other.read_bytes() != saved:
+        raise RuntimeError("modified a hard-linked admission counter")
+    other.unlink()
+    with token.open("rb"):
+        checkpoint(31, 0)
+    for i, bad in enumerate((b"partial", saved[:-1], saved[:8] + b"\0" + saved[9:], saved[:-1] + b"!")):
+        token.write_bytes(bad)
+        checkpoint(32 + i, 0)
+        if token.read_bytes() != bad:
+            raise RuntimeError("modified an unknown checkpoint file")
+    token.unlink()
+    checkpoint(36, 0)
+    previous, = completed()
+    before = contents()
+    compile(first, 37, "checkpoint", missing_lib=True)
+    if completed() != [previous] or contents() != before:
+        raise RuntimeError("failed link changed the checkpoint")
+    checkpoint(38, 2)
+    checkpoint(39, 0)
+    previous, = completed()
+    next(previous.glob("*.o")).unlink()
+    checkpoint(40, 0)
+    for value in (41, 42):
+        if compile(first, value, "checkpoint", keep_dead=True) != 0:
+            raise RuntimeError("deferred saving with a potentially incremental debug link")
+    compile(second, 43, "stock")
+    print("Verified checkpoint refresh, immutable baselines, failed edits and busy or aliased counters")
+
 
 def object_test(root):
     driver = DEST / "skyforge-rustc.exe"
@@ -225,7 +302,7 @@ def object_test(root):
     inc = root / "objects"
     exe = root / f"objects{extra}.exe"
 
-    def compile(number, mode, *, reserve=None, functions=72, opt="-O"):
+    def compile(number, mode, *, reserve=None, functions=72, opt="-O", step=None):
         # The expected answer comes from the test environment, so a stale
         # program with matching stale constants cannot pass.
         terms = "+".join(f"m{i}::f()" for i in range(functions))
@@ -237,6 +314,8 @@ def object_test(root):
         src.write_text(code, encoding="utf-8")
         compiler = "rustc" if mode == "stock" else driver
         child = dict(env, SKYFORGE_BATCH_CGU=mode)
+        if step is not None:
+            child["SKYFORGE_GRAPH_WRITES"] = "checkpoint"
         if mode == "prefetch":
             child.update(SKYFORGE_FRONTEND_JOBS="4", SKYFORGE_PREFETCH_HIR="1")
         if reserve:
@@ -246,6 +325,8 @@ def object_test(root):
         result = subprocess.run(cmd, cwd=root, env=child, capture_output=True, text=True)
         if result.returncode:
             raise RuntimeError(result.stderr)
+        if step is not None and measurement(result.stderr, "checkpoint_step") != dict(checkpoint_step=step):
+            raise RuntimeError(f"missed expected batch checkpoint step {step} at {number}")
         if mode == "prefetch":
             counters = measurement(result.stderr, "hir_prefetched", "index_us", "prefetch_us")
             if not counters or counters["hir_prefetched"] < functions:
@@ -336,6 +417,17 @@ def object_test(root):
     stats, staged = compile(18, "overlap", reserve="tag")
     if not staged or not stats or marker.exists():
         raise RuntimeError("tag reservation did not recover")
+    compile(19, "control")
+    compile(20, "after", step=0)
+    baseline = products()
+    for number, mode, step in [(21, "after", 1), (20, "overlap", 2), (22, "after", 0)]:
+        stats, _ = compile(number, mode, step=step)
+        if not stats or (products() == baseline) != (step != 0):
+            raise RuntimeError("inconsistent checkpoint publication after batch copying")
+    if len(products()) != len(baseline):
+        raise RuntimeError("checkpoint lost native products")
+    compile(23, "overlap", reserve="tag", step=0)
+    compile(24, "stock")
     print(f"Verified {len(old)} objects against stock rustc, batch fallback, staging conflicts and warm tag changes")
 
 

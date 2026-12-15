@@ -553,6 +553,7 @@ python tools/build_experiment.py
 if ($LASTEXITCODE) { throw 'Experimental compiler build failed' }
 python tools/check_experiment.py
 if ($LASTEXITCODE) { throw 'Compiler checks failed' }
+python tools/bench_warm.py cargo --root target/sf-cp --worktrees-root C:\sf-cp --study checkpoint --batch 1 --timeline --first-edit 7520
 python tools/bench_warm.py cargo --root target/sf-mod --worktrees-root C:\sf-mod --study module --batch 1 --timeline --first-edit 7200
 python tools/bench_warm.py cargo --root target/sf-pool --worktrees-root C:\sf-pool --study pool --batch 1 --timeline --first-edit 7290
 python tools/bench_warm.py cargo --root target/sf-delta --worktrees-root C:\sf-delta --study delta --batch 1 --timeline --first-edit 7410
@@ -560,6 +561,10 @@ python tools/bench_warm.py cargo --root target/sf-mix --worktrees-root C:\sf-mix
 python tools/bench_warm.py cargo --root target/sf-fn --worktrees-root C:\sf-fn --study function64 --batch 1 --timeline --first-edit 7103
 python tools/bench_warm.py cargo --root target/sf-fed --worktrees-root C:\sf-fed --study feedback64 --widths 3 --batch 1 --timeline --first-edit 7180
 ```
+
+The `checkpoint` study repeats the original one-function change with
+compact links. It [batches native object copies and defers up to two saves](tuning.md#saving-a-complete-session-less-often)
+of the incremental session. Each edit still produces a new linked image.
 
 The `module` study uses the default codegen count. It alternates adding
 and removing a submodule and tries to keep its code with its caller.
@@ -698,6 +703,20 @@ restoration. The default HTML comparison excludes these variants. See the
 [rotating probes](tuning.md#moving-between-functions) for measurements.
 
 ## Reading the data
+
+The experimental checkpoint writer reports `checkpoint_steps` for
+each edited worktree. Zero selects ordinary publication and steps one
+and two defer it. On a deferred build the diagnostic checks that the
+previous baseline remains in place. It leaves `same_object` absent
+because there is no new session to compare. The summary counts
+`deferred_saves`. See [checkpoint policy](tuning.md#saving-a-complete-session-less-often).
+
+Recent experimental builds can also record `link_inputs` for group
+and delta staging. A plan with `planned=0` needed no renames. A null
+entry gives no evidence of a plan. Compare `anchors` with `planned`
+for actual and requested object moves. The initial timed delta runs
+preceded this instrumentation. Only the separate diagnostic runs
+establish LINK's decision.
 
 The JSONL header records the command, revision, lockfile hash, tool versions, binary hashes, modes and trial range. Each subsequent row describes one wave. The summary uses medians across waves, with nearest-rank p50, p95 and p99 over all individual command durations in a group. These are small samples. Tail estimates can be the maximum observed value. The `total_` fields sum times across waves. The `max_` fields give the slowest wave and highest sampled memory peaks.
 
