@@ -100,6 +100,21 @@ class Scaling(unittest.TestCase):
                     (tree / rotating.SPAN).write_bytes(b"another edit")
             self.assertEqual(state(), {**contents, rotating.SPAN: b"another edit"})
 
+    def test_pre_lto_input_counts(self):
+        row = dict(checkpoint_steps=[0, 1], object_batches=[{}, {}],
+                   bitcode_inputs=[dict(borrowed_bitcode=0), dict(borrowed_bitcode=255)])
+        scaling.check_bitcode(row, 2)
+        for bad in (None, {}, dict(borrowed_bitcode=True), dict(borrowed_bitcode=-1),
+                    dict(borrowed_bitcode=4097), dict(borrowed_bitcode=10, extra=2)):
+            with self.assertRaises(ValueError):
+                scaling.check_bitcode(dict(row, bitcode_inputs=[row["bitcode_inputs"][0], bad]), 2)
+        with self.assertRaises(ValueError):
+            scaling.check_bitcode(dict(row, checkpoint_steps=[0, 0]), 2)
+        with self.assertRaises(ValueError):
+            scaling.check_bitcode(row, 3)
+        scaling.check_bitcode(dict(scenario="open", checkpoint_steps=[0],
+                                    object_batches=[None], bitcode_inputs=[None]), 1)
+
     def test_graph_writer_telemetry(self):
         step = "skyforge: measurements checkpoint_step="
         for i in range(3):
@@ -190,6 +205,12 @@ class Scaling(unittest.TestCase):
                                                         SKYFORGE_BATCH_CGU="overlap"))
         args.stage_objects = "journal"
         self.assertEqual(scaling.experiment(args)["SKYFORGE_OBJECT_STAGE"], "journal")
+        args.borrow_bitcode = True
+        self.assertEqual(scaling.experiment(args)["SKYFORGE_BORROW_BITCODE"], "1")
+        args.object_batch = "control"
+        with self.assertRaises(ValueError):
+            scaling.experiment(args)
+        args.borrow_bitcode = False
         args.object_batch = "retain"
         self.assertEqual(scaling.experiment(args)["SKYFORGE_BATCH_CGU"], "retain")
         args.stage_objects = "tag"

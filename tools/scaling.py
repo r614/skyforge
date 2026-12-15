@@ -141,6 +141,10 @@ def experiment(args):
         if args.object_batch in ("fused", "scratch") and args.stage_objects != "digest":
             raise ValueError(f"--object-batch {args.object_batch} requires --stage-objects digest")
         options["SKYFORGE_BATCH_CGU"] = args.object_batch
+    if getattr(args, "borrow_bitcode", False):
+        if args.graph_writes != "checkpoint" or args.object_batch in (None, "control"):
+            raise ValueError("--borrow-bitcode requires checkpoint writes and a batched backend")
+        options["SKYFORGE_BORROW_BITCODE"] = "1"
     if args.isolate_cgu:
         options["SKYFORGE_CGU_ISOLATION"] = args.isolate_cgu
     if args.cgu_groups:
@@ -473,6 +477,9 @@ def worker(cfg):
                     usage["graph_writes"] = [graph_counters(out) for out in outputs]
                 if "SKYFORGE_BATCH_CGU" in cfg["options"] and case != "unchanged":
                     usage["object_batches"] = [object_counters(out) for out in outputs]
+                if "SKYFORGE_BORROW_BITCODE" in cfg["options"] and case != "unchanged":
+                    usage["bitcode_inputs"] = [measurement(out, "borrowed_bitcode") for out in outputs]
+                    check_bitcode(dict(usage, scenario=case), len(trees))
                 if "SKYFORGE_CGU_ISOLATION" in cfg["options"] and case != "unchanged":
                     usage["isolations"] = [measurement(out, "isolated_cgu", "retained_cgu", "inline_copies")
                                            for out in outputs]
@@ -590,6 +597,19 @@ def check_views(views, count, mode):
                       or not view["view_misses"] or view["view_hit_bytes"] >= view["archive_bytes"]
                       or bool(view["view_hits"]) != bool(view["view_hit_bytes"])):
             raise ValueError("inconsistent mapping reuse measurements")
+
+
+def check_bitcode(row, count):
+    fields = ("checkpoint_steps", "object_batches", "bitcode_inputs")
+    if any(len(row.get(field, [])) != count for field in fields):
+        raise ValueError("incomplete bitcode measurements")
+    for step, batch, sample in zip(*(row[field] for field in fields)):
+        if sample is None and batch is None and not step and row.get("scenario") == "open":
+            continue
+        if (not isinstance(sample, dict) or set(sample) != {"borrowed_bitcode"}
+                or type(sample["borrowed_bitcode"]) is not int
+                or not 0 <= sample["borrowed_bitcode"] <= (4096 if step else 0)):
+            raise ValueError("invalid bitcode measurement, build the experiment with --bitcode")
 
 
 def object_counters(output):
@@ -1061,6 +1081,12 @@ def summaries(path):
                     raise ValueError(f"invalid retained object counts in {path}: {key}")
             elif any(k in b for k in ("new_aliases", "retained_objects", "equal_aliases")):
                 raise ValueError(f"unexpected retained object counts in {path}: {key}")
+        borrow = (edited and row["mode"] == "session"
+                  and info.get("session_options", {}).get("SKYFORGE_BORROW_BITCODE") == "1")
+        if borrow != ("bitcode_inputs" in row):
+            raise ValueError(f"unexpected bitcode measurements in {path}: {key}")
+        if borrow:
+            check_bitcode(row, count)
         view_mode = info.get("session_options", {}).get("SKYFORGE_METADATA_VIEW")
         early = (edited and row["mode"] == "session"
                  and info.get("session_options", {}).get("SKYFORGE_RELEASE_GRAPH") == "early")
@@ -1130,6 +1156,9 @@ def summaries(path):
                         stats[field] = sum(b[field] for r in group for b in r["object_batches"] if b)
                 if "early_graphs" in group[0]:
                     stats["early_graphs"] = sum(r["early_graphs"] for r in group)
+                if "bitcode_inputs" in group[0]:
+                    stats["borrowed_bitcode"] = sum(v["borrowed_bitcode"]
+                                                     for r in group for v in r["bitcode_inputs"] if v)
                 if "resolver_slots" in group[0]:
                     for field in ("detached_slots", "indexed_slots"):
                         stats[field] = sum(s[field] for r in group for s in r["resolver_slots"])
@@ -1246,6 +1275,8 @@ def main():
                            help="reserve stable temporary names in the experimental MSVC driver")
         phase.add_argument("--object-batch", choices=("control", "after", "overlap", "fused", "scratch", "retain"),
                            help="batch copies of post-ThinLTO objects in the experimental driver")
+        phase.add_argument("--borrow-bitcode", action="store_true",
+                           help="use guarded pre-LTO inputs during deferrals (build_experiment.py --bitcode)")
         phase.add_argument("--isolate-cgu", choices=("control", "one"),
                            help="give one changed function a private unit in a full partition")
         phase.add_argument("--cgu-groups", choices=GROUP_LAYOUTS,

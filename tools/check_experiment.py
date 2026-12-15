@@ -1,4 +1,5 @@
 """Check the isolated compiler and compare its output with the pinned rustc."""
+import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import hashlib
@@ -541,7 +542,7 @@ fn main() {
                 raise RuntimeError("session receipt survived shutdown")
 
 
-def object_test(root):
+def object_test(root, *, bitcode=False):
     driver = DEST / "skyforge-rustc.exe"
     env = dict(benchmark.environment(STABLE), SKYFORGE_TRACE="1")
     extra = "-0123456789abcdef"
@@ -567,6 +568,8 @@ def object_test(root):
         child = dict(env, SKYFORGE_BATCH_CGU=mode)
         if mode == "retain":
             child["SKYFORGE_RELEASE_GRAPH"] = "early"
+            if bitcode:
+                child.update(SKYFORGE_BORROW_BITCODE="1", SKYFORGE_VERIFY_BITCODE="1")
         if mode == "scratch":
             child["SKYFORGE_PHASE_PROFILE"] = "1"
         if step is not None:
@@ -580,6 +583,13 @@ def object_test(root):
         result = subprocess.run(cmd, cwd=root, env=child, capture_output=True, text=True)
         if (mode == "retain") != (measurement(result.stderr, "early_graph") == {"early_graph": 1}):
             raise RuntimeError(f"unexpected graph lifetime at edit {number}: {result.stderr[-1000:]}")
+        borrowed = measurement(result.stderr, "borrowed_bitcode")
+        if mode == "retain" and bitcode:
+            count = borrowed["borrowed_bitcode"] if borrowed else -1
+            if (step and count < 32) or (not step and count != 0):
+                raise RuntimeError(f"unexpected pre-LTO input count at edit {number}: {borrowed}")
+        elif borrowed is not None:
+            raise RuntimeError("used bitcode redirection without opting in")
         if missing_lib:
             if (not result.returncode or "missing_skyforge_9164" not in result.stderr
                     or measurement(result.stderr, "checkpoint_step") != dict(checkpoint_step=step)
@@ -764,8 +774,11 @@ def object_test(root):
     compile(41, "stock")
     compile(401, "scratch", **digest, step=0)
     def native_state():
-        return {name: (path.stat().st_ino, path.stat().st_mtime_ns, path.stat().st_file_attributes,
-                       hashlib.sha256(path.read_bytes()).digest()) for name, path in products().items()}
+        files = list(products().values())
+        if bitcode:
+            files += list(files[0].parent.glob("*.pre-lto.bc"))
+        return {path.name: (path.stat().st_ino, path.stat().st_mtime_ns, path.stat().st_file_attributes,
+                            hashlib.sha256(path.read_bytes()).digest()) for path in files}
     saved = native_state()
     for number, step in [(402, 1), (401, 2), (403, 0)]:
         counts, staged = compile(number, "scratch", **digest, step=step)
@@ -780,6 +793,8 @@ def object_test(root):
     if not initial or initial.get("new_aliases", 0) < 32:
         raise RuntimeError(f"did not pin expected linker inputs: {initial}")
     saved = native_state()
+    if bitcode and sum(name.endswith(".pre-lto.bc") for name in saved) < 32:
+        raise RuntimeError("missing bitcode after full checkpoint")
     aliases = {p.name: p.stat().st_ino for p in pool.iterdir()}
     if len(aliases) != initial["new_aliases"] or len(aliases) > 512:
         raise RuntimeError("unexpected retained input directory")
@@ -1494,13 +1509,16 @@ def group_test(root):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--bitcode", action="store_true", help="verify a driver built with --bitcode")
+    args = parser.parse_args()
     with tempfile.TemporaryDirectory(dir=ROOT / "target", prefix="compiler-test-") as tmp:
         claim_test(Path(tmp))
         cleanup_test(Path(tmp))
         metadata_test(Path(tmp))
         phase_test(Path(tmp))
         check(Path(tmp))
-        object_test(Path(tmp))
+        object_test(Path(tmp), bitcode=args.bitcode)
         lowering_test(Path(tmp))
         partition_test(Path(tmp))
         group_test(Path(tmp))

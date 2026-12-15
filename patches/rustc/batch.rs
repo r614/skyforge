@@ -4,6 +4,11 @@
 extern crate rustc_ast;
 extern crate rustc_codegen_llvm;
 extern crate rustc_errors;
+#[cfg(skyforge_bitcode)]
+extern crate rustc_fs_util;
+#[cfg(skyforge_bitcode)]
+#[path = "bitcode.rs"]
+mod bitcode;
 use rustc_ast::expand::allocator::AllocatorMethod;
 use rustc_codegen_llvm::LlvmCodegenBackend as Llvm;
 use rustc_codegen_ssa::{
@@ -44,6 +49,19 @@ use std::{
 
 #[derive(Clone)]
 struct Batch(Llvm);
+
+// Used only by the pinned submit_pre_lto_module_to_llvm monomorphization
+// in the isolated driver. Its success arm ignores the LinkOrCopy value.
+#[cfg(skyforge_bitcode)]
+#[allow(dead_code)]
+#[inline(never)]
+fn skyforge_bitcode_copy(from: &PathBuf, to: &PathBuf) -> io::Result<rustc_fs_util::LinkOrCopy> {
+    if bitcode::submit(from, to) {
+        Ok(rustc_fs_util::LinkOrCopy::Link)
+    } else {
+        rustc_fs_util::link_or_copy(from, to)
+    }
+}
 
 // ThinLocal can run on the coordinator, Thin on the join thread. Neither
 // static method gets a backend instance. Hand over one plan per compilation
@@ -204,6 +222,8 @@ pub(super) fn start(tcx: TyCtxt<'_>) -> Box<dyn Any> {
     // vtable metadata from that allocation and recover ownership once.
     // No external backend instance is accepted here.
     let backend = unsafe { *Box::from_raw(raw) };
+    #[cfg(skyforge_bitcode)]
+    let _submission = bitcode::begin(tcx);
     Box::new(rustc_codegen_ssa::base::codegen_crate(Batch(backend), tcx))
 }
 
@@ -266,6 +286,8 @@ pub(super) fn join(
         .downcast::<OngoingCodegen<Batch>>()
         .unwrap()
         .join(sess, incr, info);
+    #[cfg(skyforge_bitcode)]
+    bitcode::finish(incr);
     let finished = COPY.lock().unwrap().take();
     if let Some(plan) = finished {
         let plan = Arc::try_unwrap(plan).ok().expect("still running copy jobs");
@@ -443,10 +465,14 @@ impl WriteBackendMethods for Batch {
         libs: &[PathBuf],
         modules: Vec<ThinLtoInput<Self>>,
     ) -> (Vec<ThinModule<Self>>, Vec<WorkProduct>) {
+        #[cfg(skyforge_bitcode)]
+        let selection = bitcode::Selection::start(c);
         let inputs = modules
             .into_iter()
             .map(|t| match t {
                 ThinLtoInput::Green { wp, bitcode_path } => {
+                    #[cfg(skyforge_bitcode)]
+                    let bitcode_path = selection.input(&wp, bitcode_path);
                     ThinLtoInput::Green { wp, bitcode_path }
                 }
                 ThinLtoInput::Red { name, buffer } => ThinLtoInput::Red {
