@@ -1,0 +1,410 @@
+//! Batch only the post-ThinLTO copies requested by the pinned LLVM backend.
+//! The compiler still selects, hashes and optimizes all real modules. The
+//! worker-exit path retires on any error, including incomplete LTO joins.
+extern crate rustc_ast;
+extern crate rustc_codegen_llvm;
+extern crate rustc_errors;
+use rustc_ast::expand::allocator::AllocatorMethod;
+use rustc_codegen_llvm::LlvmCodegenBackend as Llvm;
+use rustc_codegen_ssa::{
+    back::{
+        lto::{SerializedModule, ThinModule, ThinShared},
+        write::{
+            CodegenContext, EmitObj, FatLtoInput, ModuleConfig, OngoingCodegen, SharedEmitter,
+            TargetMachineFactoryFn, ThinLtoInput,
+        },
+    },
+    traits::{ExtraBackendMethods, ModuleBufferMethods, WriteBackendMethods},
+    CompiledModule, CompiledModules, CrateInfo, ModuleCodegen, ModuleKind,
+};
+use rustc_data_structures::profiling::SelfProfilerRef;
+use rustc_errors::DiagCtxtHandle;
+use rustc_middle::{
+    dep_graph::{WorkProduct, WorkProductId, WorkProductMap},
+    ty::TyCtxt,
+};
+use rustc_session::{
+    config::{self, OutputFilenames, OutputType},
+    IncrCompSession, Session,
+};
+use rustc_span::Symbol;
+use std::{
+    any::Any,
+    env,
+    ffi::CString,
+    fs, io,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex, OnceLock,
+    },
+    time::Instant,
+};
+
+#[derive(Clone)]
+struct Batch(Llvm);
+
+// ThinLocal can run on the coordinator, Thin on the join thread. Neither
+// static method gets a backend instance. Hand over one plan per compilation
+// and hold the process-local lock only while installing or taking the plan.
+// A session worker runs one compiler invocation at a time.
+static COPY: Mutex<Option<Arc<Plan>>> = Mutex::new(None);
+
+const CHUNK: usize = 8;
+
+struct Plan {
+    jobs: Vec<WorkProduct>,
+    old: PathBuf,
+    store: PathBuf,
+    outputs: Arc<OutputFilenames>,
+    after: bool,
+    next: AtomicUsize,
+    done: AtomicUsize,
+    started: Instant,
+    error: OnceLock<io::Error>,
+}
+
+impl Plan {
+    // Reserve disjoint chunks without locking or creating any new threads.
+    // Only the first IO error is needed to fail the entire compilation.
+    fn run(&self) {
+        loop {
+            let start = self.next.fetch_add(CHUNK, Ordering::Relaxed);
+            if start >= self.jobs.len() || self.error.get().is_some() {
+                return;
+            }
+            let slice = &self.jobs[start..self.jobs.len().min(start + CHUNK)];
+            for wp in slice {
+                let name = &wp.saved_files["o"];
+                let source = self.old.join(name);
+                let store = self.store.join(name);
+                let dest = self
+                    .outputs
+                    .temp_path_for_cgu(OutputType::Object, &wp.cgu_name);
+                if let Err(e) = copy(&source, &dest).and_then(|_| copy(&source, &store)) {
+                    let _ = self.error.set(e);
+                    return;
+                }
+            }
+            self.done.fetch_add(slice.len(), Ordering::Relaxed);
+        }
+    }
+}
+
+pub(super) fn eligible(tcx: TyCtxt<'_>) -> bool {
+    let opts = &tcx.sess.opts;
+    matches!(
+        env::var("SKYFORGE_BATCH_CGU").as_deref(),
+        Ok("after" | "overlap")
+    ) && opts.test
+        && opts.incremental.is_some()
+        && matches!(tcx.sess.lto(), config::Lto::ThinLocal | config::Lto::Thin)
+        && !opts.cg.save_temps
+        && !opts.cg.linker_plugin_lto.enabled()
+        && !opts.unstable_opts.llvm_time_trace
+        && !opts.unstable_opts.disable_incr_comp_backend_caching
+        && !opts.unstable_opts.no_link
+        && opts.unstable_opts.offload.is_empty()
+        && opts.target_triple.to_string() == "x86_64-pc-windows-msvc"
+        && opts.output_types.contains_key(&OutputType::Exe)
+        && opts
+            .output_types
+            .iter()
+            .all(|(k, p)| p.is_none() && matches!(k, OutputType::Exe | OutputType::DepInfo))
+        && !tcx.dep_graph.previous_work_products().is_empty()
+}
+
+#[allow(unsafe_code)]
+pub(super) fn start(tcx: TyCtxt<'_>) -> Box<dyn Any> {
+    assert!(COPY.lock().unwrap().is_none());
+    let boxed = Llvm::new();
+    let raw = Box::into_raw(boxed).cast::<Llvm>();
+    // SAFETY: build_experiment.py pins the compiler revision and checks
+    // the exact implementation of LlvmCodegenBackend::new. It unsizes a
+    // Box<LlvmCodegenBackend> to Box<dyn CodegenBackend>. Strip only the
+    // vtable metadata from that allocation and recover ownership once.
+    // No external backend instance is accepted here.
+    let backend = unsafe { *Box::from_raw(raw) };
+    Box::new(rustc_codegen_ssa::base::codegen_crate(Batch(backend), tcx))
+}
+
+pub(super) fn handles(item: &dyn Any) -> bool {
+    item.is::<OngoingCodegen<Batch>>()
+}
+
+// Both names must be vacant. Never overwrite an abandoned object, which
+// could still have links from a different incremental session.
+fn copy(src: &Path, dst: &Path) -> io::Result<()> {
+    if fs::hard_link(src, dst).is_ok() {
+        return Ok(());
+    }
+    let mut input = fs::File::open(src)?;
+    let mut output = fs::File::create_new(dst)?;
+    let size = input.metadata()?.len();
+    if io::copy(&mut input, &mut output)? != size {
+        return Err(io::Error::other("incomplete object copy"));
+    }
+    Ok(())
+}
+
+pub(super) fn join(
+    item: Box<dyn Any>,
+    sess: &Session,
+    incr: Option<&IncrCompSession>,
+    out: &OutputFilenames,
+    info: &CrateInfo,
+) -> (CompiledModules, WorkProductMap) {
+    let (mut modules, mut products) = item
+        .downcast::<OngoingCodegen<Batch>>()
+        .unwrap()
+        .join(sess, incr, info);
+    let finished = COPY.lock().unwrap().take();
+    if let Some(plan) = finished {
+        let plan = Arc::try_unwrap(plan).ok().expect("still running copy jobs");
+        let start = if plan.after {
+            Instant::now()
+        } else {
+            plan.started
+        };
+        if plan.after {
+            plan.run();
+        }
+        if let Some(e) = plan.error.into_inner() {
+            sess.dcx().fatal(format!("cannot stage reused object: {e}"));
+        }
+        let count = plan.jobs.len();
+        assert_eq!(plan.done.into_inner(), count);
+        // Reconstruct the same index and deterministic module order as
+        // rustc_codegen_ssa after all copies and LLVM jobs have succeeded.
+        for wp in plan.jobs {
+            let dest = out.temp_path_for_cgu(OutputType::Object, &wp.cgu_name);
+            modules.modules.push(CompiledModule {
+                name: wp.cgu_name.clone(),
+                kind: ModuleKind::Regular,
+                object: Some(dest),
+                global_asm_object: None,
+                dwarf_object: None,
+                bytecode: None,
+                assembly: None,
+                llvm_ir: None,
+            });
+            assert!(products
+                .insert(WorkProductId::from_cgu_name(&wp.cgu_name), wp)
+                .is_none());
+        }
+        modules.modules.sort_by(|a, b| a.name.cmp(&b.name));
+        if env::var_os("SKYFORGE_TRACE").is_some()
+            || env::var_os("SKYFORGE_SESSION_TRACE").is_some()
+        {
+            eprintln!(
+                "skyforge: measurements batched_cgus={count} batch_cgu_us={}",
+                start.elapsed().as_micros()
+            );
+        }
+    }
+    (modules, products)
+}
+
+// The scheduling types name their backend. Carry LLVM's actual shared
+// bitcode and module indexes through the adapter without cloning bytes.
+// The driver sees the same module name, cost, inputs and LLVM data.
+type LlvmBuffer = <Llvm as WriteBackendMethods>::ModuleBuffer;
+enum Buffer {
+    Module(LlvmBuffer),
+    View(ThinModule<Llvm>),
+}
+impl ModuleBufferMethods for Buffer {
+    fn data(&self) -> &[u8] {
+        match self {
+            Self::Module(m) => m.data(),
+            Self::View(t) => t.data(),
+        }
+    }
+}
+
+impl ExtraBackendMethods for Batch {
+    type Module = <Llvm as ExtraBackendMethods>::Module;
+    fn codegen_allocator<'tcx>(
+        &self,
+        tcx: TyCtxt<'tcx>,
+        name: &str,
+        methods: &[AllocatorMethod],
+    ) -> Self::Module {
+        self.0.codegen_allocator(tcx, name, methods)
+    }
+    fn compile_codegen_unit(
+        &self,
+        tcx: TyCtxt<'_>,
+        name: Symbol,
+        bitcode: bool,
+    ) -> (ModuleCodegen<Self::Module>, u64) {
+        self.0.compile_codegen_unit(tcx, name, bitcode)
+    }
+}
+
+impl WriteBackendMethods for Batch {
+    type Module = <Llvm as WriteBackendMethods>::Module;
+    type TargetMachine = <Llvm as WriteBackendMethods>::TargetMachine;
+    type ModuleBuffer = Buffer;
+    type ThinData = Option<Arc<Plan>>;
+    fn supports_parallel(&self) -> bool {
+        self.0.supports_parallel()
+    }
+    fn thread_profiler() -> Box<dyn Any> {
+        Llvm::thread_profiler()
+    }
+    fn target_machine_factory(
+        &self,
+        sess: &Session,
+        opt: config::OptLevel,
+    ) -> TargetMachineFactoryFn<Self> {
+        self.0.target_machine_factory(sess, opt)
+    }
+    fn optimize_and_codegen_fat_lto(
+        sess: &Session,
+        c: &CodegenContext,
+        e: &SharedEmitter,
+        f: TargetMachineFactoryFn<Self>,
+        symbols: &[String],
+        libs: &[PathBuf],
+        modules: Vec<FatLtoInput<Self>>,
+    ) -> CompiledModule {
+        let modules = modules
+            .into_iter()
+            .map(|m| match m {
+                FatLtoInput::InMemory(m) => FatLtoInput::InMemory(m),
+                FatLtoInput::Serialized { name, bitcode_path } => {
+                    FatLtoInput::Serialized { name, bitcode_path }
+                }
+            })
+            .collect();
+        Llvm::optimize_and_codegen_fat_lto(sess, c, e, f, symbols, libs, modules)
+    }
+    fn run_thin_lto(
+        c: &CodegenContext,
+        prof: &SelfProfilerRef,
+        dcx: DiagCtxtHandle<'_>,
+        symbols: &[String],
+        libs: &[PathBuf],
+        modules: Vec<ThinLtoInput<Self>>,
+    ) -> (Vec<ThinModule<Self>>, Vec<WorkProduct>) {
+        let inputs = modules
+            .into_iter()
+            .map(|t| match t {
+                ThinLtoInput::Green { wp, bitcode_path } => {
+                    ThinLtoInput::Green { wp, bitcode_path }
+                }
+                ThinLtoInput::Red { name, buffer } => ThinLtoInput::Red {
+                    name,
+                    buffer: match buffer {
+                        SerializedModule::Local(Buffer::Module(m)) => SerializedModule::Local(m),
+                        SerializedModule::Local(Buffer::View(_)) => unreachable!(),
+                        SerializedModule::FromRlib(v) => SerializedModule::FromRlib(v),
+                        SerializedModule::FromUncompressedFile(m) => {
+                            SerializedModule::FromUncompressedFile(m)
+                        }
+                    },
+                },
+            })
+            .collect();
+        let (todo, mut copies) = Llvm::run_thin_lto(c, prof, dcx, symbols, libs, inputs);
+        // Only the single native-object shape has an exact reconstruction.
+        // Hand uncommon cases (asm, split DWARF, extra outputs) back unchanged.
+        let cfg = &c.module_config;
+        let mut plan = None;
+        if copies.len() >= CHUNK
+            && c.old_incr_comp_session_dir.is_some()
+            && c.new_incr_comp_session_dir.is_some()
+            && !cfg.emit_ir
+            && !cfg.emit_asm
+            && !cfg.emit_bc
+            && cfg.emit_obj != EmitObj::None
+            && copies.iter().all(|wp| {
+                let n = &wp.cgu_name;
+                !n.is_empty()
+                    && n.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
+                    && wp.saved_files.len() == 1
+                    && wp
+                        .saved_files
+                        .get("o")
+                        .is_some_and(|s| *s == format!("{n}.o"))
+            })
+        {
+            let p = Arc::new(Plan {
+                old: c.old_incr_comp_session_dir.clone().unwrap(),
+                store: c.new_incr_comp_session_dir.clone().unwrap(),
+                outputs: c.output_filenames.clone(),
+                after: env::var("SKYFORGE_BATCH_CGU").as_deref() == Ok("after"),
+                jobs: std::mem::take(&mut copies),
+                next: AtomicUsize::new(0),
+                done: AtomicUsize::new(0),
+                started: Instant::now(),
+                error: OnceLock::new(),
+            });
+            assert!(COPY.lock().unwrap().replace(p.clone()).is_none());
+            if !p.after {
+                if todo.is_empty() {
+                    p.run();
+                }
+                plan = Some(p);
+            }
+        }
+        let todo = todo
+            .into_iter()
+            .map(|module| {
+                let name = CString::new(module.name()).unwrap();
+                ThinModule {
+                    idx: 0,
+                    shared: Arc::new(ThinShared {
+                        data: plan.clone(),
+                        module_names: vec![name],
+                        modules: vec![SerializedModule::Local(Buffer::View(module))],
+                    }),
+                }
+            })
+            .collect();
+        (todo, copies)
+    }
+    fn optimize(
+        c: &CodegenContext,
+        p: &SelfProfilerRef,
+        e: &SharedEmitter,
+        m: &mut ModuleCodegen<Self::Module>,
+        cfg: &ModuleConfig,
+    ) {
+        Llvm::optimize(c, p, e, m, cfg)
+    }
+    fn optimize_and_codegen_thin(
+        c: &CodegenContext,
+        p: &SelfProfilerRef,
+        e: &SharedEmitter,
+        f: TargetMachineFactoryFn<Self>,
+        thin: ThinModule<Self>,
+    ) -> CompiledModule {
+        let SerializedModule::Local(Buffer::View(original)) = &thin.shared.modules[thin.idx] else {
+            unreachable!()
+        };
+        let module = ThinModule {
+            shared: original.shared.clone(),
+            idx: original.idx,
+        };
+        let done = Llvm::optimize_and_codegen_thin(c, p, e, f, module);
+        if let Some(plan) = &thin.shared.data {
+            plan.run();
+        }
+        done
+    }
+    fn codegen(
+        c: &CodegenContext,
+        p: &SelfProfilerRef,
+        e: &SharedEmitter,
+        m: ModuleCodegen<Self::Module>,
+        cfg: &ModuleConfig,
+    ) -> CompiledModule {
+        Llvm::codegen(c, p, e, m, cfg)
+    }
+    fn serialize_module(m: Self::Module, thin: bool) -> Self::ModuleBuffer {
+        Buffer::Module(Llvm::serialize_module(m, thin))
+    }
+}

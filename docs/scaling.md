@@ -296,4 +296,6 @@ Use `--jobs` and `--link-jobs` to vary Skyforge's admission budgets. The experim
 
 For separate experiments, `--batch-validation 0` and `--batch-validation 1` control simultaneous registry checks. `--incremental-link` requests development-only MSVC incremental linking. Use it together with `--diagnose` in a separate trace to see whether LINK reported an update. A larger file or an ILK database alone cannot confirm an update.
 
+On Windows x64, `--graph-writes control|compare|verify`, `--object-batch control|after|overlap` and `--stage-objects` select the [isolated experimental compiler](tuning.md#rebuild-the-compiler-experiment) for the session. Direct object staging requires `--incremental-link`. Keep the same temporary path layout for priming and measurement. Use `control` to measure the same compiler without the corresponding hook.
+
 The optional `--host-opt-level`, `--codegen-units` and `--lto-off` settings change Cargo's release profile for **every** selected mode. Use matching arguments for `prime` and `run`. These settings can change build-script inputs, the generated machine code and the cost of cold builds. The default HTML comparison rejects these runs.

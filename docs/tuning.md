@@ -2,8 +2,9 @@
 
 These are short, exploratory measurements on the same Windows machine and
 [Cargo fixture](scaling.md) as the three-way comparison. Each setting uses
-three edited waves unless indicated. The comparisons below vary one or two
-choices inside Skyforge. They do not estimate a speedup against stock Cargo.
+three edited waves unless indicated. Most comparisons vary one or two
+choices inside Skyforge. Only rows paired with an unrestricted Cargo
+control measure a speedup against it.
 The [raw measurements](results/windows/tuning) include the individual waves,
 settings and tool hashes. Timing and profiling runs are separate.
 
@@ -157,6 +158,53 @@ python tools/scaling.py run --root target/sf-scale --count 10 --modes session --
 python tools/scaling.py run --root target/sf-scale --count 10 --modes session --rounds 4 --first-edit 6340 --cpu-profile --graph-writes control --timeline
 ```
 
+### Batching ThinLTO object copies
+
+In the [pinned compiler](https://github.com/rust-lang/rust/blob/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/compiler/rustc_codegen_ssa/src/back/write.rs#L1906-L1950),
+each post-LTO copy becomes a work item. A cap on concurrent workers still
+permits many short-lived threads. The [experiment](../patches/rustc/batch.rs)
+lets LLVM choose which objects can be reused. For a simple native test
+executable with at least eight reusable objects, it can handle those
+copies in one pass after codegen or share them among existing LLVM
+workers in batches of eight. It creates the same two names for each
+object, one in the temporary outputs and one in the new incremental
+directory. Any failed copy fails the build.
+
+| Worktrees | Copy scheduling | Wall, s | Job CPU, s | rustc CPU, s | Peak private, GiB |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 3 | [Control](results/windows/tuning/batchcgu-off3.jsonl) | 5.22 | 18.34 | 13.87 | 3.21 |
+| 3 | [After codegen](results/windows/tuning/batchcgu-on3.jsonl) | 5.30 | 17.12 | 12.70 | 3.21 |
+| 10 | [Control](results/windows/tuning/batchcgu-off10.jsonl) | 13.16 | 108.03 | 82.38 | 10.55 |
+| 10 | [After codegen](results/windows/tuning/batchcgu-on10.jsonl) | 13.53 | 107.70 | 80.73 | 10.53 |
+| 3 | [Control](results/windows/tuning/cgu-steal-off3.jsonl) | 5.20 | 18.67 | 13.91 | 3.20 |
+| 3 | [Overlap](results/windows/tuning/cgu-steal-3.jsonl) | 5.22 | 18.23 | 13.41 | 3.19 |
+| 10 | [Control](results/windows/tuning/cgu-steal-off10.jsonl) | 13.18 | 110.34 | 83.84 | 10.55 |
+| 10 | [Overlap](results/windows/tuning/cgu-steal-10.jsonl) | 13.17 | 110.58 | 84.29 | 10.56 |
+
+Each pair used its own compiler with batching off and on. The first
+ten-way pair used three edited waves per arm. All other pairs used four.
+The two pilots recorded the switch as 0 or 1. To repeat with the current
+experimental driver, use `--object-batch control`, `--object-batch after`
+or `--object-batch overlap` on the session arm. These trials use compact
+links.
+
+Across six [serial](results/windows/tuning/batchcgu-probe3.jsonl) and six
+[overlapped](results/windows/tuning/cgu-steal-probe3.jsonl) compiles,
+every edit retained 254 of 256 objects by identity. Median time in
+`join_codegen` fell from 304 to 140 ms. This measures the wait for the
+backend, including work that can overlap earlier phases. Total time for
+the ten-way overlap trial was 53.24 s versus 52.76 s for its control.
+Both variants remain experimental.
+
+The [object test](../tools/check_experiment.py) starts all three compilers
+from the same saved history and compares both hashes and reuse by identity.
+All 82 objects matched stock rustc. A [combined trace](results/windows/tuning/all-hooks3.jsonl)
+enabled overlapping copies, direct temporary names, graph verification and
+the incremental MSVC link. All six edits preserved 254 objects and LINK
+reported six updates. Three builds used the normal graph writer when
+no spare file was available. The other three graphs matched their reference
+streams byte for byte. The trace is excluded from speedup estimates.
+
 ## Backend threads and linker slots
 
 Medians for three concurrent, instrumented worktrees follow. All 45 edited
@@ -287,6 +335,62 @@ Wall times went in opposite directions. In the
 [new trace](results/windows/tuning/move-probe3.jsonl), all six updates
 kept the identities of 254 out of 256 objects. Preparing the 256 object
 names, symbols and runtime import still took about 180 ms per compiler.
+
+### Giving rustc stable temporary names
+
+An [experimental compiler hook](../patches/rustc/stage.rs) tries to create
+one empty temporary directory for a test target. Only the owner of a new
+directory can use predictable temporary names. An existing directory,
+including one abandoned after a crash, selects the normal path. The
+compiler owns all the files it creates in the directory. It checks object
+timestamps before linking and gives uncertain inputs unique names.
+The driver removes the directory only when empty.
+
+In the [three-worktree trace](results/windows/tuning/stage-probe3.jsonl),
+median preparation fell to 15 ms. All six builds kept 254 object identities
+and LINK confirmed six incremental updates. Both measured arms below
+used the same experimental compiler and incremental development linker.
+Each row covers four edited waves.
+
+| Worktrees | Object preparation | Wall, s | Job CPU, s | rustc CPU, s | Peak private, GiB | Wall total, s |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 3 | [Move](results/windows/tuning/stage-control3.jsonl) | 4.92 | 16.65 | 14.58 | 3.19 | 19.77 |
+| 3 | [Direct](results/windows/tuning/stage-new3.jsonl) | 4.75 | 16.58 | 14.33 | 3.18 | 19.11 |
+| 10 | [Move](results/windows/tuning/stage-control10.jsonl) | 11.18 | 91.22 | 79.28 | 10.50 | 50.32 |
+| 10 | [Direct](results/windows/tuning/stage-new10.jsonl) | 10.29 | 88.45 | 76.05 | 10.44 | 43.15 |
+
+The slowest wave was 17.55 s with the original naming scheme. The small
+sample limits confidence in the ten-way improvement. Switching temporary
+layouts invalidated the test crate's existing codegen work. The first
+direct waves took 32.34 and 54.89 s at three and ten worktrees, respectively.
+Use one layout consistently. To reproduce, [build the experimental driver](#rebuild-the-compiler-experiment)
+and add `--graph-writes control --incremental-link` to the session arm
+of `scaling.py run`. Add `--stage-objects` for the direct variant.
+
+### Direct staging against unrestricted Cargo
+
+Two more ten-worktree comparisons each alternated five edits with a new
+Cargo control. Both released all ten commands at once. The second set
+limited only Skyforge's active compiler slots. Both sessions used the
+experimental compiler with `--stage-objects --incremental-link`. The
+controls used ordinary release links. The last two columns are totals
+across five waves. All other columns are medians.
+
+| Trial | Mode | Wall, s | Job CPU, s | rustc CPU, s | Link CPU, s | Peak private, GiB | Wall total, s | CPU total, s |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [Default slots](results/windows/tuning/stage-paired10.jsonl) | Cargo | 15.37 | 115.84 | 81.78 | 22.33 | 11.09 | 77.69 | 578.48 |
+| | Session | 9.85 | 90.47 | 78.59 | 5.27 | 10.44 | 49.08 | 454.14 |
+| [Five slots](results/windows/tuning/stage-limit10.jsonl) | Cargo | 15.39 | 115.48 | 81.80 | 22.36 | 11.18 | 97.92 | 580.38 |
+| | Session | 12.36 | 74.50 | 62.45 | 5.28 | 5.54 | 61.77 | 373.98 |
+
+Skyforge won all ten rounds. With the default budget the slowest edited
+wave took 10.23 s. With `--jobs 5` the slowest took 12.46 s. The second
+Cargo control included a 36.58 s stall. With five slots, median private
+memory fell by 50%, total compiler CPU by 23% and total job CPU by 36%.
+The first session commands, excluded from these warm medians, took
+77.64 s after changing settings and 17.44 s on the next run. Cargo
+took 27.05 and 15.52 s respectively. All 200 edited programs passed
+the value check. All 40 final binaries passed the selected 187 tests.
 
 ### Trading concurrency for CPU and memory
 

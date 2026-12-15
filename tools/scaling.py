@@ -118,8 +118,23 @@ def command(project):
     return ["cargo", "test", "--release", "--offline", "--locked", *project.target, "--no-run"]
 
 
+def experiment(args):
+    options = {}
+    if args.graph_writes:
+        options["SKYFORGE_GRAPH_WRITES"] = args.graph_writes
+    if args.stage_objects:
+        if not args.incremental_link:
+            raise ValueError("--stage-objects needs --incremental-link")
+        options["SKYFORGE_OBJECT_STAGE"] = "1"
+    if args.object_batch:
+        options["SKYFORGE_BATCH_CGU"] = args.object_batch
+    if options and "session" not in args.modes:
+        raise ValueError("compiler experiments require session mode")
+    return options
+
+
 def launcher(options):
-    if "SKYFORGE_GRAPH_WRITES" not in options:
+    if not {"SKYFORGE_GRAPH_WRITES", "SKYFORGE_OBJECT_STAGE", "SKYFORGE_BATCH_CGU"}.intersection(options):
         return LAUNCHER
     from build_experiment import DEST
     path = DEST / LAUNCHER.name
@@ -135,16 +150,15 @@ def prime(args):
         raise ValueError("expected 0 <= start < count <= number of worktrees")
     if args.incremental_link and (os.name != "nt" or "session" not in args.modes):
         raise ValueError("incremental links require a Windows MSVC session")
-    if args.graph_writes and "session" not in args.modes:
-        raise ValueError("--graph-writes requires session mode")
+    options = experiment(args)
     for mode in args.modes:
         with ExitStack() as scope:
             child = env.copy()
             configure(mode, args.root, scope, child)
             if mode == "session" and args.incremental_link:
                 child["SKYFORGE_MSVC_INCREMENTAL"] = "force"
-            if mode == "session" and args.graph_writes:
-                child["SKYFORGE_GRAPH_WRITES"] = args.graph_writes
+            if mode == "session":
+                child.update(options)
 
             def build(i):
                 tree = trees[i]
@@ -361,6 +375,8 @@ def worker(cfg):
                 usage["session"] = [sessions[t].events for t in trees]
                 if "SKYFORGE_GRAPH_WRITES" in cfg["options"] and case != "unchanged":
                     usage["graph_writes"] = [graph_counters(out) for out in outputs]
+                if "SKYFORGE_BATCH_CGU" in cfg["options"] and case != "unchanged":
+                    usage["object_batches"] = [object_counters(out) for out in outputs]
             if case != "unchanged" or request["full"]:
                 with ThreadPoolExecutor(max_workers=len(trees)) as pool:
                     outcomes = set(pool.map(lambda t: verify(t, env, paths[t], request["full"]), trees))
@@ -373,6 +389,17 @@ def worker(cfg):
             if mode == "session" and "SKYFORGE_MSVC_INCREMENTAL" in cfg["options"]:
                 usage["ilk_bytes"] = [p.with_suffix(".ilk").stat().st_size for p in paths.values()]
             oss.emit(mode=mode, **request, **usage)
+
+
+def object_counters(output):
+    rows = [oss.counters(line) for line in output.splitlines()
+            if line.startswith("skyforge: measurements batched_cgus=")]
+    if not rows:
+        return None
+    row, = rows
+    if not row["batched_cgus"] or row["batch_cgu_us"] < 0:
+        raise ValueError("invalid batched object counts")
+    return row
 
 
 def graph_counters(output):
@@ -454,8 +481,7 @@ def run(args):
         options["SKYFORGE_MSVC_INCREMENTAL"] = "force"
     if args.batch_validation is not None:
         options["SKYFORGE_BATCH_VALIDATION"] = str(args.batch_validation)
-    if args.graph_writes:
-        options["SKYFORGE_GRAPH_WRITES"] = args.graph_writes
+    options.update(experiment(args))
     if options and "session" not in args.modes:
         raise ValueError("session options need session mode")
     data = dict(project=info["project"], revision=project.revision, lock_sha256=info["lock_sha256"],
@@ -647,6 +673,10 @@ def main():
     for phase in (warm, measure):
         phase.add_argument("--graph-writes", choices=("control", "compare", "verify"),
                            help="use the isolated Windows compiler from build_experiment.py")
+        phase.add_argument("--stage-objects", action="store_true",
+                           help="reserve stable temporary names in the experimental MSVC driver")
+        phase.add_argument("--object-batch", choices=("control", "after", "overlap"),
+                           help="batch copies of post-ThinLTO objects in the experimental driver")
         phase.add_argument("--incremental-link", action="store_true",
                            help="try MSVC development linking on Skyforge test targets")
         phase.add_argument("--host-opt-level", type=int, choices=range(4),

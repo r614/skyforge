@@ -3,7 +3,7 @@
 Run tools/rustc.py --stable session-setup first. No sysroot files change.
 This is a local compiler experiment, excluded from the distributed bundle.
 """
-import os
+import hashlib
 from pathlib import Path
 import shutil
 import subprocess
@@ -17,44 +17,30 @@ from session_bench import BIN
 
 HOST = "x86_64-pc-windows-msvc"
 REV = "20ddd01716a87c0fcf06ae4752d85a4abc15bcdf"
+LLVM_BACKEND = "db5a883cf038c30af18de09151c86e295bfca022434f0f9c8f87c2d7bd005646"
 CRATES = ("rustc_incremental", "rustc_interface", "rustc_driver_impl")
 PATCHES = ROOT / "patches/rustc"
 DEST = ROOT / "target/experiment/release"
 
 
-def patch(src):
-    def replace(name, old, new):
-        path = src / name
-        text = path.read_text("utf-8")
-        if text.count(old) != 1:
-            raise RuntimeError(f"unexpected {path} in the pinned compiler")
-        path.write_text(text.replace(old, new), encoding="utf-8")
-
-    shutil.copyfile(PATCHES / "graph.rs", src / "rustc_incremental/src/graph.rs")
-    # Link the sysroot driver DLL to supply unchanged compiler components.
-    replace("rustc_incremental/src/lib.rs", "mod assert_dep_graph;",
-            "extern crate rustc_driver as _;\npub mod graph;\nmod assert_dep_graph;")
-    replace("rustc_incremental/src/lib.rs", "#![feature(file_buffered)]",
-            "#![feature(windows_by_handle)]\n#![feature(file_buffered)]")
-    replace("rustc_incremental/src/persist/load.rs",
-            "use rustc_serialize::opaque::{FileEncoder, MemDecoder};",
-            "use rustc_serialize::opaque::MemDecoder;")
-    replace("rustc_incremental/src/persist/load.rs", "FileEncoder::new(&path_buf)",
-            "crate::graph::encoder(sess, &path_buf)")
-    replace("rustc_incremental/src/persist/fs.rs", "deletion_candidates.all(|(path, lock)| {",
-            "deletion_candidates.all(|(path, lock)| {\n        crate::graph::retire(sess, &path);")
-    # A peer can still be copying work products under a shared reader lock
-    # when our own command-line hash is incompatible. Release our read lock
-    # and skip deletion if a peer or GC owns the directory.
-    old = "if let Some(old_incr_comp_session_dir) = incr_comp_session.old_session_directory.take() {"
-    replace("rustc_incremental/src/persist/fs.rs", old, old + """
-        let old = (*old_incr_comp_session_dir).to_owned();
-        drop(old_incr_comp_session_dir);
-        let Ok(old_incr_comp_session_dir) =
-            flock::LockedDir::try_lock(old.clone(), &lock_file_path(&old), false, true)
-        else { return; };""")
-    replace("rustc_interface/src/passes.rs", "            tcx.finish();",
-            "            tcx.finish();\n            rustc_incremental::graph::finish(tcx.sess);")
+def patch(stage, env):
+    shutil.copytree(ROOT / "driver/src", stage / "driver/src")
+    (stage / "src").mkdir()
+    shutil.copyfile(ROOT / "src/protocol.rs", stage / "src/protocol.rs")
+    # The installed sources and the checkout may have different line endings.
+    # Apply both diffs to untracked temporary copies outside the Git index.
+    for path in stage.rglob("*.rs"):
+        raw = path.read_bytes()
+        if b"\r\n" in raw:
+            path.write_bytes(raw.replace(b"\r\n", b"\n"))
+    isolated = dict(env, GIT_CEILING_DIRECTORIES=str(stage.parent))
+    for name in ("compiler", "driver"):
+        data = (PATCHES / f"{name}.patch").read_bytes().replace(b"\r\n", b"\n")
+        subprocess.run(["git", "-c", "core.autocrlf=false", "apply", "--no-index", "-"],
+                       input=data, check=True, cwd=stage, env=isolated)
+    shutil.copyfile(PATCHES / "graph.rs", stage / "rustc_incremental/src/graph.rs")
+    shutil.copyfile(PATCHES / "stage.rs", stage / "rustc_interface/src/stage.rs")
+    shutil.copyfile(PATCHES / "batch.rs", stage / "driver/src/batch.rs")
 
 
 def build(stage):
@@ -70,9 +56,13 @@ def build(stage):
     tools = [BIN / (name + ".exe") for name in ("skyforge", "skyforge-cargo", "cargo-skyforge")]
     if not compiler.is_dir() or not all(p.exists() for p in [*tools, library, runtime / "manifest"]):
         raise RuntimeError("install rustc-dev and run python tools/rustc.py --stable session-setup")
+    # The concrete backend constructor is an invariant of batch::start.
+    backend = compiler / "rustc_codegen_llvm/src/back/llvm_backend.rs"
+    if hashlib.sha256(backend.read_text("utf-8").encode()).hexdigest() != LLVM_BACKEND:
+        raise RuntimeError("unknown LLVM backend implementation")
     for name in CRATES:
         shutil.copytree(compiler / name, stage / name)
-    patch(stage)
+    patch(stage, env)
     cfg = dict(env, CFG_RELEASE=STABLE, CFG_VERSION=version.splitlines()[0].removeprefix("rustc "),
                CFG_VER_DATE=fields["commit-date"], CFG_VER_HASH=REV, CFG_RELEASE_CHANNEL="stable",
                RUSTC_INSTALL_BINDIR="bin", CFG_DEFAULT_CODEGEN_BACKEND="llvm",
@@ -102,7 +92,7 @@ def build(stage):
                       "-o", variants[crate], *args)
 
     exe = stage / "skyforge-rustc.exe"
-    compile_crate("skyforge_rustc", "--edition=2021", ROOT / "driver/src/main.rs",
+    compile_crate("skyforge_rustc", "--edition=2021", stage / "driver/src/main.rs",
                   "--extern", f"cargo_skyforge={library}",
                   "--extern", f"rustc_interface={variants['rustc_interface']}",
                   "--extern", f"rustc_driver={variants['rustc_driver_impl']}",

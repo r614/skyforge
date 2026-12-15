@@ -245,6 +245,18 @@ ripgrep and `/WX` are allowed.
 
 With `SKYFORGE_TRACE=1`, `compact_test=1` records the test bypass. `isolated` and `retained` count placement decisions. `stable_objects` counts paths prepared for LINK. None proves reuse. Run `python tools/rustc.py codegen` to hold old object file identities across alternating edits, execute each new binary, exercise ABI changes and compilation failure, and capture English LINK diagnostics on Windows. An explicit full-link fallback overrides a changed-module report. A missing message is inconclusive.
 
+## Isolated compiler experiments
+
+The [experimental build](tuning.md#rebuild-the-compiler-experiment) has
+additional hooks for graph writes, post-ThinLTO copies and stable
+temporary object paths. It requires the exact pinned x64 MSVC compiler
+and trusted private targets. The copy adapter depends on the concrete
+LLVM backend constructor, which the builder checks by source hash before
+compiling. It delegates the reuse decision to LLVM. Run
+`python tools/check_experiment.py` to check the graph encoding, concurrent
+invalidation, object identities and bytes, and occupied directory fallback.
+These hooks are excluded from the standard driver and bundle.
+
 ## Reusable Windows test runtime
 
 For incremental x64 Windows MSVC tests, `SKYFORGE_TEST_RUNTIME=1` moves the matching Rust standard library and test harness into a prelinked DLL. Each edit still builds the project's executable. Cargo launches a fresh process with the usual test arguments, environment and working directory every time. There is no test result cache.

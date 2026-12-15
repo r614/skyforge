@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -26,6 +27,23 @@ class Scaling(unittest.TestCase):
         for malformed in (line + "\n" + line, line.replace("80", "126"), line[:-1] + "2"):
             with self.assertRaises(ValueError):
                 scaling.graph_counters(malformed)
+
+    def test_experimental_compiler_options(self):
+        args = SimpleNamespace(stage_objects=True, incremental_link=False,
+                               graph_writes=None, object_batch="overlap", modes=["session"])
+        with self.assertRaises(ValueError):
+            scaling.experiment(args)
+        args.incremental_link = True
+        self.assertEqual(scaling.experiment(args), dict(SKYFORGE_OBJECT_STAGE="1",
+                                                        SKYFORGE_BATCH_CGU="overlap"))
+        args.modes = ["cargo"]
+        with self.assertRaises(ValueError):
+            scaling.experiment(args)
+        line = "skyforge: measurements batched_cgus=254 batch_cgu_us=92187"
+        self.assertEqual(scaling.object_counters(line), dict(batched_cgus=254, batch_cgu_us=92187))
+        self.assertIsNone(scaling.object_counters("unbatched"))
+        with self.assertRaises(ValueError):
+            scaling.object_counters(line + "\n" + line)
 
     def test_scratch_warning_counts_only_finalized_crate_caches(self):
         with tempfile.TemporaryDirectory() as tmp:

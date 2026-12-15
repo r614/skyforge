@@ -1,0 +1,106 @@
+diff --git a/rustc_incremental/src/lib.rs b/rustc_incremental/src/lib.rs
+--- a/rustc_incremental/src/lib.rs
++++ b/rustc_incremental/src/lib.rs
+@@ -2,10 +2,13 @@
+ 
+ // tidy-alphabetical-start
+ #![deny(missing_docs)]
++#![feature(windows_by_handle)]
+ #![feature(file_buffered)]
+ #![feature(try_blocks)]
+ // tidy-alphabetical-end
+ 
++extern crate rustc_driver as _;
++pub mod graph;
+ mod assert_dep_graph;
+ mod diagnostics;
+ mod persist;
+diff --git a/rustc_incremental/src/persist/fs.rs b/rustc_incremental/src/persist/fs.rs
+--- a/rustc_incremental/src/persist/fs.rs
++++ b/rustc_incremental/src/persist/fs.rs
+@@ -358,6 +358,13 @@
+ 
+ pub(crate) fn invalidate_old_session_dir(sess: &Session, incr_comp_session: &mut IncrCompSession) {
+     if let Some(old_incr_comp_session_dir) = incr_comp_session.old_session_directory.take() {
++        // Another compiler can be reading the same cache under a shared lock.
++        // Skip deletion rather than invalidating that compiler's work products.
++        let old = (*old_incr_comp_session_dir).to_owned();
++        drop(old_incr_comp_session_dir);
++        let Ok(old_incr_comp_session_dir) =
++            flock::LockedDir::try_lock(old.clone(), &lock_file_path(&old), false, true)
++        else { return; };
+         let res = try {
+             let sess_dir_iterator = old_incr_comp_session_dir.read_dir()?;
+             for entry in sess_dir_iterator {
+@@ -753,6 +760,7 @@
+ 
+     // Delete all but the most recent of the candidates
+     deletion_candidates.all(|(path, lock)| {
++        crate::graph::retire(sess, &path);
+         debug!("garbage_collect_session_directories() - deleting `{}`", path.display());
+ 
+         if let Err(err) = std_fs::remove_dir_all(&path) {
+diff --git a/rustc_incremental/src/persist/load.rs b/rustc_incremental/src/persist/load.rs
+--- a/rustc_incremental/src/persist/load.rs
++++ b/rustc_incremental/src/persist/load.rs
+@@ -8,7 +8,7 @@
+ use rustc_hashes::Hash64;
+ use rustc_middle::dep_graph::{DepGraph, SerializedDepGraph, WorkProductMap};
+ use rustc_middle::query::on_disk_cache::OnDiskCache;
+-use rustc_serialize::opaque::{FileEncoder, MemDecoder};
++use rustc_serialize::opaque::MemDecoder;
+ use rustc_serialize::{Decodable, Encodable};
+ use rustc_session::config::IncrementalStateAssertion;
+ use rustc_session::{IncrCompSession, Session, StableCrateId};
+@@ -219,7 +219,7 @@
+     // Stream the dep-graph to an alternate file, to avoid overwriting anything in case of errors.
+     let path_buf = staging_dep_graph_path(&incr_comp_session);
+ 
+-    let mut encoder = FileEncoder::new(&path_buf).unwrap_or_else(|err| {
++    let mut encoder = crate::graph::encoder(sess, &path_buf).unwrap_or_else(|err| {
+         // We're in incremental mode but couldn't set up streaming output of the dep graph.
+         // Exit immediately instead of continuing in an inconsistent and untested state.
+         sess.dcx().emit_fatal(diagnostics::CreateDepGraph { path: &path_buf, err })
+diff --git a/rustc_interface/src/lib.rs b/rustc_interface/src/lib.rs
+--- a/rustc_interface/src/lib.rs
++++ b/rustc_interface/src/lib.rs
+@@ -8,6 +8,7 @@
+ mod callbacks;
+ pub mod diagnostics;
+ pub mod interface;
++pub mod stage;
+ mod limits;
+ pub mod passes;
+ mod queries;
+diff --git a/rustc_interface/src/passes.rs b/rustc_interface/src/passes.rs
+--- a/rustc_interface/src/passes.rs
++++ b/rustc_interface/src/passes.rs
+@@ -1053,6 +1053,7 @@
+             };
+ 
+             tcx.finish();
++            rustc_incremental::graph::finish(tcx.sess);
+             res
+         },
+     );
+diff --git a/rustc_interface/src/util.rs b/rustc_interface/src/util.rs
+--- a/rustc_interface/src/util.rs
++++ b/rustc_interface/src/util.rs
+@@ -657,6 +657,8 @@
+         .as_ref()
+         .map(|_| rng().next_u32().to_base_fixed_len(CASE_INSENSITIVE).to_string());
+ 
++    let (temps, invocation_temp) =
++        crate::stage::names(sess.io.temps_dir.clone(), invocation_temp);
+     match sess.io.output_file {
+         None => {
+             // "-" as input file will cause the parser to read from stdin so we
+@@ -672,7 +674,7 @@
+                 crate_name.unwrap_or_else(|| stem.replace('-', "_")),
+                 stem,
+                 None,
+-                sess.io.temps_dir.clone(),
++                temps,
+                 invocation_temp,
+                 sess.opts.unstable_opts.split_dwarf_out_dir.clone(),
+                 sess.opts.cg.extra_filename.clone(),

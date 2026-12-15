@@ -1,15 +1,16 @@
-"""Check the isolated graph writer on the pinned Windows compiler."""
+"""Check the isolated compiler and compare its output with the pinned rustc."""
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 
 import benchmark
 from build_experiment import DEST
 from rustc import ROOT, STABLE
-from scaling import graph_counters
+from scaling import graph_counters, object_counters
 
 
 def check(root):
@@ -129,6 +130,93 @@ fn main() {
     print("Verified compiler interchange, graph bytes, aliases, failure recovery and concurrent publication")
 
 
+def object_test(root):
+    driver = DEST / "skyforge-rustc.exe"
+    env = dict(benchmark.environment(STABLE), SKYFORGE_TRACE="1")
+    extra = "-0123456789abcdef"
+    stage = root / (".sf" + extra)
+    src = root / "objects.rs"
+    inc = root / "objects"
+    exe = root / f"objects{extra}.exe"
+
+    def compile(number, mode, *, reserve=False, functions=72, opt="-O"):
+        # The expected answer comes from the test environment, so a stale
+        # program with matching stale constants cannot pass.
+        terms = "+".join(f"m{i}::f()" for i in range(functions))
+        code = "\n".join(
+            f"mod m{i} {{ #[inline(never)] pub fn f()->u32 {{ std::hint::black_box({i or number}) }} }}"
+            for i in range(functions))
+        code += '\n#[test] fn value() { assert_eq!(std::env::var("EXPECTED").unwrap(), ('
+        code += terms + ').to_string()); }'
+        src.write_text(code, encoding="utf-8")
+        compiler = "rustc" if mode == "stock" else driver
+        child = dict(env, SKYFORGE_BATCH_CGU=mode)
+        if reserve:
+            child.update(SKYFORGE_OBJECT_STAGE="1", SKYFORGE_MSVC_INCREMENTAL="force")
+        cmd = [compiler, src, "--test", "--edition=2021", opt, "-C", f"incremental={inc}",
+               "-C", f"extra-filename={extra}", "--out-dir", root]
+        result = subprocess.run(cmd, cwd=root, env=child, capture_output=True, text=True)
+        if result.returncode:
+            raise RuntimeError(result.stderr)
+        expected = str(number + sum(range(functions)))
+        subprocess.run([exe], cwd=root, env=dict(env, EXPECTED=expected), check=True,
+                       stdout=subprocess.PIPE)
+        return object_counters(result.stderr), "stage_reserved=1" in result.stderr
+
+    def products():
+        directory, = (p for p in inc.glob("*/s-*") if p.is_dir() and not p.name.endswith("-working"))
+        return {p.name: p for p in directory.glob("*.o")}
+
+    compile(1, "stock")
+    compile(2, "control")
+    # Keep the exact same initial history for each branch, including its
+    # work-product names. Compare all object bytes with stock rustc.
+    baseline = root / "baseline"
+    shutil.copytree(inc, baseline, copy_function=os.link)
+    old = {p.name: p for p in baseline.glob("*/s-*/*.o")}
+    if len(old) < 32:
+        raise RuntimeError("expected many codegen units")
+    expected = None
+    for index, mode in enumerate(("stock", "after", "overlap")):
+        if index:
+            inc.rename(root / f"finished-{index}")
+            shutil.copytree(baseline, inc, copy_function=os.link)
+        stats, staged = compile(3, mode)
+        files = products()
+        identities = {name for name, path in files.items()
+                      if name in old and path.samefile(old[name])}
+        hashes = {name: hashlib.sha256(p.read_bytes()).digest() for name, p in files.items()}
+        if mode == "stock":
+            expected = identities, hashes
+        elif not stats or stats["batched_cgus"] != len(identities):
+            raise RuntimeError(f"expected {len(identities)} reused objects, got {stats}")
+        if staged or expected != (identities, hashes):
+            raise RuntimeError("object bytes or identities differ from stock rustc")
+
+    # Exercise a zero-change command, an unbatched fallback, a change in
+    # codegen-unit layout, and reading the result back with the stock driver.
+    compile(3, "overlap")
+    compile(4, "overlap", functions=3)
+    compile(5, "overlap", functions=96)
+    compile(6, "stock", functions=96)
+    compile(7, "overlap", opt="-Copt-level=0")
+
+    stage.mkdir()
+    guard = stage / "owner"
+    guard.write_bytes(b"occupied")
+    _, staged = compile(8, "overlap", reserve=True)
+    if staged or guard.read_bytes() != b"occupied" or list(stage.iterdir()) != [guard]:
+        raise RuntimeError("staging touched a directory it did not reserve")
+    guard.unlink()
+    stage.rmdir()
+    for number in (9, 10, 11):
+        stats, staged = compile(number, "overlap", reserve=True)
+        if not staged or stage.exists() or (number > 9 and not stats):
+            raise RuntimeError("missing batched objects or leaked staging directory")
+    print(f"Verified {len(old)} objects against stock rustc, batch fallback and staging conflicts")
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(dir=ROOT / "target", prefix="compiler-test-") as tmp:
         check(Path(tmp))
+        object_test(Path(tmp))

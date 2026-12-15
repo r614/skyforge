@@ -1,0 +1,109 @@
+diff --git a/driver/src/main.rs b/driver/src/main.rs
+--- a/driver/src/main.rs
++++ b/driver/src/main.rs
+@@ -25,6 +25,7 @@
+ };
+ use rustc_structures::CrateType;
+ 
++mod batch;
+ mod cpu;
+ mod functions;
+ mod inputs;
+@@ -174,6 +175,9 @@
+         // Preserve the same test runtime and incremental identity when
+         // comparing linkers. Explicit project linker settings still win.
+         let incremental_link = link::configure(config, self.trace, select_lld);
++        if incremental_link {
++            rustc_interface::stage::reserve(config);
++        }
+         if select_lld {
+             config.opts.cg.linker = Some("rust-lld".into());
+             if let Some(cap) = job_cap("SKYFORGE_LLD_JOBS", config) {
+@@ -332,7 +336,11 @@
+ 
+     fn codegen_crate<'tcx>(&self, tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
+         let start = Instant::now();
+-        let result = self.inner.codegen_crate(tcx);
++        let result = if self.name() == "llvm" && batch::eligible(tcx) {
++            batch::start(tcx)
++        } else {
++            self.inner.codegen_crate(tcx)
++        };
+         registry::attest(tcx);
+         if self.trace {
+             cpu::report("submitted");
+@@ -366,7 +374,11 @@
+         info: &CrateInfo,
+     ) -> (CompiledModules, WorkProductMap) {
+         let start = Instant::now();
+-        let result = self.inner.join_codegen(work, sess, incr, outputs, info);
++        let result = if batch::handles(&*work) {
++            batch::join(work, sess, incr, outputs, info)
++        } else {
++            self.inner.join_codegen(work, sess, incr, outputs, info)
++        };
+         if self.trace {
+             cpu::report("joined");
+             eprintln!(
+@@ -505,6 +517,7 @@
+             }
+         }
+     }
++    rustc_interface::stage::clear();
+     drop(lease);
+     (code, driver.reusable)
+ }
+diff --git a/driver/src/link.rs b/driver/src/link.rs
+--- a/driver/src/link.rs
++++ b/driver/src/link.rs
+@@ -156,7 +156,11 @@
+     let stem = first
+         .file_name()?
+         .to_str()?
+-        .strip_suffix(".sf.o")?
++        .strip_suffix(if rustc_interface::stage::current().is_some() {
++            ".sf.rcgu.o"
++        } else {
++            ".sf.o"
++        })?
+         .rsplit_once('.')?
+         .0;
+     let path = first.with_file_name(format!("{stem}.sf.symbols.o"));
+@@ -303,6 +307,10 @@
+     }
+     let start = trace.then(std::time::Instant::now);
+     let mut linked = 0;
++    let stage = rustc_interface::stage::current();
++    if trace && stage.is_some() {
++        eprintln!("skyforge: msvc stage_reserved=1");
++    }
+     for module in modules
+         .modules
+         .iter_mut()
+@@ -311,7 +319,9 @@
+         let Some(path) = &mut module.object else {
+             continue;
+         };
+-        if let Some(stable) = stabilize_object(path) {
++        if let Some(dir) = &stage {
++            linked += usize::from(rustc_interface::stage::prepare(sess, dir, path, move_if_vacant));
++        } else if let Some(stable) = stabilize_object(path) {
+             *path = stable;
+             linked += 1;
+         }
+diff --git a/driver/src/link_import.rs b/driver/src/link_import.rs
+--- a/driver/src/link_import.rs
++++ b/driver/src/link_import.rs
+@@ -64,6 +64,12 @@
+         return None;
+     }
+     let out = modules.modules.first()?.object.as_ref()?.parent()?;
++
++    let out = if rustc_interface::stage::current().is_some() {
++        out.parent()?
++    } else {
++        out
++    };
+     let path = path::absolute(out.join(format!("{runtime}_indirect.lib"))).ok()?;
+     let name = Symbol::intern(path.to_str()?);
+     let mut bytes = Cursor::new(Vec::new());
