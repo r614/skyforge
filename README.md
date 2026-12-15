@@ -154,6 +154,10 @@ test programs separately.
   the experimental driver and incremental linker used 36% less total CPU
   and halved median peak private memory. Median wall time went from
   15.85 to 12.29 seconds.
+* When every worktree [added or removed a Rust module](docs/scaling.md#adding-or-removing-a-module),
+  an experimental compiler kept unrelated code in its previous codegen
+  units. At ten worktrees, median wall time fell from 40.26 to 10.68
+  seconds. Ordinary edits inside a function saw much smaller gains.
 
 After [setting up the benchmark](docs/scaling.md#reproduce), run
 `python tools/bench_warm.py cargo --root target/sf-scale`.

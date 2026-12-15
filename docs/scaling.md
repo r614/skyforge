@@ -151,6 +151,72 @@ unchanged. After re-priming, each of the 30 test directories contained
 edits. Use the paired controls in each table for comparisons. Free space
 and background activity varied between runs.
 
+## Adding or removing a module
+
+Extracting code into a new submodule can make rustc rearrange unrelated
+codegen units. That can invalidate many of the keys LLVM uses to reuse
+native code. We tried [keeping the old groups](tuning.md#placing-a-new-helper-with-its-caller)
+and placing an extracted helper with its caller. This experiment uses
+the [feedback policy](tuning.md#deciding-when-to-separate-an-edited-module)
+in a separate compiler. Each worktree alternated adding and removing a
+helper in edit distance, duration parsing and URL normalization. Different
+worktrees started at different functions and expected different answers.
+
+All three modes kept the **default 256 units and compact links**. Every
+width started with ordinary warm placement. As in the local edit study,
+we report medians over six synchronized edits per mode. The last two
+columns sum the same six waves.
+
+| Worktrees | Mode | Wall, s | Job CPU, s | rustc CPU, s | Link CPU, s | Peak private, GiB | Wall total, s | CPU total, s |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [3](results/windows/tuning/module256-wide3.jsonl) | Cargo | 15.81 | 204.64 | 199.45 | 2.68 | 3.59 | 94.91 | 1,227.89 |
+| | sccache | 15.80 | 204.09 | 198.92 | 2.70 | 3.62 | 94.67 | 1,226.98 |
+| | Skyforge | 5.64 | 19.77 | 16.37 | 2.34 | 3.24 | 33.87 | 119.31 |
+| [5](results/windows/tuning/module256-wide5.jsonl) | Cargo | 22.06 | 346.33 | 336.28 | 5.14 | 5.77 | 132.42 | 2,077.66 |
+| | sccache | 22.25 | 347.58 | 337.80 | 5.30 | 5.94 | 133.49 | 2,083.77 |
+| | Skyforge | 7.11 | 41.83 | 34.88 | 4.56 | 5.31 | 43.19 | 246.89 |
+| [10](results/windows/tuning/module256-wide10.jsonl) | Cargo | 40.26 | 724.34 | 697.10 | 14.89 | 11.42 | 244.52 | 4,352.42 |
+| | sccache | 40.34 | 726.10 | 697.22 | 15.71 | 11.47 | 241.73 | 4,354.20 |
+| | Skyforge | 10.68 | 112.05 | 94.52 | 10.98 | 10.57 | 64.60 | 671.42 |
+
+Skyforge won all 18 rounds. Median wall speedups were **2.80×, 3.10×
+and 3.77×**. The ratios of total job CPU were **10.29×, 8.42× and
+6.48×**. For compiler CPU alone they were 12.22×, 9.85× and 7.41×.
+The three-worktree Cargo jobs used about 12.9 CPUs on average, versus
+3.5 with Skyforge. Removing parallel LLVM work leaves a smaller fraction
+of the remaining work that can run simultaneously.
+
+### First use of the compiler
+
+The opening command installs the three-site test on warm targets and
+starts the session. Skyforge had no saved grouping at this point. LLVM
+selected only 42 of 256 objects for copying per compiler. In the
+following edits, all 108 compilers accepted their private layout, all
+54 additions found a sole caller and LLVM selected 27,144 of 27,648
+objects for copying. Those decisions come from the backend. The CPU
+ratios above come from process measurements.
+
+| Worktrees | First Cargo, s | First sccache, s | First Skyforge, s | Entry + six edits Cargo, s | sccache, s | Skyforge, s | Speedup with entry |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 3 | 15.80 | 17.02 | 19.53 | 110.71 | 111.69 | 53.40 | 2.07× |
+| 5 | 23.94 | 23.72 | 25.97 | 156.36 | 157.21 | 69.15 | 2.26× |
+| 10 | 41.51 | 43.20 | 42.71 | 286.04 | 284.93 | 107.31 | 2.67× |
+
+The first repeated edit recovered the cost at all three widths. At ten,
+the opening Skyforge command alone used 727.94 CPU seconds, more than
+all six later edits combined. Individual edit p95 latency at that width
+was 42.47 s for Cargo, 40.40 s for sccache and 11.11 s for Skyforge.
+Median peak working sets were 8.60, 8.76 and 7.70 GiB. Skyforge retained
+427 MiB of private memory across the ten sessions between commands.
+
+All 324 edited builds passed the three-site check and the final 54
+binaries passed 187 tests each. None of the 108 sccache edit requests
+was cacheable. We used the same executables across widths. As for the
+linker experiment, ten worktrees used NTFS compression on 2,130 inactive
+files across all three modes. We also compressed inactive Skyforge
+registry files and temporarily limited the private sccache to 512 MiB
+between warm-ups. Neither changed the edited crate's incremental files.
+
 ## Isolating a function with 64 codegen units
 
 All three modes used **64 units** for this comparison. This release
