@@ -27,6 +27,8 @@ Use the same command in each checkout. Scheduling works in any Cargo project. Th
 
 **Use scheduling alone for path-sensitive builds or production validation.** Sharing enables release incremental compilation and remaps source paths. This can change optimization decisions, debug paths, diagnostics and absolute paths returned by `file!()`. Run ordinary release validation before distributing a binary.
 
+If dependencies include generated Rust files under checkout-specific paths, you can also opt into `cargo skyforge share --remap-dependencies test --release --no-run`. This applies the same prefix list to otherwise unmapped compiler invocations, including build scripts and procedural macros. It can change the paths those programs observe. The first run uses a separate target directory and rebuilds dependencies. Existing Cargo flags and custom path maps are preserved.
+
 ## Repeat tests in a session
 
 For quick edit and test cycles, the experimental Rust 1.100.1 build can keep Cargo's validated workspace and compilation units around. It also keeps up to two eligible rustc processes ready per session. Cargo still checks freshness and runs each selected test executable in a new process.

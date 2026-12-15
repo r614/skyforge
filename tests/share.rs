@@ -47,6 +47,65 @@ impl Fixture {
 }
 
 #[test]
+fn dependency_mapping_is_explicit_and_keeps_cargo_flags_and_outputs_separate() {
+    let f = Fixture::new(2, 1);
+    let tree = &f.trees[0];
+    fs::write(
+        tree.join("build.rs"),
+        "include!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/src/where.rs\"));\n",
+    )
+    .unwrap();
+    fs::write(
+        tree.join("src/where.rs"),
+        r#"#[cfg(not(project_option))] compile_error!("lost the project flag");
+fn main() {
+    println!("cargo:rustc-env=BUILT_FROM={}", file!());
+    println!("cargo:rustc-env=ORIGINAL_MANIFEST={}", env!("CARGO_MANIFEST_DIR"));
+}"#,
+    )
+    .unwrap();
+    let lib = tree.join("src/lib.rs");
+    let mut source = fs::read_to_string(&lib).unwrap();
+    source.push_str(
+        r#"
+#[test] fn build_path() {
+    assert_eq!(env!("CARGO_MANIFEST_DIR"), env!("ORIGINAL_MANIFEST"));
+    let root = std::env::var("EXPECTED_ROOT").unwrap();
+    let expected = std::path::Path::new(&root).join("src/where.rs");
+    assert_eq!(std::path::Path::new(env!("BUILT_FROM")), expected);
+}
+"#,
+    );
+    fs::write(lib, source).unwrap();
+    let original = tree.to_str().unwrap();
+    for (mode, expected) in [
+        (false, original),
+        (true, "/skyforge/src"),
+        (false, original),
+        (true, "/custom"),
+    ] {
+        let mut cmd = f.cmd(0);
+        cmd.arg("share");
+        if mode {
+            cmd.arg("--remap-dependencies");
+        }
+        let mut flags = String::from("--cfg=project_option");
+        if expected == "/custom" {
+            flags.push_str(&format!("\x1f--remap-path-prefix={original}=/custom"));
+        }
+        success(
+            cmd.args(["test", "--release", "--offline", "--lib"])
+                .env("EXPECTED_ROOT", expected)
+                .env("__CARGO_TEST_FORCE_ARGFILE", "1")
+                .env("CARGO_ENCODED_RUSTFLAGS", flags)
+                .output()
+                .unwrap(),
+        );
+    }
+    assert!(f.stats().contains("histories=2 "));
+}
+
+#[test]
 fn matching_project_remaps_preserve_paths_and_unrelated_remaps_stay_private() {
     let f = Fixture::new(2, 1);
     f.checkout().unwrap();

@@ -54,7 +54,7 @@ fn plain(arg: &str) -> bool {
 
 // Count conservatively. Each encoded byte needs at most one UTF-16 unit,
 // plus possible escaping for quotes and backslashes, two quotes and a space.
-fn overlong(cmd: &Command, args: &[OsString], prefix: Option<&OsStr>) -> bool {
+pub(crate) fn overlong(cmd: &Command, args: &[OsString], prefix: Option<&OsStr>) -> bool {
     let upper = std::iter::once(cmd.get_program())
         .chain(cmd.get_args())
         .chain(prefix)

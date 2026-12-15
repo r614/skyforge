@@ -14,6 +14,7 @@ const VERSION: &str = "skyforge/v3";
 const MAPS: &str = "SKYFORGE_INTERNAL_ROOTS";
 const ROOT: &str = "SKYFORGE_INTERNAL_SOURCE";
 const STORE: &str = "SKYFORGE_INTERNAL_STORE";
+const MAP_DEPS: &str = "SKYFORGE_INTERNAL_MAP_DEPS";
 
 fn git(args: &[&str]) -> io::Result<String> {
     let out = Command::new("git").args(args).output()?;
@@ -210,7 +211,12 @@ impl Repo {
         Ok(Self { root, store, roots })
     }
 
-    pub fn configure(&self, cmd: &mut Command, args: &[OsString]) -> io::Result<()> {
+    pub fn configure(
+        &self,
+        cmd: &mut Command,
+        args: &[OsString],
+        map_deps: bool,
+    ) -> io::Result<()> {
         if args
             .iter()
             .take_while(|s| *s != "--")
@@ -226,8 +232,18 @@ impl Repo {
         let maps = env::join_paths(&self.roots).map_err(io::Error::other)?;
         // Keep fingerprints for unremapped Cargo builds separate. Never write
         // binaries, build scripts or Cargo's target lock to a common directory.
-        cmd.env("CARGO_TARGET_DIR", self.root.join("target/skyforge"))
-            .env("CARGO_BUILD_BUILD_DIR", self.root.join("target/skyforge"))
+        // Cargo doesn't fingerprint wrapper-added options. Use a different
+        // target for every mapping policy and every ordered set of roots.
+        let target = if map_deps {
+            cmd.env(MAP_DEPS, "1");
+            self.root
+                .join(format!("target/skyforge-{:016x}", fingerprint(&self.roots)))
+        } else {
+            cmd.env_remove(MAP_DEPS);
+            self.root.join("target/skyforge")
+        };
+        cmd.env("CARGO_TARGET_DIR", &target)
+            .env("CARGO_BUILD_BUILD_DIR", target)
             .env("CARGO_INCREMENTAL", "1")
             .env(STORE, &self.store)
             .env(ROOT, &self.root)
@@ -336,6 +352,15 @@ fn apply_mappings(args: &mut Vec<OsString>, roots: &[PathBuf]) -> bool {
     true
 }
 
+pub fn dependency_args(args: &[OsString]) -> Option<Vec<OsString>> {
+    if variable(MAP_DEPS).as_deref() != Some(OsStr::new("1")) {
+        return None;
+    }
+    let roots: Vec<_> = env::split_paths(&variable(MAPS)?).collect();
+    let mut changed = args.to_owned();
+    (apply_mappings(&mut changed, &roots) && changed.len() != args.len()).then_some(changed)
+}
+
 impl Plan {
     pub fn prepare(compiler: &OsStr, args: &[OsString]) -> io::Result<Option<Self>> {
         // Only redirect existing Cargo-supplied incremental flags on local
@@ -405,6 +430,11 @@ impl Plan {
             args.iter().any(|s| s == "--test"),
             kinds,
         ));
+        let unit = if variable(MAP_DEPS).as_deref() == Some(OsStr::new("1")) {
+            fingerprint((unit, "mapped-dependencies"))
+        } else {
+            unit
+        };
         let unit = repo.store.join(format!("unit-{unit:016x}"));
         // Different Cargo target locks must not share writable bitcode.
         let owner = fingerprint((&repo.root, &args[idx]));

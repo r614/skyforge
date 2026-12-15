@@ -20,7 +20,7 @@ use std::{
 
 const HELP: &str = "cargo skyforge <cargo-command> [arguments...]
 cargo skyforge status
-cargo skyforge share <cargo-command> [arguments...]
+cargo skyforge share [--remap-dependencies] <cargo-command> [arguments...]
 cargo skyforge session test --frozen [arguments...] (prepared stable installation)
 cargo skyforge stats
 cargo skyforge benchmark [--help]
@@ -32,7 +32,8 @@ Examples:
 Set SKYFORGE_JOBS to cap active compiler wrappers across builds.
 The coordinator starts on demand and stops after 10 seconds idle.
 For ordinary cargo commands set RUSTC_WRAPPER=cargo-skyforge.
-Share uses Git worktrees or SKYFORGE_COPIES, incremental release builds, and remapped source paths.";
+Share uses Git worktrees or SKYFORGE_COPIES, incremental release builds, and remapped source paths.
+--remap-dependencies extends path mapping to dependencies. Absolute file!() paths can change.";
 
 fn exit(status: ExitStatus) -> ExitCode {
     #[cfg(unix)]
@@ -112,6 +113,8 @@ fn subcommand(args: &[OsString]) -> io::Result<ExitCode> {
     }
     let explicit = args[0] == "share";
     let args = if explicit { &args[1..] } else { args };
+    let map_deps = explicit && args.first().is_some_and(|a| a == "--remap-dependencies");
+    let args = if map_deps { &args[1..] } else { args };
     let mut cargo = runtime::cargo(args)?;
     if explicit || share::enabled() {
         if !matches!(
@@ -122,7 +125,7 @@ fn subcommand(args: &[OsString]) -> io::Result<ExitCode> {
                 "use cargo skyforge share <build|test|check|run|bench|rustc> [arguments]",
             ));
         }
-        share::Repo::discover()?.configure(&mut cargo, args)?;
+        share::Repo::discover()?.configure(&mut cargo, args, map_deps)?;
     }
     schedule(&mut cargo)?;
     cargo
@@ -236,12 +239,19 @@ fn wrapper(compiler: &OsStr, original: &[OsString]) -> io::Result<ExitCode> {
         None
     };
 
+    // Map only otherwise unredirected inputs. Local incremental targets
+    // already carry the complete mapping. Never override Cargo's rustflags.
+    let mapped = if compiling && plan.is_none() {
+        share::dependency_args(args)
+    } else {
+        None
+    };
     let sccache = inner
         .as_deref()
         .is_some_and(|p| Path::new(p).file_stem() == Some(OsStr::new("sccache")));
     // A Windows command that already needed Cargo's argument file can
     // overflow again when sccache expands it for its dep-info probe.
-    let bypass = sccache
+    let mut bypass = sccache
         && ((cfg!(windows) && expanded.is_some())
             || args.iter().any(|s| {
                 let arg = s.to_string_lossy();
@@ -254,6 +264,16 @@ fn wrapper(compiler: &OsStr, original: &[OsString]) -> io::Result<ExitCode> {
     } else {
         Command::new(compiler)
     };
+    if cfg!(windows)
+        && sccache
+        && !bypass
+        && mapped
+            .as_ref()
+            .is_some_and(|argv| args::overlong(&cmd, argv, None))
+    {
+        cmd = Command::new(compiler);
+        bypass = true;
+    }
     // sccache can still serve registry dependencies when Cargo forces
     // incremental compilation on local crates.
     if sccache && !bypass {
@@ -318,6 +338,8 @@ fn wrapper(compiler: &OsStr, original: &[OsString]) -> io::Result<ExitCode> {
                 None
             }
         }
+    } else if let Some(mapped) = &mapped {
+        args::Response::append(&mut cmd, mapped, expanded.is_some(), None)?
     } else {
         cmd.args(original);
         None

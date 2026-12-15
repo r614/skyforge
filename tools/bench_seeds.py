@@ -7,7 +7,9 @@ history. The original donor is checked outside the timer after every wave.
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+import hashlib
 import json
+import os
 from pathlib import Path
 import platform
 import re
@@ -164,6 +166,9 @@ def summaries(path):
         raise ValueError("invalid donor selection")
     if type(info.get("remap_dependencies", False)) is not bool:
         raise ValueError("invalid dependency mapping")
+    if (type(info.get("wrapper_maps", False)) is not bool
+            or info.get("wrapper_maps") and not info.get("remap_dependencies")):
+        raise ValueError("inconsistent wrapper remapping")
     metrics = {"fork": [], "direct": []}
     tests = set()
     for trial, ((mode, edit), row) in enumerate(zip(design(first, pairs), rows), 1):
@@ -211,6 +216,7 @@ def summaries(path):
         result = dict(mode=mode, agents=count, pairs=pairs, baseline_mib=info["baseline_bytes"] / 2**20)
         result["include_producer"] = info.get("include_producer", True)
         result["remap_dependencies"] = info.get("remap_dependencies", False)
+        result["wrapper_maps"] = info.get("wrapper_maps", False)
         result["cargo_jobs"] = info.get("cargo_jobs")
         if storage:
             for k in ("shared_native_mib", "native_mib", "private_metadata_mib"):
@@ -249,7 +255,13 @@ def run(args):
     driver = DEST / "skyforge-rustc.exe"
     wrapper = DEST / "cargo-skyforge.exe"
     target = "target/seed"
-    if args.remap_dependencies:
+    mappings = os.pathsep.join(map(str, sorted(roots)))
+    if args.wrapper_maps:
+        # Exercise the share subcommand's actual wrapper path. Rustflags
+        # remain Cargo's. Keep different untracked root lists disjoint.
+        target = "target/sfm-" + hashlib.sha256(mappings.encode()).hexdigest()[:16]
+        env.update(SKYFORGE_INTERNAL_MAP_DEPS="1", SKYFORGE_INTERNAL_ROOTS=mappings)
+    elif args.remap_dependencies:
         # Explicit experiment only. Mapping every crate changes file!()
         # for absolute paths. Use a disjoint target and the very same
         # ordered flags during priming and in both measured arms.
@@ -276,12 +288,14 @@ def run(args):
         warm.pop("RUSTC")
         scope = compare.isolated_cache(cache, warm)
     with scope:
+        if args.prime_cache and args.wrapper_maps:
+            warm.update(SKYFORGE_INNER_WRAPPER=warm["RUSTC_WRAPPER"], RUSTC_WRAPPER=str(wrapper))
         for index, tree in enumerate(roots):
             print(f"Priming checkout {index + 1}", file=sys.stderr, flush=True)
             scaling.edit(tree, project, original, f"{args.first_edit - 2:04x}{index:02x}")
             _, output, _ = oss.timed_test(tree, warm, command)
             oss.verify(tree, warm, oss.image(tree, target, output))
-    env.update(SKYFORGE_INTERNAL_ROOTS=";".join(map(str, sorted(roots))),
+    env.update(SKYFORGE_INTERNAL_ROOTS=mappings,
                SKYFORGE_PORT=str(compare.port()), SKYFORGE_JOBS=str(args.count),
                SKYFORGE_LINK_JOBS=str(args.count),
                SKYFORGE_TRACE="1", SKYFORGE_GRAPH_READ=args.graph_read)
@@ -319,7 +333,7 @@ def run(args):
                  agents=len(trees), first_edit=args.first_edit, pairs=args.pairs, lean=args.lean,
                  baseline_files=len(snapshot), observe=args.observe, thin_audit=args.observe,
                  donor_mir=donor_mir, cargo_jobs=args.cargo_jobs,
-                 remap_dependencies=args.remap_dependencies,
+                 remap_dependencies=args.remap_dependencies or args.wrapper_maps, wrapper_maps=args.wrapper_maps,
                  baseline_bytes=sum(v[1] for v in snapshot.values()))
         meter = Meter(CpuProfile(), timeline=True)
         for trial, (mode, edit) in enumerate(design(args.first_edit, args.pairs), 1):
@@ -396,8 +410,11 @@ if __name__ == "__main__":
     parser.add_argument("--pairs", type=int, default=4)
     parser.add_argument("--first-edit", type=int)
     parser.add_argument("--prime-cache", action="store_true", help="use fixture sccache only for preparation")
-    parser.add_argument("--remap-dependencies", action="store_true",
-                        help="map paths for all crates in a separate fixture output (changes absolute file!())")
+    paths = parser.add_mutually_exclusive_group()
+    paths.add_argument("--remap-dependencies", action="store_true",
+                       help="apply encoded rustflags in an isolated fixture (changes absolute file!())")
+    paths.add_argument("--wrapper-maps", action="store_true",
+                       help="apply Skyforge wrapper maps including dependencies (changes absolute file!())")
     parser.add_argument("--include-producer", action="store_true",
                         help="let the first measured checkout supply the donor instead of a separate one")
     parser.add_argument("--graph-read", choices=scaling.GRAPH_READ_MODES, default="control")
