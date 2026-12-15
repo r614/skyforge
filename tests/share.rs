@@ -47,6 +47,62 @@ impl Fixture {
 }
 
 #[test]
+fn matching_project_remaps_preserve_paths_and_unrelated_remaps_stay_private() {
+    let f = Fixture::new(2, 1);
+    f.checkout().unwrap();
+    let mut roots = f.trees.clone();
+    roots.sort();
+    let flags = roots
+        .iter()
+        .map(|root| format!("--remap-path-prefix={}=/skyforge/src", root.display()))
+        .collect::<Vec<_>>()
+        .join("\x1f");
+    for (i, tree) in f.trees.iter().enumerate() {
+        let lib = tree.join("src/lib.rs");
+        let mut source = fs::read_to_string(&lib).unwrap();
+        source.push_str("\ninclude!(concat!(env!(\"CARGO_MANIFEST_DIR\"),\"/src/here.rs\"));\n");
+        fs::write(lib, source).unwrap();
+        fs::write(
+            tree.join("src/here.rs"),
+            r#"#[test] fn included() {
+                let path = std::path::Path::new(env!("EXPECTED_ROOT")).join("src/here.rs");
+                assert_eq!(std::path::Path::new(file!()), path);
+            }"#,
+        )
+        .unwrap();
+        let out = success(
+            f.build(i, true)
+                .env("CARGO_ENCODED_RUSTFLAGS", &flags)
+                .env("EXPECTED_ROOT", "/skyforge/src")
+                .env("__CARGO_TEST_FORCE_ARGFILE", "1")
+                .output()
+                .unwrap(),
+        );
+        assert!(
+            out.contains(if i == 0 {
+                "skyforge: cold"
+            } else {
+                "skyforge: candidate"
+            }),
+            "{out}"
+        );
+    }
+    let other = format!("--remap-path-prefix={}=/custom", f.trees[1].display());
+    let out = success(
+        f.build(1, true)
+            .env("CARGO_ENCODED_RUSTFLAGS", other)
+            .env("EXPECTED_ROOT", "/custom")
+            .output()
+            .unwrap(),
+    );
+    assert!(
+        !out.contains("skyforge: cold") && !out.contains("skyforge: candidate"),
+        "{out}"
+    );
+    assert!(f.stats().contains("histories=1 "));
+}
+
+#[test]
 fn incremental_history_across_new_worktrees() {
     let f = Fixture::new(2, 2);
     // Exercise Cargo's oversized-command fallback on every platform. A

@@ -162,6 +162,8 @@ def summaries(path):
         inspection(info["donor_mir"])
     if storage and type(info["include_producer"]) is not bool:
         raise ValueError("invalid donor selection")
+    if type(info.get("remap_dependencies", False)) is not bool:
+        raise ValueError("invalid dependency mapping")
     metrics = {"fork": [], "direct": []}
     tests = set()
     for trial, ((mode, edit), row) in enumerate(zip(design(first, pairs), rows), 1):
@@ -208,6 +210,7 @@ def summaries(path):
     for mode, samples in metrics.items():
         result = dict(mode=mode, agents=count, pairs=pairs, baseline_mib=info["baseline_bytes"] / 2**20)
         result["include_producer"] = info.get("include_producer", True)
+        result["remap_dependencies"] = info.get("remap_dependencies", False)
         result["cargo_jobs"] = info.get("cargo_jobs")
         if storage:
             for k in ("shared_native_mib", "native_mib", "private_metadata_mib"):
@@ -246,6 +249,13 @@ def run(args):
     driver = DEST / "skyforge-rustc.exe"
     wrapper = DEST / "cargo-skyforge.exe"
     target = "target/seed"
+    if args.remap_dependencies:
+        # Explicit experiment only. Mapping every crate changes file!()
+        # for absolute paths. Use a disjoint target and the very same
+        # ordered flags during priming and in both measured arms.
+        target = "target/seedmap"
+        env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(
+            f"--remap-path-prefix={tree}=/skyforge/src" for tree in sorted(roots))
     command = scaling.command(project)
     env.update(CARGO_TARGET_DIR=target, RUSTC=str(driver), RUSTC_WRAPPER=str(wrapper),
                SKYFORGE_PORT=str(compare.port()), SKYFORGE_IDLE_SECS="2")
@@ -309,6 +319,7 @@ def run(args):
                  agents=len(trees), first_edit=args.first_edit, pairs=args.pairs, lean=args.lean,
                  baseline_files=len(snapshot), observe=args.observe, thin_audit=args.observe,
                  donor_mir=donor_mir, cargo_jobs=args.cargo_jobs,
+                 remap_dependencies=args.remap_dependencies,
                  baseline_bytes=sum(v[1] for v in snapshot.values()))
         meter = Meter(CpuProfile(), timeline=True)
         for trial, (mode, edit) in enumerate(design(args.first_edit, args.pairs), 1):
@@ -385,6 +396,8 @@ if __name__ == "__main__":
     parser.add_argument("--pairs", type=int, default=4)
     parser.add_argument("--first-edit", type=int)
     parser.add_argument("--prime-cache", action="store_true", help="use fixture sccache only for preparation")
+    parser.add_argument("--remap-dependencies", action="store_true",
+                        help="map paths for all crates in a separate fixture output (changes absolute file!())")
     parser.add_argument("--include-producer", action="store_true",
                         help="let the first measured checkout supply the donor instead of a separate one")
     parser.add_argument("--graph-read", choices=scaling.GRAPH_READ_MODES, default="control")

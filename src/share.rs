@@ -315,6 +315,27 @@ fn seed_path(path: &Path) -> bool {
         })
 }
 
+// If the project already uses our exact remaps, leave those arguments
+// untouched. A subset, a different order or any additional mapping may
+// change the meaning of a path. Never merge two mapping policies.
+fn apply_mappings(args: &mut Vec<OsString>, roots: &[PathBuf]) -> bool {
+    let maps = roots.iter().map(|root| {
+        let mut map = OsString::from("--remap-path-prefix=");
+        map.push(root);
+        map.push("=/skyforge/src");
+        map
+    });
+    let mut configured = args
+        .iter()
+        .filter(|arg| arg.to_string_lossy().starts_with("--remap-path-prefix"))
+        .peekable();
+    if configured.peek().is_some() {
+        return configured.map(OsString::as_os_str).eq(maps);
+    }
+    args.extend(maps);
+    true
+}
+
 impl Plan {
     pub fn prepare(compiler: &OsStr, args: &[OsString]) -> io::Result<Option<Self>> {
         // Only redirect existing Cargo-supplied incremental flags on local
@@ -330,9 +351,6 @@ impl Plan {
         };
         if value(args, "--crate-name") == Some(OsStr::new("build_script_build"))
             || value(args, "--crate-type") == Some(OsStr::new("proc-macro"))
-            || args
-                .iter()
-                .any(|arg| arg.to_string_lossy().starts_with("--remap-path-prefix"))
         {
             return Ok(None);
         }
@@ -412,11 +430,8 @@ impl Plan {
                 }
             }
         }
-        for root in repo.roots {
-            let mut map = OsString::from("--remap-path-prefix=");
-            map.push(root);
-            map.push("=/skyforge/src");
-            changed.push(map);
+        if !apply_mappings(&mut changed, &repo.roots) {
+            return Ok(None);
         }
         let cold_key = if dir.is_dir() || baseline.is_dir() {
             0
@@ -585,6 +600,25 @@ fn copy_snapshot(from: &Path, to: &Path, depth: usize) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preconfigured_roots_must_match_exactly() {
+        let roots = [PathBuf::from("/one"), PathBuf::from("/two")];
+        let mut flags = vec![OsString::from("--test")];
+        assert!(apply_mappings(&mut flags, &roots));
+        let original = flags.clone();
+        assert!(apply_mappings(&mut flags, &roots));
+        assert_eq!(flags, original);
+        assert!(!apply_mappings(&mut flags, &roots[..1]));
+        flags.swap(1, 2);
+        assert!(!apply_mappings(&mut flags, &roots));
+        flags.swap(1, 2);
+        flags.pop();
+        assert!(!apply_mappings(&mut flags, &roots));
+        for flag in ["--remap-path-prefix", "--remap-path-prefix=/one=/elsewhere"] {
+            assert!(!apply_mappings(&mut vec![OsString::from(flag)], &roots));
+        }
+    }
 
     #[test]
     fn competing_publications_cannot_mix_files() {

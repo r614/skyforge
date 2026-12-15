@@ -1,0 +1,1062 @@
+{
+  "project": "cargo",
+  "revision": "3acc79c0c841844675bc53a605922dbfc441e750",
+  "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)\nbinary: rustc\ncommit-hash: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf\ncommit-date: 2026-11-25\nhost: x86_64-pc-windows-msvc\nrelease: 1.100.1\nLLVM version: 23.1.5",
+  "remap_dependencies": false,
+  "libraries": 321,
+  "different_bytes": 79,
+  "different_hashes": 73,
+  "without_changed_inputs": [
+    "cargo_util-b4016ccc4877ca00",
+    "libsqlite3_sys-a739f8dfc5f4ef3a",
+    "serde_core-2ba980bed1a87bb1",
+    "thiserror-4715bdbc2a3490b7"
+  ],
+  "differences": [
+    {
+      "crate": "arc_swap-94e1b2f94704ac3a",
+      "left": "fcb9b45bf884946d19adfa6b00371485",
+      "right": "f172e5197001c2497edfef3bf56c3cfe",
+      "changed_inputs": [
+        "rustversion-f0b9b42d1f92398b"
+      ]
+    },
+    {
+      "crate": "cargo_credential-62ce7c4fc88f87dd",
+      "left": "0da2324fdb82781d3d37dc0d69f7edf9",
+      "right": "8f35254b15dff4d38144143340e7725f",
+      "changed_inputs": [
+        "deranged-fd4e1d95b1ff890d",
+        "serde-87f99b950df237b5",
+        "serde_core-2ba980bed1a87bb1",
+        "serde_json-45adbf09b478f099",
+        "thiserror-4715bdbc2a3490b7",
+        "time-e9e9090f7dfec2a7"
+      ]
+    },
+    {
+      "crate": "cargo_credential_wincred-033bbea856de1267",
+      "left": "6ae8ab9bd9226bbc035687c5acfa66a9",
+      "right": "511a13b0c3efee66269c92190789a3ee",
+      "changed_inputs": [
+        "cargo_credential-62ce7c4fc88f87dd",
+        "deranged-fd4e1d95b1ff890d",
+        "serde-87f99b950df237b5",
+        "serde_core-2ba980bed1a87bb1",
+        "serde_json-45adbf09b478f099",
+        "thiserror-4715bdbc2a3490b7",
+        "time-e9e9090f7dfec2a7"
+      ]
+    },
+    {
+      "crate": "cargo_platform-7bfc98e805514f23",
+      "left": "5538793cb386ac5834c468e39cb98866",
+      "right": "12d7fbfa8cde54cc0b85afa3eae87fe3",
+      "changed_inputs": [
+        "serde_core-2ba980bed1a87bb1"
+      ]
+    },
+    {
+      "crate": "cargo_test_support-79256d16ee074454",
+      "left": "93a0605aab9d4d14ccead51b210da9db",
+      "right": "26d35aa189215e2c1be09e9f05d9ef65",
+      "changed_inputs": [
+        "cargo_test_macro-ae6d7e04b82d6f19",
+        "cargo_util-b4016ccc4877ca00",
+        "crates_io-120971d2d90c0c41",
+        "serde-87f99b950df237b5",
+        "serde_core-2ba980bed1a87bb1",
+        "serde_json-45adbf09b478f099",
+        "serde_spanned-921b6ac7933818e7",
+        "snapbox-7f367464f79cdb61",
+        "thiserror-4715bdbc2a3490b7",
+        "toml-639e6865a77b736e",
+        "toml_datetime-057f090f4a9f59cf"
+      ]
+    },
+    {
+      "crate": "cargo_util-b4016ccc4877ca00",
+      "left": "c2088f8691e27e688e3d04473978868e",
+      "right": "fc6d8d829cd7780f25561e7131494158",
+      "changed_inputs": []
+    },
+    {
+      "crate": "cargo_util_schemas-a1ac4ed0e9f75d7c",
+      "left": "ebfa548689cbc99d92a636b723b39f09",
+      "right": "805b804d615dbc3e5345ac1c4dc25f76",
+      "changed_inputs": [
+        "erased_serde-c2c5b003de0194f5",
+        "jiff-8217c897a58c4acb",
+        "semver-24b41ce3aec96e09",
+        "serde-87f99b950df237b5",
+        "serde_core-2ba980bed1a87bb1",
+        "serde_spanned-921b6ac7933818e7",
+        "serde_untagged-5e6f8ab55f35e401",
+        "serde_value-cabc421a023ece67",
+        "thiserror-4715bdbc2a3490b7",
+        "toml-639e6865a77b736e",
+        "toml_datetime-057f090f4a9f59cf"
+      ]
+    },
+    {
+      "crate": "cargo_util_terminal-bc217aa2bb60f75d",
+      "left": "ab49d04a601651515d824356a0223888",
+      "right": "c5122972bd4f6aa553d6194b088e5335",
+      "changed_inputs": [
+        "cargo_util-b4016ccc4877ca00",
+        "serde-87f99b950df237b5",
+        "serde_core-2ba980bed1a87bb1",
+        "serde_json-45adbf09b478f099"
+      ]
+    },
+    {
+      "crate": "crates_io-120971d2d90c0c41",
+      "left": "d87a7b3d7969619ae6bf062bb7274e71",
+      "right": "601a7eb9d913f16154b5af77068c27fa",
+      "changed_inputs": [
+        "serde-87f99b950df237b5",
+        "serde_core-2ba980bed1a87bb1",
+        "serde_json-45adbf09b478f099",
+        "thiserror-4715bdbc2a3490b7"
+      ]
+    },
+    {
+      "crate": "deranged-fd4e1d95b1ff890d",
+      "left": "57ed470f91d3e6525552d6c34303cfc1",
+      "right": "317520fd63fea0c53ca6eb7d2a88646c",
+      "changed_inputs": [
+        "serde_core-2ba980bed1a87bb1"
+      ]
+    },
+    {
+      "crate": "erased_serde-c2c5b003de0194f5",
+      "left": "e803e08eff3b23d03910bec551ed6bd5",
+      "right": "dc7182b056540195da3a5fb4c61c4217",
+      "changed_inputs": [
+        "serde_core-2ba980bed1a87bb1"
+      ]
+    },
+    {
+      "crate": "gix-6b57ea22f35e7fd3",
+      "left": "449f9512d8bf3ef65707ca2ffdb40929",
+      "right": "7cfa08aaa1857f4fad859e4eb0420d76",
+      "changed_inputs": [
+        "arc_swap-94e1b2f94704ac3a",
+        "gix_actor-ee63d74ba298a141",
+        "gix_attributes-f292833295047532",
+        "gix_command-fd839bfd4ef22311",
+        "gix_commitgraph-afe79e0a3052cb4d",
+        "gix_config-d0bc3c37cb75f77b",
+        "gix_config_value-29ec9ea22b13bf08",
+        "gix_credentials-417753a580e8b77a",
+        "gix_date-8752d786d014d152",
+        "gix_diff-4404647b58f94099",
+        "gix_dir-ee08e8c512ca3171",
+        "gix_discover-5a8dc2db987d3f0c",
+        "gix_features-ae9f88452079c047",
+        "gix_filter-67a8e87df0953571",
+        "gix_fs-95474db63abe0f08",
+        "gix_glob-c01a311efbc95463",
+        "gix_hash-836968b5c20c4ae8",
+        "gix_hashtable-ce91f73815707d95",
+        "gix_ignore-bb8cd0628a3b20cf",
+        "gix_index-a15a327cf84491aa",
+        "gix_lock-6ac8567a4def38f2",
+        "gix_negotiate-259010745e7ed567",
+        "gix_object-5251a71f0946c833",
+        "gix_odb-59831a49b6afb073",
+        "gix_pack-5cd04e78f3c10282",
+        "gix_packetline-183dc0c3ae48c2c8",
+        "gix_path-73ce698b2a783063",
+        "gix_pathspec-1cada6a227639f84",
+        "gix_prompt-0deb130738a54f4e",
+        "gix_protocol-f90f3842feca10a7",
+        "gix_ref-604fdf3ce82c0700",
+        "gix_refspec-b151da124c9a0ce7",
+        "gix_revision-fb154390803977c9",
+        "gix_revwalk-3ca04ed16a443c8e",
+        "gix_sec-6608a8768018856a",
+        "gix_shallow-023fe35f1a65fff3",
+        "gix_status-e715d8e6989848da",
+        "gix_submodule-ce9c937fe87657c7",
+        "gix_tempfile-62d505af45457f93",
+        "gix_transport-93b29638c20334b3",
+        "gix_traverse-f6894f1273dd7a0f",
+        "gix_url-50e88bd30486253e",
+        "gix_worktree-c7f6a7f90f3c6e65",
+        "jiff-8217c897a58c4acb",
+        "rustversion-f0b9b42d1f92398b",
+        "serde_core-2ba980bed1a87bb1",
+        "thiserror-4715bdbc2a3490b7"
+      ]
+    },
+    {
+      "crate": "gix_actor-ee63d74ba298a141",
+      "left": "708b7f8c05f71594d44a59359d678c22",
+      "right": "ded691a46c93f5cebcaea29c5c275404",
+      "changed_inputs": [
+        "gix_date-8752d786d014d152",
+        "jiff-8217c897a58c4acb",
+        "serde_core-2ba980bed1a87bb1"
+      ]
+    },
+    {
+      "crate": "gix_attributes-f292833295047532",
+      "left": "9ae2e03c93ab4da0dbb8da83c22fb51e",
+      "right": "b5e6e658f90a4337c9bbd23e19eb1dde",
+      "changed_inputs": [
+        "gix_features-ae9f88452079c047",
+        "gix_glob-c01a311efbc95463",
+        "gix_path-73ce698b2a783063",
+        "thiserror-4715bdbc2a3490b7"
+      ]
+    },
+    {
+      "crate": "gix_command-fd839bfd4ef22311",
+      "left": "8eb8a9df5cc8d96fae3e1c4e6a4cef08",
+      "right": "6d8f6e1bbb02ed5a8d9f2f9fc58dffdf",
+      "changed_inputs": [
+        "gix_path-73ce698b2a783063",
+        "thiserror-4715bdbc2a3490b7"
+      ]
+    },
+    {
+      "crate": "gix_commitgraph-afe79e0a3052cb4d",
+      "left": "73d81a462bccb18ffeb3fa162354c631",
+      "right": "f730eda89f5a14a7abbd4e1d30a35cdc",
+      "changed_inputs": [
+        "gix_features-ae9f88452079c047",
+        "gix_hash-836968b5c20c4ae8",
+        "gix_path-73ce698b2a783063",
+        "thiserror-4715bdbc2a3490b7"
+      ]
+    },
+    {
+      "crate": "gix_config-d0bc3c37cb75f77b",
+      "left": "9affa86570df1d8c591cbb822e6732e0",
+      "right": "d43462924f2c552b647a80d03ae46946",
+      "changed_inputs": [
+        "gix_actor-ee63d74ba298a141",
+        "gix_config_value-29ec9ea22b13bf08",
+        "gix_date-8752d786d014d152",
+        "gix_features-ae9f88452079c047",
+        "gix_fs-95474db63abe0f08",
+        "gix_glob-c01a311efbc95463",
+        "gix_hash-836968b5c20c4ae8",
+        "gix_lock-6ac8567a4def38f2",
+        "gix_object-5251a71f0946c833",
+        "gix_path-73ce698b2a783063",
+        "gix_ref-604fdf3ce82c0700",
+        "gix_sec-6608a8768018856a",
+        "gix_tempfile-62d505af45457f93",
+        "jiff-8217c897a58c4acb",
+        "serde_core-2ba980bed1a87bb1",
+        "thiserror-4715bdbc2a3490b7"
+      ]
+    },
+    {
+      "crate": "gix_config_value-29ec9ea22b13bf08",
+      "left": "faf87f0ecb9af4725df04f1ac3b47c98",
+      "right": "0c637100f9e5c20da2c5da48f2e9b53a",
+      "changed_inputs": [
+        "gix_path-73ce698b2a783063",
+        "thiserror-4715bdbc2a3490b7"
+      ]
+    },
+    {
+      "crate": "gix_credentials-417753a580e8b77a",
+      "left": "f63395eea3b7844d630e1418a8277ee6",
+      "right": "7540e195369cc5d811d0dad0d3095ac4",
+      "changed_inputs": [
+        "gix_command-fd839bfd4ef22311",
+        "gix_config_value-29ec9ea22b13bf08",
+        "gix_date-8752d786d014d152",
+        "gix_path-73ce698b2a783063",
+        "gix_prompt-0deb130738a54f4e",
+        "gix_sec-6608a8768018856a",
+        "gix_url-50e88bd30486253e",
+        "jiff-8217c897a58c4acb",
+        "serde_core-2ba980bed1a87bb1",
+        "thiserror-4715bdbc2a3490b7"
+      ]
+    },
+    {
+      "crate": "gix_date-8752d786d014d152",
+      "left": "3c9d1950f379ee84261b636862b7a4af",
+      "right": "dc0f4d4c11ec2a087647e2e8035d4eaf",
+      "changed_inputs": [
+        "jiff-8217c897a58c4acb",
+        "serde_core-2ba980bed1a87bb1"
+      ]
+    },
+    {
+      "crate": "gix_diff-4404647b58f94099",
+      "left": "6e79eec82f1a675b50b2f06b28d65b15",
+      "right": "9cbb1118b66284cf53a57c29b1b1aac9",
+      "changed_inputs": [
+        "gix_actor-ee63d74ba298a141",
+        "gix_attributes-f292833295047532",
+        "gix_command-fd839bfd4ef22311",
+        "gix_commitgraph-afe79e0a3052cb4d",
+        "gix_config_value-29ec9ea22b13bf08",
+        "gix_date-8752d786d014d152",
+        "gix_features-ae9f88452079c047",
+        "gix_filter-67a8e87df0953571",
+        "gix_fs-95474db63abe0f08",
+        "gix_glob-c01a311efbc95463",
+        "gix_hash-836968b5c20c4ae8",
+        "gix_hashtable-ce91f73815707d95",
+        "gix_ignore-bb8cd0628a3b20cf",
+        "gix_index-a15a327cf84491aa",
+        "gix_lock-6ac8567a4def38f2",
+        "gix_object-5251a71f0946c833",
+        "gix_packetline-183dc0c3ae48c2c8",
+        "gix_path-73ce698b2a783063",
+        "gix_pathspec-1cada6a227639f84",
+        "gix_revwalk-3ca04ed16a443c8e",
+        "gix_tempfile-62d505af45457f93",
+        "gix_traverse-f6894f1273dd7a0f",
+        "gix_worktree-c7f6a7f90f3c6e65",
+        "jiff-8217c897a58c4acb",
+        "serde_core-2ba980bed1a87bb1",
+        "thiserror-4715bdbc2a3490b7"
+      ]
+    },
+    {
+      "crate": "gix_dir-ee08e8c512ca3171",
+      "left": "08e295a4cbd4360ba1d98019febd98be",
+      "right": "3a8678968644f2ecbc7d50f391066faa",
+      "changed_inputs": [
+        "gix_actor-ee63d74ba298a141",
+        "gix_attributes-f292833295047532",
+        "gix_commitgraph-afe79e0a3052cb4d",
+        "gix_config_value-29ec9ea22b13bf08",
+        "gix_date-8752d786d014d152",
+        "gix_discover-5a8dc2db987d3f0c",
+        "gix_features-ae9f88452079c047",
+        "gix_fs-95474db63abe0f08",
+        "gix_glob-c01a311efbc95463",
+        "gix_hash-836968b5c20c4ae8",
+        "gix_hashtable-ce91f73815707d95",
+        "gix_ignore-bb8cd0628a3b20cf",
+        "gix_index-a15a327cf84491aa",
+        "gix_lock-6ac8567a4def38f2",
+        "gix_object-5251a71f0946c833",
+        "gix_path-73ce698b2a783063",
+        "gix_pathspec-1cada6a227639f84",
+        "gix_ref-604fdf3ce82c0700",
+        "gix_revwalk-3ca04ed16a443c8e",
+        "gix_sec-6608a8768018856a",
+        "gix_tempfile-62d505af45457f93",
+        "gix_traverse-f6894f1273dd7a0f",
+        "gix_worktree-c7f6a7f90f3c6e65",
+        "jiff-8217c897a58c4acb",
+        "serde_core-2ba980bed1a87bb1",
+        "thiserror-4715bdbc2a3490b7"
+      ]
+    },
+    {
+      "crate": "gix_discover-5a8dc2db987d3f0c",
+      "left": "3fdef37c069ccec59286a67d84c4a1d5",
+      "right": "8a642a0d2e8e160a48d12ab4401c8eef",
+      "changed_inputs": [
+        "gix_actor-ee63d74ba298a141",
+        "gix_date-8752d786d014d152",
+        "gix_features-ae9f88452079c047",
+        "gix_fs-95474db63abe0f08",
+        "gix_hash-836968b5c20c4ae8",
+        "gix_lock-6ac8567a4def38f2",
+        "gix_object-5251a71f0946c833",
+        "gix_path-73ce698b2a783063",
+        "gix_ref-604fdf3ce82c0700",
+        "gix_sec-6608a8768018856a",
+        "gix_tempfile-62d505af45457f93",
+        "jiff-8217c897a58c4acb",
+        "serde_core-2ba980bed1a87bb1",
+        "thiserror-4715bdbc2a3490b7"
+      ]
+    },
+    {
+      "crate": "gix_features-ae9f88452079c047",
+      "left": "b1381698d432a7d78cc6af456c817dba",
+      "right": "6c54674a3b9019567fec7a5d0dfac4f7",
+      "changed_inputs": [
+        "gix_path-73ce698b2a783063",
+        "thiserror-4715bdbc2a3490b7"
+      ]
+    },
+    {
+      "crate": "gix_filter-67a8e87df0953571",
+      "left": "c650c9b9a0ea679a126c08d05844d45d",
+      "right": "5fb27f95965e65847cca32c036c4129e",
+      "changed_inputs": [
+        "gix_actor-ee63d74ba298a141",
+        "gix_attributes-f292833295047532",
+        "gix_command-fd839bfd4ef22311",
+        "gix_date-8752d786d014d152",
+        "gix_features-ae9f88452079c047",
+        "gix_glob-c01a311efbc95463",
+        "gix_hash-836968b5c20c4ae8",
+        "gix_object-5251a71f0946c833",
+        "gix_packetline-183dc0c3ae48c2c8",
+        "gix_path-73ce698b2a783063",
+        "jiff-8217c897a58c4acb",
+        "serde_core-2ba980bed1a87bb1",
+        "thiserror-4715bdbc2a3490b7"
+      ]
+    },
+    {
+      "crate": "gix_fs-95474db63abe0f08",
+      "left": "e822a44ddd20f28fadf64c2dc056c7cc",
+      "right": "ba2e984f6c891a9ed144c0b2b6345848",
+      "changed_inputs": [
+        "gix_features-ae9f88452079c047",
+        "gix_path-73ce698b2a783063",
+        "thiserror-4715bdbc2a3490b7"
+      ]
+    },
+    {
+      "crate": "gix_glob-c01a311efbc95463",
+      "left": "42b2887de0deab4a579da7c5e31f3cf5",
+      "right": "4a9785976a9d3941ceb0c61193711390",
+      "changed_inputs": [
+        "gix_features-ae9f88452079c047",
+        "gix_path-73ce698b2a783063",
+        "thiserror-4715bdbc2a3490b7"
+      ]
+    },
+    {
+      "crate": "gix_hash-836968b5c20c4ae8",
+      "left": "187daa75e6dc226456b886b0a6c9b613",
+      "right": "e7af94c6a017078e84d6d435e2c4a7c8",
+      "changed_inputs": [
+        "gix_features-ae9f88452079c047",
+        "gix_path-73ce698b2a783063",
+        "thiserror-4715bdbc2a3490b7"
+      ]
+    },
+    {
+      "crate": "gix_hashtable-ce91f73815707d95",
+      "left": "dc4a4e8ed928f2e94523c78f8cefd69d",
+      "right": "a637e5d9400f20490c78a40e1eb65ae5",
+      "changed_inputs": [
+        "gix_features-ae9f88452079c047",
+        "gix_hash-836968b5c20c4ae8",
+        "gix_path-73ce698b2a783063",
+        "thiserror-4715bdbc2a3490b7"
+      ]
+    },
+    {
+      "crate": "gix_ignore-bb8cd0628a3b20cf",
+      "left": "d60aba5566d5144e508cd5773093a273",
+      "right": "c4141d696ac43e948758aaed4475e3fe",
+      "changed_inputs": [
+        "gix_features-ae9f88452079c047",
+        "gix_glob-c01a311efbc95463",
+        "gix_path-73ce698b2a783063",
+        "thiserror-4715bdbc2a3490b7"
+      ]
+    },
+    {
+      "crate": "gix_index-a15a327cf84491aa",
+      "left": "061404615236b2583a3e6f35738bfc0d",
+      "right": "ad5628d633a2e9f6570393518db10ee5",
+      "changed_inputs": [
+        "gix_actor-ee63d74ba298a141",
+        "gix_commitgraph-afe79e0a3052cb4d",
+        "gix_date-8752d786d014d152",
+        "gix_features-ae9f88452079c047",
+        "gix_fs-95474db63abe0f08",
+        "gix_hash-836968b5c20c4ae8",
+        "gix_hashtable-ce91f73815707d95",
+        "gix_lock-6ac8567a4def38f2",
+        "gix_object-5251a71f0946c833",
+        "gix_path-73ce698b2a783063",
+        "gix_revwalk-3ca04ed16a443c8e",
+        "gix_tempfile-62d505af45457f93",
+        "gix_traverse-f6894f1273dd7a0f",
+        "jiff-8217c897a58c4acb",
+        "serde_core-2ba980bed1a87bb1",
+        "thiserror-4715bdbc2a3490b7"
+      ]
+    },
+    {
+      "crate": "gix_lock-6ac8567a4def38f2",
+      "left": "78fd6f4ae2ec66797b419ce5807a02a3",
+      "right": "e371454051eda8602d3184632a55ac41",
+      "changed_inputs": [
+        "gix_features-ae9f88452079c047",
+        "gix_fs-95474db63abe0f08",
+        "gix_path-73ce698b2a783063",
+        "gix_tempfile-62d505af45457f93",
+        "thiserror-4715bdbc2a3490b7"
+      ]
+    },
+    {
+      "crate": "gix_negotiate-259010745e7ed567",
+      "left": "24e61e56e58f2fffda3b1d5bc9c95010",
+      "right": "ad668a1cf42289a8301d01faac8048a2",
+      "changed_inputs": [
+        "gix_actor-ee63d74ba298a141",
+        "gix_commitgraph-afe79e0a3052cb4d",
+        "gix_date-8752d786d014d152",
+        "gix_features-ae9f88452079c047",
+        "gix_hash-836968b5c20c4ae8",
+        "gix_hashtable-ce91f73815707d95",
+        "gix_object-5251a71f0946c833",
+        "gix_path-73ce698b2a783063",
+        "gix_revwalk-3ca04ed16a443c8e",
+        "jiff-8217c897a58c4acb",
+        "serde_core-2ba980bed1a87bb1",
+        "thiserror-4715bdbc2a3490b7"
+      ]
+    },
+    {
+      "crate": "gix_object-5251a71f0946c833",
+      "left": "c9295b89686e19fd40970ea31bd33116",
+      "right": "f20e8a2d1144e1e9d5aa46f06596635c",
+      "changed_inputs": [
+        "gix_actor-ee63d74ba298a141",
+        "gix_date-8752d786d014d152",
+        "gix_features-ae9f88452079c047",
+        "gix_hash-836968b5c20c4ae8",
+        "gix_path-73ce698b2a783063",
+        "jiff-8217c897a58c4acb",
+        "serde_core-2ba980bed1a87bb1",
+        "thiserror-4715bdbc2a3490b7"
+      ]
+    },
+    {
+      "crate": "gix_odb-59831a49b6afb073",
+      "left": "72e791de02f6ac33c5b51d1563f94d3c",
+      "right": "ce93edc7eb934717325e76fdd69edf5a",
+      "changed_inputs": [
+        "arc_swap-94e1b2f94704ac3a",
+        "gix_actor-ee63d74ba298a141",
+        "gix_date-8752d786d014d152",
+        "gix_features-ae9f88452079c047",
+        "gix_fs-95474db63abe0f08",
+        "gix_hash-836968b5c20c4ae8",
+        "gix_hashtable-ce91f73815707d95",
+        "gix_object-5251a71f0946c833",
+        "gix_pack-5cd04e78f3c10282",
+        "gix_path-73ce698b2a783063",
+        "gix_tempfile-62d505af45457f93",
+        "jiff-8217c897a58c4acb",
+        "rustversion-f0b9b42d1f92398b",
+        "serde_core-2ba980bed1a87bb1",
+        "thiserror-4715bdbc2a3490b7"
+      ]
+    },
+    {
+      "crate": "gix_pack-5cd04e78f3c10282",
+      "left": "5a77a36d056b839641dc7cfd9f0fe4b3",
+      "right": "c13378a884994ed9323f72e01f707347",
+      "changed_inputs": [
+        "gix_actor-ee63d74ba298a141",
+        "gix_date-8752d786d014d152",
+        "gix_features-ae9f88452079c047",
+        "gix_fs-95474db63abe0f08",
+        "gix_hash-836968b5c20c4ae8",
+        "gix_hashtable-ce91f73815707d95",
+        "gix_object-5251a71f0946c833",
+        "gix_path-73ce698b2a783063",
+        "gix_tempfile-62d505af45457f93",
+        "jiff-8217c897a58c4acb",
+        "serde_core-2ba980bed1a87bb1",
+        "thiserror-4715bdbc2a3490b7"
+      ]
+    },
+    {
+      "crate": "gix_packetline-183dc0c3ae48c2c8",
+      "left": "905fdd683c01fe687302d34eaf60109e",
+      "right": "8bfad4106cf9306bda99642db2ecd49d",
+      "changed_inputs": [
+        "thiserror-4715bdbc2a3490b7"
+      ]
+    },
+    {
+      "crate": "gix_path-73ce698b2a783063",
+      "left": "1c394e91f630ef6d5bd29bcc98780175",
+      "right": "936d7c850e9763347aedce35b55e55d3",
+      "changed_inputs": [
+        "thiserror-4715bdbc2a3490b7"
+      ]
+    },
+    {
+      "crate": "gix_pathspec-1cada6a227639f84",
+      "left": "3ddc5f205254ec8b2b2de8761119ee35",
+      "right": "e514d6ca7b702b2494f3d2a4aacee9d1",
+      "changed_inputs": [
+        "gix_attributes-f292833295047532",
+        "gix_config_value-29ec9ea22b13bf08",
+        "gix_features-ae9f88452079c047",
+        "gix_glob-c01a311efbc95463",
+        "gix_path-73ce698b2a783063",
+        "thiserror-4715bdbc2a3490b7"
+      ]
+    },
+    {
+      "crate": "gix_prompt-0deb130738a54f4e",
+      "left": "33133a2ae596cf7ca644e7bbeb910509",
+      "right": "9e80fdfb3e600556c2d71dbb48fe5a7c",
+      "changed_inputs": [
+        "gix_command-fd839bfd4ef22311",
+        "gix_config_value-29ec9ea22b13bf08",
+        "gix_path-73ce698b2a783063",
+        "thiserror-4715bdbc2a3490b7"
+      ]
+    },
+    {
+      "crate": "gix_protocol-f90f3842feca10a7",
+      "left": "48f3ad782d860f89251b1d9b8e95bdd0",
+      "right": "66d73e2c5a42c97638a903bf8e94b264",
+      "changed_inputs": [
+        "gix_actor-ee63d74ba298a141",
+        "gix_command-fd839bfd4ef22311",
+        "gix_commitgraph-afe79e0a3052cb4d",
+        "gix_config_value-29ec9ea22b13bf08",
+        "gix_credentials-417753a580e8b77a",
+        "gix_date-8752d786d014d152",
+        "gix_features-ae9f88452079c047",
+        "gix_fs-95474db63abe0f08",
+        "gix_glob-c01a311efbc95463",
+        "gix_hash-836968b5c20c4ae8",
+        "gix_hashtable-ce91f73815707d95",
+        "gix_lock-6ac8567a4def38f2",
+        "gix_negotiate-259010745e7ed567",
+        "gix_object-5251a71f0946c833",
+        "gix_packetline-183dc0c3ae48c2c8",
+        "gix_path-73ce698b2a783063",
+        "gix_prompt-0deb130738a54f4e",
+        "gix_ref-604fdf3ce82c0700",
+        "gix_refspec-b151da124c9a0ce7",
+        "gix_revision-fb154390803977c9",
+        "gix_revwalk-3ca04ed16a443c8e",
+        "gix_sec-6608a8768018856a",
+        "gix_shallow-023fe35f1a65fff3",
+        "gix_tempfile-62d505af45457f93",
+        "gix_transport-93b29638c20334b3",
+        "gix_url-50e88bd30486253e",
+        "jiff-8217c897a58c4acb",
+        "serde_core-2ba980bed1a87bb1",
+        "thiserror-4715bdbc2a3490b7"
+      ]
+    },
+    {
+      "crate": "gix_ref-604fdf3ce82c0700",
+      "left": "eee10215f291d8d74af8bc94b4ec1eb8",
+      "right": "8c929871b08890fbe8e926679cea6fc0",
+      "changed_inputs": [
+        "gix_actor-ee63d74ba298a141",
+        "gix_date-8752d786d014d152",
+        "gix_features-ae9f88452079c047",
+        "gix_fs-95474db63abe0f08",
+        "gix_hash-836968b5c20c4ae8",
+        "gix_lock-6ac8567a4def38f2",
+        "gix_object-5251a71f0946c833",
+        "gix_path-73ce698b2a783063",
+        "gix_tempfile-62d505af45457f93",
+        "jiff-8217c897a58c4acb",
+        "serde_core-2ba980bed1a87bb1",
+        "thiserror-4715bdbc2a3490b7"
+      ]
+    },
+    {
+      "crate": "gix_refspec-b151da124c9a0ce7",
+      "left": "591f689a93d9ffe2ba2f83955afca011",
+      "right": "f960d0ac075e46e7912e1547f5b1b045",
+      "changed_inputs": [
+        "gix_actor-ee63d74ba298a141",
+        "gix_commitgraph-afe79e0a3052cb4d",
+        "gix_date-8752d786d014d152",
+        "gix_features-ae9f88452079c047",
+        "gix_glob-c01a311efbc95463",
+        "gix_hash-836968b5c20c4ae8",
+        "gix_hashtable-ce91f73815707d95",
+        "gix_object-5251a71f0946c833",
+        "gix_path-73ce698b2a783063",
+        "gix_revision-fb154390803977c9",
+        "gix_revwalk-3ca04ed16a443c8e",
+        "jiff-8217c897a58c4acb",
+        "serde_core-2ba980bed1a87bb1",
+        "thiserror-4715bdbc2a3490b7"
+      ]
+    },
+    {
+      "crate": "gix_revision-fb154390803977c9",
+      "left": "fbbcb2018d7ab6e581208ffd33b0dcb6",
+      "right": "c404857274d034ecbdcfe77d8e8ecd37",
+      "changed_inputs": [
+        "gix_actor-ee63d74ba298a141",
+        "gix_commitgraph-afe79e0a3052cb4d",
+        "gix_date-8752d786d014d152",
+        "gix_features-ae9f88452079c047",
+        "gix_hash-836968b5c20c4ae8",
+        "gix_hashtable-ce91f73815707d95",
+        "gix_object-5251a71f0946c833",
+        "gix_path-73ce698b2a783063",
+        "gix_revwalk-3ca04ed16a443c8e",
+        "jiff-8217c897a58c4acb",
+        "serde_core-2ba980bed1a87bb1",
+        "thiserror-4715bdbc2a3490b7"
+      ]
+    },
+    {
+      "crate": "gix_revwalk-3ca04ed16a443c8e",
+      "left": "9ce297186bacc1faf3b6db87fa8a7ca3",
+      "right": "62728c422be29cc758078e2ecf7b4d27",
+      "changed_inputs": [
+        "gix_actor-ee63d74ba298a141",
+        "gix_commitgraph-afe79e0a3052cb4d",
+        "gix_date-8752d786d014d152",
+        "gix_features-ae9f88452079c047",
+        "gix_hash-836968b5c20c4ae8",
+        "gix_hashtable-ce91f73815707d95",
+        "gix_object-5251a71f0946c833",
+        "gix_path-73ce698b2a783063",
+        "jiff-8217c897a58c4acb",
+        "serde_core-2ba980bed1a87bb1",
+        "thiserror-4715bdbc2a3490b7"
+      ]
+    },
+    {
+      "crate": "gix_sec-6608a8768018856a",
+      "left": "1458b26b98e42d46c5031cf35bc001ce",
+      "right": "0b135779c4883bab29a3bf48504f1a60",
+      "changed_inputs": [
+        "gix_path-73ce698b2a783063",
+        "thiserror-4715bdbc2a3490b7"
+      ]
+    },
+    {
+      "crate": "gix_shallow-023fe35f1a65fff3",
+      "left": "65cf9ec3916a0a355dfb718549016a65",
+      "right": "a9b4a07e9a4605fa07cd4232c28e4a9f",
+      "changed_inputs": [
+        "gix_features-ae9f88452079c047",
+        "gix_fs-95474db63abe0f08",
+        "gix_hash-836968b5c20c4ae8",
+        "gix_lock-6ac8567a4def38f2",
+        "gix_path-73ce698b2a783063",
+        "gix_tempfile-62d505af45457f93",
+        "thiserror-4715bdbc2a3490b7"
+      ]
+    },
+    {
+      "crate": "gix_status-e715d8e6989848da",
+      "left": "9b038570c3948d963e21770872689b66",
+      "right": "3f6b8afcd222137ca18b927a7d9815dc",
+      "changed_inputs": [
+        "gix_actor-ee63d74ba298a141",
+        "gix_attributes-f292833295047532",
+        "gix_command-fd839bfd4ef22311",
+        "gix_commitgraph-afe79e0a3052cb4d",
+        "gix_config_value-29ec9ea22b13bf08",
+        "gix_date-8752d786d014d152",
+        "gix_diff-4404647b58f94099",
+        "gix_dir-ee08e8c512ca3171",
+        "gix_discover-5a8dc2db987d3f0c",
+        "gix_features-ae9f88452079c047",
+        "gix_filter-67a8e87df0953571",
+        "gix_fs-95474db63abe0f08",
+        "gix_glob-c01a311efbc95463",
+        "gix_hash-836968b5c20c4ae8",
+        "gix_hashtable-ce91f73815707d95",
+        "gix_ignore-bb8cd0628a3b20cf",
+        "gix_index-a15a327cf84491aa",
+        "gix_lock-6ac8567a4def38f2",
+        "gix_object-5251a71f0946c833",
+        "gix_packetline-183dc0c3ae48c2c8",
+        "gix_path-73ce698b2a783063",
+        "gix_pathspec-1cada6a227639f84",
+        "gix_ref-604fdf3ce82c0700",
+        "gix_revwalk-3ca04ed16a443c8e",
+        "gix_sec-6608a8768018856a",
+        "gix_tempfile-62d505af45457f93",
+        "gix_traverse-f6894f1273dd7a0f",
+        "gix_worktree-c7f6a7f90f3c6e65",
+        "jiff-8217c897a58c4acb",
+        "serde_core-2ba980bed1a87bb1",
+        "thiserror-4715bdbc2a3490b7"
+      ]
+    },
+    {
+      "crate": "gix_submodule-ce9c937fe87657c7",
+      "left": "c3a867e38f805aab9a50adc038b10092",
+      "right": "320e66c68bf26006ab6bf5b1d169d12c",
+      "changed_inputs": [
+        "gix_actor-ee63d74ba298a141",
+        "gix_attributes-f292833295047532",
+        "gix_commitgraph-afe79e0a3052cb4d",
+        "gix_config-d0bc3c37cb75f77b",
+        "gix_config_value-29ec9ea22b13bf08",
+        "gix_date-8752d786d014d152",
+        "gix_features-ae9f88452079c047",
+        "gix_fs-95474db63abe0f08",
+        "gix_glob-c01a311efbc95463",
+        "gix_hash-836968b5c20c4ae8",
+        "gix_hashtable-ce91f73815707d95",
+        "gix_lock-6ac8567a4def38f2",
+        "gix_object-5251a71f0946c833",
+        "gix_path-73ce698b2a783063",
+        "gix_pathspec-1cada6a227639f84",
+        "gix_ref-604fdf3ce82c0700",
+        "gix_refspec-b151da124c9a0ce7",
+        "gix_revision-fb154390803977c9",
+        "gix_revwalk-3ca04ed16a443c8e",
+        "gix_sec-6608a8768018856a",
+        "gix_tempfile-62d505af45457f93",
+        "gix_url-50e88bd30486253e",
+        "jiff-8217c897a58c4acb",
+        "serde_core-2ba980bed1a87bb1",
+        "thiserror-4715bdbc2a3490b7"
+      ]
+    },
+    {
+      "crate": "gix_tempfile-62d505af45457f93",
+      "left": "f3ac15af0e54c8341870f98f05d5aa8d",
+      "right": "38a0779287f9d60eea17b6770abc9e4b",
+      "changed_inputs": [
+        "gix_features-ae9f88452079c047",
+        "gix_fs-95474db63abe0f08",
+        "gix_path-73ce698b2a783063",
+        "thiserror-4715bdbc2a3490b7"
+      ]
+    },
+    {
+      "crate": "gix_transport-93b29638c20334b3",
+      "left": "24b19e1ba8f89113e167b4cd0f04b082",
+      "right": "9b927a13db6ac63013f5073747437ab2",
+      "changed_inputs": [
+        "gix_command-fd839bfd4ef22311",
+        "gix_config_value-29ec9ea22b13bf08",
+        "gix_credentials-417753a580e8b77a",
+        "gix_date-8752d786d014d152",
+        "gix_features-ae9f88452079c047",
+        "gix_packetline-183dc0c3ae48c2c8",
+        "gix_path-73ce698b2a783063",
+        "gix_prompt-0deb130738a54f4e",
+        "gix_sec-6608a8768018856a",
+        "gix_url-50e88bd30486253e",
+        "jiff-8217c897a58c4acb",
+        "serde_core-2ba980bed1a87bb1",
+        "thiserror-4715bdbc2a3490b7"
+      ]
+    },
+    {
+      "crate": "gix_traverse-f6894f1273dd7a0f",
+      "left": "f4573bd38aea3151c4768965a118082e",
+      "right": "e3e7a6c5d5710652c9b23bcc4a237ecb",
+      "changed_inputs": [
+        "gix_actor-ee63d74ba298a141",
+        "gix_commitgraph-afe79e0a3052cb4d",
+        "gix_date-8752d786d014d152",
+        "gix_features-ae9f88452079c047",
+        "gix_hash-836968b5c20c4ae8",
+        "gix_hashtable-ce91f73815707d95",
+        "gix_object-5251a71f0946c833",
+        "gix_path-73ce698b2a783063",
+        "gix_revwalk-3ca04ed16a443c8e",
+        "jiff-8217c897a58c4acb",
+        "serde_core-2ba980bed1a87bb1",
+        "thiserror-4715bdbc2a3490b7"
+      ]
+    },
+    {
+      "crate": "gix_url-50e88bd30486253e",
+      "left": "aafb4ed678943e26f2f49f0706c3172a",
+      "right": "1e46a609797210dc8f0d5e136eb6eed6",
+      "changed_inputs": [
+        "gix_path-73ce698b2a783063",
+        "thiserror-4715bdbc2a3490b7"
+      ]
+    },
+    {
+      "crate": "gix_worktree-c7f6a7f90f3c6e65",
+      "left": "c9509349c612abc1448369cefacc71da",
+      "right": "9fc3bc34c72063cab5a944c6ee871f73",
+      "changed_inputs": [
+        "gix_actor-ee63d74ba298a141",
+        "gix_attributes-f292833295047532",
+        "gix_commitgraph-afe79e0a3052cb4d",
+        "gix_date-8752d786d014d152",
+        "gix_features-ae9f88452079c047",
+        "gix_fs-95474db63abe0f08",
+        "gix_glob-c01a311efbc95463",
+        "gix_hash-836968b5c20c4ae8",
+        "gix_hashtable-ce91f73815707d95",
+        "gix_ignore-bb8cd0628a3b20cf",
+        "gix_index-a15a327cf84491aa",
+        "gix_lock-6ac8567a4def38f2",
+        "gix_object-5251a71f0946c833",
+        "gix_path-73ce698b2a783063",
+        "gix_revwalk-3ca04ed16a443c8e",
+        "gix_tempfile-62d505af45457f93",
+        "gix_traverse-f6894f1273dd7a0f",
+        "jiff-8217c897a58c4acb",
+        "serde_core-2ba980bed1a87bb1",
+        "thiserror-4715bdbc2a3490b7"
+      ]
+    },
+    {
+      "crate": "jiff-8217c897a58c4acb",
+      "left": "6a2f89075d29195184f6f8e78dff432b",
+      "right": "65fd63d5ef5cb9ef8eb726affb874025",
+      "changed_inputs": [
+        "serde_core-2ba980bed1a87bb1"
+      ]
+    },
+    {
+      "crate": "libsqlite3_sys-a739f8dfc5f4ef3a",
+      "left": "ae33ab7a1cc259583fe15cba38ab706b",
+      "right": "7e49279c24391f150196e1e1d55f3d05",
+      "changed_inputs": []
+    },
+    {
+      "crate": "rusqlite-06681942f9d0a6f3",
+      "left": "69c1d853c77e16bc40b40a896d9f7c66",
+      "right": "52f917b3f13151fa26b5539ee039345d",
+      "changed_inputs": [
+        "libsqlite3_sys-a739f8dfc5f4ef3a"
+      ]
+    },
+    {
+      "crate": "rustfix-2e33f96047c230e7",
+      "left": "a17c8fbcd7502d676a4d65fc6a95601a",
+      "right": "f414c76f20339fbac99633ecd40b0ada",
+      "changed_inputs": [
+        "serde-87f99b950df237b5",
+        "serde_core-2ba980bed1a87bb1",
+        "serde_json-45adbf09b478f099",
+        "thiserror-4715bdbc2a3490b7"
+      ]
+    },
+    {
+      "crate": "semver-24b41ce3aec96e09",
+      "left": "3cc97add912c205b1a6b38e0a338f5de",
+      "right": "d767ad0515216bae30479e18c1896298",
+      "changed_inputs": [
+        "serde_core-2ba980bed1a87bb1"
+      ]
+    },
+    {
+      "crate": "serde-87f99b950df237b5",
+      "left": "7fc7f150405398b1de0a774d8c2dc820",
+      "right": "7481b143c8291a1af04c07d2f523ea22",
+      "changed_inputs": [
+        "serde_core-2ba980bed1a87bb1"
+      ]
+    },
+    {
+      "crate": "serde_core-2ba980bed1a87bb1",
+      "left": "350d112e1aad5412a06b1ecf2fb16d97",
+      "right": "a009595b33d8c9c20bbecd481d1dda29",
+      "changed_inputs": []
+    },
+    {
+      "crate": "serde_ignored-a3457d5e46c17b7f",
+      "left": "004e002ca2f0a16d07816313e5dee918",
+      "right": "6cc306a1edc08809db9b4704f2cd275d",
+      "changed_inputs": [
+        "serde_core-2ba980bed1a87bb1"
+      ]
+    },
+    {
+      "crate": "serde_json-45adbf09b478f099",
+      "left": "f8eae0315abda9d775ec922d6b1fccea",
+      "right": "d1d810dc89afc5603159eb29983c101b",
+      "changed_inputs": [
+        "serde_core-2ba980bed1a87bb1"
+      ]
+    },
+    {
+      "crate": "serde_spanned-921b6ac7933818e7",
+      "left": "e15bdc6dc6095f6d11fa9b9fab1958dc",
+      "right": "83233b48de019f55c6a2fda9d8a44d7f",
+      "changed_inputs": [
+        "serde_core-2ba980bed1a87bb1"
+      ]
+    },
+    {
+      "crate": "serde_untagged-5e6f8ab55f35e401",
+      "left": "a952a916ecf9f270af7f35a32fd420e6",
+      "right": "91e56244bd982f0b80c0f0ac2597b8b8",
+      "changed_inputs": [
+        "erased_serde-c2c5b003de0194f5",
+        "serde_core-2ba980bed1a87bb1"
+      ]
+    },
+    {
+      "crate": "serde_value-cabc421a023ece67",
+      "left": "74d3bf5ba3f33d784040b8048bb6ecb2",
+      "right": "c2920eaa5ee6b10951082788298eaede",
+      "changed_inputs": [
+        "serde-87f99b950df237b5",
+        "serde_core-2ba980bed1a87bb1"
+      ]
+    },
+    {
+      "crate": "snapbox-7f367464f79cdb61",
+      "left": "657e4a8d74a5379d1022c3d17e61f457",
+      "right": "88f7c76a03fce9a0f5e530b77a1bcce2",
+      "changed_inputs": [
+        "serde-87f99b950df237b5",
+        "serde_core-2ba980bed1a87bb1",
+        "serde_json-45adbf09b478f099"
+      ]
+    },
+    {
+      "crate": "thiserror-4715bdbc2a3490b7",
+      "left": "64d42bea9c4ade9ab7d36eaa80190e35",
+      "right": "d3992433447df6c3b07de7677afb4b69",
+      "changed_inputs": []
+    },
+    {
+      "crate": "time-e9e9090f7dfec2a7",
+      "left": "503cfa6bd7cd61bc5212634d5b6ff971",
+      "right": "ecb70a6cd6330959d276a1ecf0e3cc4f",
+      "changed_inputs": [
+        "deranged-fd4e1d95b1ff890d",
+        "serde_core-2ba980bed1a87bb1"
+      ]
+    },
+    {
+      "crate": "toml-639e6865a77b736e",
+      "left": "75662d8f953648efa5bd83bbbe2407b8",
+      "right": "4405a2cf29b27e3fe40c07b9d934f1cb",
+      "changed_inputs": [
+        "serde_core-2ba980bed1a87bb1",
+        "serde_spanned-921b6ac7933818e7",
+        "toml_datetime-057f090f4a9f59cf"
+      ]
+    },
+    {
+      "crate": "toml_datetime-057f090f4a9f59cf",
+      "left": "a6665c37f8d6453b7a7b89e8a8bbda5a",
+      "right": "2cde8c919dae270de411d73628a843d2",
+      "changed_inputs": [
+        "serde_core-2ba980bed1a87bb1"
+      ]
+    },
+    {
+      "crate": "toml_edit-9018197de8a60ddc",
+      "left": "07ce40dc2763dcb7ce79be539145e146",
+      "right": "23596f2770828e04ffe523495152d502",
+      "changed_inputs": [
+        "serde_core-2ba980bed1a87bb1",
+        "serde_spanned-921b6ac7933818e7",
+        "toml_datetime-057f090f4a9f59cf"
+      ]
+    },
+    {
+      "crate": "tracing_chrome-ced03df89fd1da4d",
+      "left": "dd2098fec2554c0a43f06b8028de5288",
+      "right": "2a6668ff548e4f09478ee708539c3baa",
+      "changed_inputs": [
+        "serde_core-2ba980bed1a87bb1",
+        "serde_json-45adbf09b478f099"
+      ]
+    }
+  ]
+}

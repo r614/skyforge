@@ -117,7 +117,9 @@ Set `SKYFORGE_INNER_WRAPPER` explicitly for complex TOML, relative wrapper paths
 2. Each checkout forks the baseline once per compatible compilation unit. Skyforge hard-links native objects when possible and copies metadata and bitcode. Subsequent edits use that checkout's private history.
 3. [rustc's incremental engine](https://github.com/rust-lang/rust/blob/1.85.0/compiler/rustc_incremental/src/persist/fs.rs) validates the candidate and manages subsequent sessions. Skyforge never substitutes another checkout's binary. Cargo still decides freshness, links changed executables and runs tests.
 
-Publication needs no additional Skyforge file lock. Cargo and rustc retain their own locks. Build scripts, procedural macro targets, external packages and invocations with existing path remaps keep their normal incremental locations.
+Publication needs no additional Skyforge file lock. Cargo and rustc retain their own locks. Build scripts, procedural macro targets and external packages keep their normal incremental locations.
+
+If your project already supplies path remaps, Skyforge leaves them alone. A local target can still share when those flags exactly match the complete, ordered list Skyforge would supply. Other mappings keep their own history. [The dependency experiment](docs/tuning.md#why-dependency-paths-affect-reuse) shows how paths affect reuse and why Skyforge leaves dependency paths unchanged by default.
 
 ### Inspect and reset
 

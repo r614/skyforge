@@ -21,6 +21,23 @@ BASE = Path(__file__).resolve().parents[1] / "docs/results/windows"
 
 
 class Scaling(unittest.TestCase):
+    def test_crate_hashes(self):
+        from dependency_hashes import changed, decode
+        base = "example-0123456789abcdef"
+        upstream = "other-0123456789abcdef"
+        head = f"name {base}\nhash {'0' * 32} stable\n=External Dependencies=\n"
+        edge = f"1 {upstream} hash {'a' * 32} host_hash None\n"
+        pair = decode(head + edge)
+        self.assertIsNone(changed(pair, pair))
+        different = head.replace("0" * 32, "1" * 32)
+        self.assertEqual(changed(pair, decode(different + edge))["changed_inputs"], [])
+        self.assertEqual(changed(pair, decode(different))["changed_inputs"], [upstream])
+        for broken in (head + edge + edge, head + "missing fields", edge, head.replace("name", "unknown")):
+            with self.assertRaises(ValueError):
+                decode(broken)
+        with self.assertRaises(ValueError):
+            changed(pair, decode(head.replace(base, upstream)))
+
     def test_seed_pairs(self):
         import bench_seeds as seeds
         self.assertEqual(list(seeds.design(12, 4)), [

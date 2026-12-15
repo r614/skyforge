@@ -993,6 +993,60 @@ $trace = 'tools/bench_seeds.py','--root','target/sf-scale','--count','1','--pair
 python @trace --first-edit 8745 > target/direct256-crates1.jsonl
 ```
 
+#### Why dependency paths affect reuse
+
+An otherwise identical `include!` of a generated Rust file under two
+different `OUT_DIR` roots produced different crate hashes. In a small
+standalone check, mapping the full path made those hashes agree, but
+`file!()` inside the included file then returned the virtual path.
+Limiting the remap to coverage or debug info preserved `file!()` and left
+the hashes different. The wrapper therefore accepts existing prefix flags
+only if they match its complete ordered list for the local target. It
+neither replaces other user mappings nor chooses a dependency path policy.
+
+For the [ordinary dependency build](results/windows/tuning/seed-hashes.json),
+79 of 321 rlibs differed by SHA-256 between the two checkouts. Rustc
+reported 73 differing crate hashes. Four of these showed no differing
+referenced crate hash (`cargo_util`, `libsqlite3_sys`, `serde_core` and
+`thiserror`). The two archives for `serde_core` and `thiserror` contained
+checkout-specific paths to generated `private.rs` files. In the
+[remapped fixture](results/windows/tuning/seedmap-hashes.json), just 16
+rlibs differed by bytes and one by crate hash (`cargo_test_support`).
+The [diagnostic](../tools/dependency_hashes.py) compares external hashes
+reported by the pinned compiler. This cannot prove that a particular
+input caused a downstream change.
+
+These [ordinary](results/windows/tuning/direct256-crates1.jsonl) and
+[remapped](results/windows/tuning/direct256-remap1.jsonl) pilots used a
+separate producer, one new checkout, six jobs, read-only graph access
+and reduced memory settings. Each row is the median of two observed
+builds. The direct-read path is the same in both.
+
+| Dependency flags | Wall s | Job CPU s | Compiler CPU s | Peak private resident GiB | Generated | Reoptimized | Restored objects | Shared bitcode files |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Ordinary | 9.60 | 24.83 | 22.96 | 0.91 | 34 | 39 | 183 | 222 |
+| Explicit full path maps | 6.89 | 16.91 | 15.06 | 0.74 | 7 | 46 | 203 | 249 |
+
+This is a tracing experiment with different edit values. It changes the
+dependency build configuration, including Cargo's artifact names, and
+excludes the cost of priming the dependencies and creating the producer.
+It cannot establish a warm-build speedup or a semantics-preserving way
+to turn on remapping for projects that do not already request it.
+
+```powershell
+$trace = 'tools/bench_seeds.py','--root','target/sf-scale','--count','1','--pairs','2','--prime-cache','--lean','--graph-read','read','--cargo-jobs','6','--observe'
+python @trace --first-edit 8745 > target/direct256-crates1.jsonl
+python @trace --first-edit 8750 --remap-dependencies > target/direct256-remap1.jsonl
+python tools/dependency_hashes.py --root target/sf-scale > target/seed-hashes.json
+python tools/dependency_hashes.py --root target/sf-scale --remap-dependencies > target/seedmap-hashes.json
+```
+
+The metadata diagnostic reads the first two prepared targets. It invokes
+`rustc -Zls=root` with `RUSTC_BOOTSTRAP` only in an inspection subprocess.
+It never compiles project code or supplies an input to Skyforge. Use a
+fresh `target/seedmap` per checkout when changing the list of roots to
+avoid mixing configurations in the archive census.
+
 ### Opening the previous graph without a private copy
 
 Rust's pinned Windows file mapping for incremental state reserves private
