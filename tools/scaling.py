@@ -474,13 +474,14 @@ def worker(cfg):
                                            for out in outputs]
                 if "SKYFORGE_CGU_GROUPS" in cfg["options"] and case != "unchanged":
                     usage["layouts"] = [group_counters(out) for out in outputs]
-                if (cfg["options"].get("SKYFORGE_OBJECT_STAGE") in ("group", "delta")
+                if ("SKYFORGE_CGU_GROUPS" in cfg["options"]
+                        and cfg["options"].get("SKYFORGE_OBJECT_STAGE") in ("group", "delta", "journal")
                         and case != "unchanged"):
                     usage["link_inputs"] = [measurement(out, "anchors", "planned") for out in outputs]
                 if cfg["options"].get("SKYFORGE_OBJECT_STAGE") == "digest" and case != "unchanged":
                     usage["digest_inputs"] = [measurement(out, "digested", "generated") for out in outputs]
                 if cfg["options"].get("SKYFORGE_OBJECT_STAGE") == "journal" and case != "unchanged":
-                    usage["input_history"] = [measurement(out, "compared", "matching", "renamed") for out in outputs]
+                    usage["input_history"] = [input_history(out) for out in outputs]
                 if "SKYFORGE_PREFETCH_HIR" in cfg["options"] and case != "unchanged":
                     usage["hir_prefetch"] = [measurement(out, "hir_prefetched", "index_us", "prefetch_us")
                                              for out in outputs]
@@ -794,15 +795,25 @@ def check_digest_inputs(inputs, count):
         raise ValueError("invalid digest staging counts")
 
 
+def input_history(output):
+    names = measurement(output, "compared", "matching", "renamed")
+    refreshed = measurement(output, "refreshed")
+    if bool(names) != bool(refreshed):
+        raise ValueError("incomplete link input comparison")
+    return {**names, **refreshed} if names else None
+
+
 def check_history(inputs, count):
     if len(inputs) != count:
         raise ValueError("missing link histories")
     for part in inputs:
         if part is None:
             continue
-        if (set(part) != {"compared", "matching", "renamed"}
+        # Early records predate private copies for modified paths.
+        if (set(part) - {"refreshed"} != {"compared", "matching", "renamed"}
                 or any(type(n) is not int or n < 0 for n in part.values())
-                or not part["compared"] or part["matching"] + part["renamed"] > part["compared"]):
+                or not part["compared"]
+                or part["matching"] + part["renamed"] + part.get("refreshed", 0) > part["compared"]):
             raise ValueError("invalid input comparison counters")
 
 
@@ -953,6 +964,8 @@ def summaries(path):
                     stats["link_histories"] = len(inputs)
                     for k in ("compared", "matching", "renamed"):
                         stats[k + "_objects"] = sum(p[k] for p in inputs)
+                    if inputs and all("refreshed" in p for p in inputs):
+                        stats["refreshed_objects"] = sum(p["refreshed"] for p in inputs)
                 if all("link_inputs" in r for r in group):
                     inputs = [p for r in group for p in r["link_inputs"] if p is not None]
                     stats["naming_plans"] = len(inputs)

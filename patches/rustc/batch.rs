@@ -64,6 +64,7 @@ struct Plan {
     started: Instant,
     error: OnceLock<io::Error>,
     fresh: std::collections::BTreeSet<String>,
+    refreshed: std::collections::BTreeSet<String>,
     direct: Option<Vec<OnceLock<PathBuf>>>,
 }
 
@@ -81,7 +82,13 @@ impl Plan {
             let dest = self
                 .outputs
                 .temp_path_for_cgu(OutputType::Object, &wp.cgu_name);
-            copy(&source, &dest)?;
+            if self.refreshed.contains(&wp.cgu_name) {
+                // Only the native linker input is private. Never change
+                // the mtime of a hard link into the incremental session.
+                copy_private(&source, &dest)?;
+            } else {
+                copy(&source, &dest)?;
+            }
         }
         if let Some(store) = &self.store {
             copy(&source, &store.join(name))?;
@@ -168,6 +175,10 @@ fn copy(src: &Path, dst: &Path) -> io::Result<()> {
     if fs::hard_link(src, dst).is_ok() {
         return Ok(());
     }
+    copy_private(src, dst)
+}
+
+fn copy_private(src: &Path, dst: &Path) -> io::Result<()> {
     let mut input = fs::File::open(src)?;
     let mut output = fs::File::create_new(dst)?;
     let size = input.metadata()?.len();
@@ -215,6 +226,7 @@ pub(super) fn join(
         // Reconstruct the same index and deterministic module order as
         // rustc_codegen_ssa after all copies and LLVM jobs have succeeded.
         inputs.fresh = plan.fresh;
+        inputs.refreshed = plan.refreshed;
         let mut direct = plan.direct.map(Vec::into_iter);
         for wp in plan.jobs {
             let dest = if let Some(slots) = &mut direct {
@@ -408,6 +420,16 @@ impl WriteBackendMethods for Batch {
         {
             let digest = stage::digest_reserved();
             let p = Arc::new(Plan {
+                refreshed: if digest
+                    && env::var("SKYFORGE_OBJECT_STAGE").as_deref() == Ok("journal")
+                {
+                    stage::private_copies(
+                        &c.output_filenames,
+                        copies.iter().map(|wp| wp.cgu_name.as_str()),
+                    )
+                } else {
+                    Default::default()
+                },
                 direct: (digest
                     && env::var("SKYFORGE_OBJECT_STAGE").as_deref() == Ok("digest")
                     && env::var("SKYFORGE_BATCH_CGU").as_deref() == Ok("fused"))

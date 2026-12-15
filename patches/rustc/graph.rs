@@ -156,15 +156,17 @@ fn flush(bytes: &[u8]) {
 // writer. A failed edit can consume a turn but can never publish a session.
 static DEFERRED: Mutex<Option<(PathBuf, u8)>> = Mutex::new(None);
 const TURNS: u8 = 2;
-const MAGIC: &[u8] = b"SFCP0002";
+const MAGIC: &[u8] = b"SFCP0003";
 
 // Only the patched MSVC driver can grant this after it has checked the
 // link options and exclusively reserved the digest namespace. A matching
 // environment variable alone must never enable the combination.
 static DIGEST_LINK: AtomicBool = AtomicBool::new(false);
+static NEEDS_BASELINE: AtomicBool = AtomicBool::new(false);
 
 /// Allow deferred publication with content-named, restored linker inputs.
-pub fn digest_link(granted: bool) {
+pub fn digest_link(granted: bool, new_session: bool) {
+    NEEDS_BASELINE.store(new_session, Ordering::Relaxed);
     DIGEST_LINK.store(granted, Ordering::Relaxed);
 }
 
@@ -238,7 +240,13 @@ fn counter(directory: &Path, publish: bool) -> Option<u8> {
     if !finalized(name) {
         return None;
     }
-    let path = directory.parent()?.join("skyforge-checkpoint-v2");
+    let session = match env::var("SKYFORGE_CHECKPOINT_SESSION") {
+        Ok(tag) if tag.len() == 16 => u64::from_str_radix(&tag, 16).ok()?,
+        Err(env::VarError::NotPresent) => 0, // direct compiler experiment
+        _ => return None,
+    }
+    .to_le_bytes();
+    let path = directory.parent()?.join("skyforge-checkpoint-v3");
     let mut options = File::options();
     options
         .read(true)
@@ -262,24 +270,25 @@ fn counter(directory: &Path, publish: bool) -> Option<u8> {
     let mut step = 0;
     if !fresh {
         let len = usize::try_from(meta.len()).ok()?;
-        if len != MAGIC.len() + 1 + name.len() {
+        if len != MAGIC.len() + 1 + session.len() + name.len() {
             return None;
         }
         let mut bytes = vec![0; len];
         file.read_exact(&mut bytes).ok()?;
-        let (&count, previous) = bytes.strip_prefix(MAGIC)?.split_first()?;
+        let (&count, saved) = bytes.strip_prefix(MAGIC)?.split_first()?;
+        let (owner, previous) = saved.split_at(session.len());
         if !(1..=TURNS + 1).contains(&count) || !finalized(previous) {
             return None;
         }
         if !publish {
-            if previous != name || count > TURNS {
+            if previous != name || owner != session || count > TURNS {
                 return None;
             }
             step = count;
         }
     }
     file.rewind().ok()?;
-    let record = [MAGIC, &[step + 1], name].concat();
+    let record = [MAGIC, &[step + 1], &session, name].concat();
     file.write_all(&record).ok()?;
     Some(step)
 }
@@ -333,6 +342,7 @@ pub(crate) fn encoder(
     warm: Option<&IncrCompSession>,
 ) -> io::Result<FileEncoder<'static>> {
     if let Some(incr) = warm
+        && !NEEDS_BASELINE.load(Ordering::Relaxed)
         && eligible(sess)
     {
         let mut slot = DEFERRED.lock().unwrap();

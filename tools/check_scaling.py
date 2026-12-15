@@ -202,7 +202,16 @@ class Scaling(unittest.TestCase):
                 scaling.check_digest_inputs(case, 1)
         sample = dict(compared=256, matching=254, renamed=1)
         scaling.check_history([None, sample, dict(sample, matching=0, renamed=0)], 3)
+        prefix = "skyforge: measurements "
+        names = prefix + "compared=256 matching=254 renamed=1"
+        private = prefix + "refreshed=1"
+        self.assertEqual(scaling.input_history(names + "\n" + private), dict(sample, refreshed=1))
+        self.assertIsNone(scaling.input_history(""))
+        for half in (names, private):
+            with self.assertRaises(ValueError):
+                scaling.input_history(half)
         for case in ([], [dict(compared=1)], [dict(sample, compared=0)],
+                     [dict(sample, refreshed=2)], [dict(sample, refreshed=True)],
                      [dict(sample, renamed=-1)], [dict(sample, matching=True)],
                      [dict(sample, renamed=3)], [dict(sample, renamed=1.0)]):
             with self.assertRaises(ValueError):

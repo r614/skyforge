@@ -299,7 +299,7 @@ of 256 objects in every worktree.
 
 ### Remembering link inputs in a session
 
-Which objects are fresh changes as edits move between functions.
+The set of freshly generated objects changes as edits move between functions.
 The first journal prototype held a record of the previous link for
 the lifetime of the experimental launcher. Each compiler took a
 [nonblocking claim](https://doc.rust-lang.org/std/fs/struct.File.html#method.try_lock)
@@ -340,7 +340,8 @@ repeated that expensive code generation on the next two edits. Those
 edits took 17.94 and 17.93 s. Switching back also repeated the expensive
 build once. A low median alone would have hidden both regressions.
 
-To repeat the series, use `tools/scaling.py run` with
+To repeat the original implementation, check out the compiler patches
+and harness at `31bd4d6` and use `tools/scaling.py run` with
 `--count 3 --rounds 6 --modes session --timeline --cpu-profile --incremental-link`.
 Start from an ordinary checkpoint with both deferrals available.
 In order, use `--first-edit` 7670, 7677, 7684, 7691 and 7698.
@@ -352,6 +353,68 @@ added `--diagnose` at 7705 with moving edits. Its opening command took
 39.39 s after the flag change. LINK reported three full links on entry
 and incremental updates on all 18 edited commands. The two full saves
 each preserved 753 of 768 previous objects by file identity.
+
+#### Keeping an object name stable when its contents change
+
+The current `journal` strategy skips scanning the executable and ILK.
+Instead it tracks how each temporary name has been used since this
+session started. The record uses 16,768 bytes for 256 inputs. It holds
+at most 4,096 names, each keyed by the hash of its normalized filename.
+A different output directory or Cargo target suffix starts a new
+namespace. The record is deleted at launcher exit.
+
+* A new name can carry the exact same bytes at any later link. The
+  compiler hashes the input while holding a handle that denies writes
+  and renames. The hash includes the actual codegen unit and file kind.
+* Once a name has carried different bytes, it needs fresh output on
+  **every** subsequent use. A restored object gets a new private copy
+  for LINK only. The object saved by rustc can remain hard-linked.
+  Skyforge never touches the timestamps of a cached object.
+* The new input must be strictly newer than the prior image and the
+  time bound recorded for all previous uses in this namespace.
+  Uncertain times, missing evidence and unsafe spellings get content
+  names. With grouped codegen, the compiler checks the actual proposed
+  LINK path after applying the private layout.
+
+The [tests](../tools/check_experiment.py) restore an older EXE and ILK
+over the current pair while rustc has the newer objects cached.
+They verify the resulting program against an external input and check
+that the stored files kept the same bytes, modification times and file
+identities. They also cover damaged records, a competing owner, failed
+links, coarse timestamps, abandoned aliases and a return to stock rustc.
+
+To avoid paying repeatedly for a large edit, the experimental launcher
+now scopes each 63-byte checkpoint admission record to one live session.
+Every test unit takes a complete save on its first changed invocation.
+This applies to compact links and both incremental checkpoint modes.
+
+| Three worktrees | First edit | Entry | Median wall | Wall total | Job CPU | rustc CPU | Link CPU | Median peak private, GiB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| [Moving after local](results/windows/tuning/input256-switch3.jsonl) | 7750 | 19.99 | 4.15 | 25.28 | 88.98 | 77.72 | 5.17 | 3.07 |
+| [Moving](results/windows/tuning/input256-move3.jsonl) | 7757 | 6.79 | 4.13 | 25.28 | 88.73 | 77.91 | 4.58 | 3.08 |
+| [Local after moving](results/windows/tuning/input256-return3.jsonl) | 7764 | 19.34 | 4.05 | 24.62 | 81.61 | 70.48 | 5.22 | 3.10 |
+| [Local](results/windows/tuning/input256-local3.jsonl) | 7771 | 6.24 | 4.01 | 24.52 | 81.70 | 70.52 | 4.81 | 3.08 |
+| [Module after local](results/windows/tuning/input256-module3.jsonl) | 7778 | 10.02 | 4.92 | 28.61 | 103.53 | 92.12 | 4.81 | 3.18 |
+| [Module](results/windows/tuning/input256-again3.jsonl) | 7785 | 6.65 | 4.97 | 28.95 | 104.55 | 92.77 | 5.47 | 3.18 |
+
+Each total includes six edits. After changing fixtures the first two
+moving edits took 4.13 and 4.07 s. Both used the newly saved entry
+checkpoint. In steady moving edits the new strategy lowered median job
+reads from 637 to 147 MiB, made twelve private copies in eighteen builds
+and finished the six waves in 25.28 s versus 27.44 for the earlier
+journal. In steady local edits no private copies were necessary.
+Each module run used 18 private copies and nine layout aliases. Deferring
+a save can increase later code generation. By wave five, LLVM selected
+247–249 copies in the module experiment, down from 250–252 on wave one.
+
+Use the journal command above with the first edits listed, in that
+order. Moving edits use `--edit-pattern reshape`. Local edits take
+the default. Module edits add `--cgu-groups pool --edit-pattern module`
+and start with a [shared placement hint](#sharing-a-layout-across-warm-checkouts).
+A [separate trace](results/windows/tuning/input256-probe3.jsonl) of the
+same module run with `--diagnose --first-edit 7792` reported three
+full links on entry and 18 incremental updates. The third and sixth
+waves each retained 748 of 768 previous objects by file identity.
 
 ### Keeping a concurrent reader alive
 

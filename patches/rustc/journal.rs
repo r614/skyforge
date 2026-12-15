@@ -1,51 +1,79 @@
-//! Evidence for keeping a stable LINK path across consecutive edits.
-//! The record names only the last successful link in this live session.
-//! It is never used for LLVM selection or to skip an input comparison.
-use super::{blake3, native_hash};
+//! An immutable name may always link its original bytes. Once a name
+//! has ever carried different bytes, it requires a fresh private input
+//! on *every* use. This remains true if an old EXE/ILK pair is restored.
+//! Neither the receipt nor the launcher grants any compiler cache hits.
+use super::blake3;
 #[path = "receipt.rs"]
 mod receipt;
 use std::{
+    collections::{BTreeMap, btree_map::Entry},
     fs::File,
     io::{Read, Seek, SeekFrom, Write},
-    path::{Path, PathBuf},
+    path::Path,
+    time::SystemTime,
 };
 
 const LIMIT: usize = 4096;
-const PREFIX: usize = 8 + 32; // epoch and output fingerprint
-const INPUT: usize = 32 + 1; // native hash and kind of path actually used
+const PREFIX: usize = 16 + 8 + 32; // namespace, time bound and target
+const INPUT: usize = 32 + 1 + 32; // original filename, changed bit and content
 const MAX_BYTES: usize = PREFIX + LIMIT * INPUT + 32;
-
-// Include the actual contents of both files. Size, time and file ID
-// cannot rule out an in-place restore of a previous executable and ILK.
-fn image(exe: &Path) -> Option<blake3::Hash> {
-    let path = exe.canonicalize().ok()?;
-    let (_exe, code) = native_hash(exe, "", "exe").ok()?;
-    let (_ilk, database) = native_hash(&exe.with_extension("ilk"), "", "ilk").ok()?;
-    let mut hash = blake3::Hasher::new();
-    hash.update(path.as_os_str().as_encoded_bytes());
-    hash.update(code.as_bytes()).update(database.as_bytes());
-    Some(hash.finalize())
-}
+type Hash = [u8; 32];
 
 pub(super) struct Journal {
     file: File,
-    previous: Vec<u8>,
-    next: Vec<u8>,
-    output: Option<PathBuf>,
+    prefix: [u8; PREFIX],
+    inputs: BTreeMap<Hash, Option<Hash>>,
+    latest: u64,
     pub matched: usize,
 }
 
+// Canonicalize the reserved output directory once. No target-controlled
+// path from a receipt is ever opened.
+fn target(dir: &Path, id: &str) -> Option<Hash> {
+    let mut hash = blake3::Hasher::new();
+    hash.update(dir.canonicalize().ok()?.as_os_str().as_encoded_bytes());
+    Some(
+        *hash
+            .update(&[0])
+            .update(id.as_bytes())
+            .finalize()
+            .as_bytes(),
+    )
+}
+
+// Match Windows case folding only for known ASCII spellings. Other
+// inputs use content names. The key includes the complete temporary
+// filename, so static objects and their assembly have separate entries.
+fn key(path: &Path) -> Option<Hash> {
+    let mut bytes = path.file_name()?.as_encoded_bytes().to_vec();
+    if !bytes.is_ascii() {
+        return None;
+    }
+    bytes.make_ascii_lowercase();
+    Some(*blake3::hash(&bytes).as_bytes())
+}
+
+fn nanos(t: SystemTime) -> Option<u64> {
+    t.duration_since(SystemTime::UNIX_EPOCH)
+        .ok()?
+        .as_nanos()
+        .try_into()
+        .ok()
+}
+
 impl Journal {
-    pub fn begin() -> Option<(Self, String)> {
+    pub fn begin(dir: &Path, id: &str) -> Option<(Self, String)> {
         let mut file = receipt::claim()?;
+        let scope = target(dir, id)?;
         let mut prior = Vec::new();
         Read::by_ref(&mut file)
             .take(MAX_BYTES as u64 + 1)
             .read_to_end(&mut prior)
             .ok()?;
-        let epoch = if prior.is_empty() {
-            receipt::nonce().to_le_bytes()
-        } else {
+        let mut prefix = [0; PREFIX];
+        let mut inputs = BTreeMap::new();
+        let mut latest = 0;
+        if !prior.is_empty() {
             if prior.len() > MAX_BYTES
                 || prior.len() < PREFIX + INPUT + 32
                 || (prior.len() - PREFIX - 32) % INPUT != 0
@@ -56,71 +84,118 @@ impl Journal {
             if blake3::hash(body).as_bytes() != sum {
                 return None;
             }
-            prior.truncate(prior.len() - 32);
-            if prior[PREFIX..].chunks_exact(INPUT).any(|part| part[32] > 1) {
-                return None;
+            if body[24..PREFIX] == scope {
+                prefix.copy_from_slice(&body[..PREFIX]);
+                latest = u64::from_le_bytes(prefix[16..24].try_into().ok()?);
+                for part in body[PREFIX..].chunks_exact(INPUT) {
+                    let name = part[..32].try_into().ok()?;
+                    let value = match part[32] {
+                        0 => Some(part[33..].try_into().ok()?),
+                        1 if part[33..] == [0; 32] => None,
+                        _ => return None,
+                    };
+                    if inputs.insert(name, value).is_some() {
+                        return None;
+                    }
+                }
             }
-            prior[..8].try_into().ok()?
-        };
-        // No interrupted or failed command can leave the previous record
-        // valid. The next compiler then starts with a fresh namespace.
+        }
+        if inputs.is_empty() {
+            prefix[..8].copy_from_slice(&receipt::nonce().to_le_bytes());
+            prefix[8..16].copy_from_slice(&receipt::nonce().to_le_bytes());
+            prefix[24..].copy_from_slice(&scope);
+        }
+        // A failed link or interrupted writer can only restart with
+        // another namespace. Never issue the old one during publication.
         file.set_len(receipt::HEADER as u64).ok()?;
         file.seek(SeekFrom::Start(receipt::HEADER as u64)).ok()?;
-        let tag = format!("--j{:016x}", u64::from_le_bytes(epoch));
-        let mut next = epoch.to_vec();
-        next.resize(PREFIX, 0);
+        let tag = format!(
+            "--j{:032x}",
+            u128::from_le_bytes(prefix[..16].try_into().ok()?)
+        );
         Some((
             Self {
                 file,
-                previous: prior,
-                next,
-                output: None,
+                prefix,
+                inputs,
+                latest,
                 matched: 0,
             },
             tag,
         ))
     }
 
-    // If the target changed, use only content names this time. With no
-    // published receipt the following link gets an entirely new epoch.
-    pub fn bind(&mut self, exe: &Path) {
-        if self.previous.is_empty()
-            || image(exe).is_some_and(|h| h.as_bytes() == &self.previous[8..PREFIX])
-        {
-            self.output = Some(exe.to_owned());
-        }
+    pub fn warm(&self) -> bool {
+        !self.inputs.is_empty()
     }
 
-    // Compare in the actual module order. A reorder is conservatively a
-    // miss. Hashes include both the CGU name and the exact input bytes.
-    pub fn stable(&mut self, digest: &blake3::Hash, new: bool) -> bool {
-        let at = self.next.len();
-        if self.output.is_none() || at >= PREFIX + INPUT * LIMIT {
-            self.output = None;
+    /// Only the temporary LINK copy needs new storage. The actual work
+    /// product retained in the incremental directory stays hard-linked.
+    pub fn refresh(&self, path: &Path) -> bool {
+        key(path).is_some_and(|k| self.inputs.get(&k) == Some(&None))
+    }
+
+    // A changed path must be newer than both the previous output
+    // (checked by the caller) and all earlier uses of this namespace.
+    // Equal or reversed clocks fall back to exact content names.
+    pub fn stable(
+        &mut self,
+        path: &Path,
+        digest: &blake3::Hash,
+        modified: Option<SystemTime>,
+        fresh: bool,
+    ) -> bool {
+        let Some(name) = key(path) else { return false };
+        let Some(time) = modified.and_then(nanos) else {
             return false;
-        }
-        let same = self.previous.get(at..at + 32) == Some(digest.as_bytes().as_slice());
-        // After a reversion the last link used a digest alias. Retain
-        // that alias until this input changes again.
-        let stable = if same {
-            self.previous[at + 32] == 0
-        } else {
-            self.previous.is_empty() || new
         };
-        self.next.extend_from_slice(digest.as_bytes());
-        self.next.push(u8::from(!stable));
-        self.matched += usize::from(same && stable);
-        stable
+        let has_room = self.inputs.len() < LIMIT;
+        match self.inputs.entry(name) {
+            Entry::Vacant(slot) => {
+                if !has_room {
+                    return false;
+                }
+                slot.insert(Some(*digest.as_bytes()));
+            }
+            Entry::Occupied(mut slot) => {
+                if slot.get().as_ref() == Some(digest.as_bytes()) {
+                    self.matched += 1;
+                } else {
+                    if !fresh || time <= self.latest {
+                        return false;
+                    }
+                    slot.insert(None);
+                }
+            }
+        }
+        let limit = u64::from_le_bytes(self.prefix[16..24].try_into().unwrap()).max(time);
+        self.prefix[16..24].copy_from_slice(&limit.to_le_bytes());
+        true
     }
 
-    pub fn commit(mut self) {
-        if self.next.len() > PREFIX
-            && let Some(hash) = self.output.as_deref().and_then(image)
-        {
-            self.next[8..PREFIX].copy_from_slice(hash.as_bytes());
-            self.next
-                .extend_from_slice(blake3::hash(&self.next).as_bytes());
-            let _ = self.file.write_all(&self.next);
+    pub fn commit(self) {
+        let Self {
+            mut file,
+            mut prefix,
+            inputs,
+            ..
+        } = self;
+        if inputs.is_empty() {
+            return;
         }
+        let Some(now) = nanos(SystemTime::now()) else {
+            return;
+        };
+        let limit = u64::from_le_bytes(prefix[16..24].try_into().unwrap()).max(now);
+        prefix[16..24].copy_from_slice(&limit.to_le_bytes());
+        let mut next = Vec::with_capacity(PREFIX + INPUT * inputs.len() + 32);
+        next.extend_from_slice(&prefix);
+        for (key, value) in inputs {
+            next.extend_from_slice(&key);
+            next.push(u8::from(value.is_none()));
+            next.extend_from_slice(&value.unwrap_or([0; 32]));
+        }
+        next.extend_from_slice(blake3::hash(&next).as_bytes());
+        let _ = file.write_all(&next);
     }
 }

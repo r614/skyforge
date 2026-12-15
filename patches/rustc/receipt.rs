@@ -11,7 +11,7 @@ use std::{
 };
 
 pub const TOKEN: &str = "SKYFORGE_LINK_RECEIPT";
-const MAGIC: &[u8; 8] = b"SFLINK01";
+const MAGIC: &[u8; 8] = b"SFLINK02";
 const TEMPORARY: u32 = 0x100;
 pub const HEADER: usize = MAGIC.len() + 32;
 

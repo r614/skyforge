@@ -13,7 +13,7 @@ from threading import Barrier
 import benchmark
 from build_experiment import DEST, PATCHES
 from rustc import ROOT, STABLE
-from scaling import check_layouts, graph_counters, group_counters, measurement, object_counters
+from scaling import check_layouts, graph_counters, group_counters, input_history, measurement, object_counters
 
 
 def claim_test(root):
@@ -260,7 +260,7 @@ fn main() {
         raise RuntimeError("failed edit changed the checkpoint")
     checkpoint(28, 2)
     checkpoint(29, 0)
-    token = folder / "skyforge-checkpoint-v2"
+    token = folder / "skyforge-checkpoint-v3"
     saved = token.read_bytes()
     other = root / "checkpoint-alias"
     os.link(token, other)
@@ -291,6 +291,14 @@ fn main() {
         if compile(first, value, "checkpoint", keep_dead=True) != 0:
             raise RuntimeError("deferred saving with a potentially incremental debug link")
     compile(second, 43, "stock")
+    env["SKYFORGE_CHECKPOINT_SESSION"] = "a" * 16
+    checkpoint(44, 0)
+    checkpoint(45, 1)
+    env["SKYFORGE_CHECKPOINT_SESSION"] = "b" * 16
+    checkpoint(46, 0)
+    checkpoint(47, 1)
+    env.pop("SKYFORGE_CHECKPOINT_SESSION")
+    checkpoint(48, 0)
     print("Verified checkpoint refresh, immutable baselines, failed edits and busy or aliased counters")
 
 
@@ -390,13 +398,13 @@ def object_test(root):
         if step is not None and measurement(result.stderr, "checkpoint_step") != dict(checkpoint_step=step):
             raise RuntimeError(f"missed expected batch checkpoint step {step} at {number}")
         digest = measurement(result.stderr, "digested", "generated")
-        journal = measurement(result.stderr, "compared", "matching", "renamed")
+        journal = input_history(result.stderr)
         if history is not None:
             if not journal or journal["compared"] < 32:
                 raise RuntimeError("missing link input comparison")
-            if ((journal["matching"] > 0) != (history in ("repeat", "revert"))
-                    or (journal["renamed"] > 0) != (history in ("revert", "reset"))
-                    or (history == "reset" and journal["renamed"] != journal["compared"])):
+            if ((journal["matching"] > 0) != (history != "new")
+                    or (journal["renamed"] > 0) != (history == "revert")
+                    or (history == "replay" and not journal["refreshed"])):
                 raise RuntimeError(f"unexpected {history} history at {number}: {journal}")
         elif journal:
             raise RuntimeError("used a link receipt without a valid owner")
@@ -561,11 +569,11 @@ def object_test(root):
     with hold_receipt(root, env) as book:
         tracked(42, 0, "new")
         size = book("size")
-        if size < 145 or size > 4096 * 33 + 112:
+        if size < 193 or size > 4096 * 65 + 128:
             raise RuntimeError("unexpected session record size")
         tracked(43, 1, "repeat")
-        tracked(42, 2, "revert")
-        tracked(42, 0, "revert")
+        tracked(42, 2, "replay")
+        tracked(42, 0, "replay")
         tracked(44, 1, "repeat")
         tracked(45, 2, missing_lib=True)
         if book("size") != 40:
@@ -576,19 +584,54 @@ def object_test(root):
         book("release")
         if staged:
             raise RuntimeError("used a busy journal")
-        tracked(46, 0, "reset")
-        if book("size") != 40:
-            raise RuntimeError("a foreign link kept the old journal namespace")
-        tracked(47, 1, "new")
+        # The intervening non-journal link changed a clean name. Its
+        # cached bytes now need a new name instead of a timestamp guess.
+        tracked(46, 0, "revert")
+        tracked(47, 1, "repeat")
         book("damage")
         _, staged = tracked(48, 0)
         if staged or book("size") != size + 2:
             raise RuntimeError("used or modified a corrupt journal")
     with hold_receipt(root, env):
         tracked(48, 0, "new")
+        images = (exe, exe.with_suffix(".ilk"))
+        for path in images:
+            shutil.copy2(path, root / ("saved" + path.suffix))
         tracked(49, 1, "repeat")
+        tracked(49, 2, "repeat")
+        tracked(49, 0, "repeat")
+        # Restore an older EXE and ILK in place. The compiler now has
+        # *all* of the newer objects cached, including the changed one.
+        for path in images:
+            shutil.copy2(root / ("saved" + path.suffix), path)
+        def snapshot():
+            return {name: (path.stat().st_ino, path.stat().st_mtime_ns, hashlib.sha256(path.read_bytes()).digest())
+                    for name, path in products().items()}
+        original = snapshot()
+        tracked(49, 1, "replay")
+        if snapshot() != original:
+            raise RuntimeError("refresh changed a cached object or its timestamp")
+    with hold_receipt(root, env):
+        # A new live session starts with a complete save even when the
+        # last session left a deferral available.
+        abandoned = root / ("stale.--j" + "0" * 32 + ".rcgu.o")
+        abandoned.write_bytes(b"old")
+        tracked(50, 0, "new")
+        if abandoned.read_bytes() != b"old":
+            raise RuntimeError("the new namespace touched an abandoned input")
+        abandoned.unlink()
+        # A single object with a coarse timestamp must not disable
+        # journal use, poison the watermark or invalidate other names.
+        coarse = next(iter(products().values()))
+        replacement = root / "private-object"
+        shutil.copyfile(coarse, replacement)
+        stamp = int(coarse.stat().st_mtime)
+        os.utime(replacement, (stamp, stamp))
+        replacement.replace(coarse)
+        tracked(50, 1, "revert")
+        tracked(50, 2, "revert")
         compile(48, "overlap", reserve="tag", step=0)
-    print("Verified temporary link history, reversion, failed links, busy, corrupt and new sessions")
+    print("Verified link history, reversion, failed links, busy sessions, restored EXE/ILK and immutable inputs")
     if list(root.glob("*.--*")) or marker.exists():
         raise RuntimeError("a digest input or reservation survived linking")
     print("Verified incremental checkpoint reversion, competing reservations and stock interchange")
@@ -797,7 +840,8 @@ def group_test(root):
 
     def compile(value, *, second=1, heavy=False, renamed=False, mode="keep", reused=False, fail=False,
                 helper=None, extra=0, delta=(0, 0, 0), drop_first=False, direct=0, colocated=0,
-                shared=0, published=0, bad_link=False, anchors=None, stage="group", missing_lib=False):
+                shared=0, published=0, bad_link=False, anchors=None, stage="group", missing_lib=False,
+                step=None):
         names = [f"m{i}" for i in range(count + extra)]
         if drop_first:
             names.pop(0)
@@ -835,8 +879,11 @@ def group_test(root):
         expected = value + second - 1 + sum(range(len(tested))) + steps + callers * (5 if helper == "abi" else 3)
         expected += direct * (len(names) - 1)
         env = dict(base, SKYFORGE_CGU_GROUPS=mode, VALUE=str(expected))
+        units = 32 if stage == "journal" else 8
+        if step is not None:
+            env.update(SKYFORGE_GRAPH_WRITES="checkpoint", SKYFORGE_BATCH_CGU="overlap")
         cmd = ["rustc" if mode == "stock" else driver, src, "--test", "--edition=2021", "-O",
-               "-C", "codegen-units=8", "-C", f"incremental={inc}", "--out-dir", root]
+               "-C", f"codegen-units={units}", "-C", f"incremental={inc}", "--out-dir", root]
         suffix = ""
         if anchors is not None:
             suffix = "-fedcba9876543210"
@@ -861,6 +908,11 @@ def group_test(root):
         if result.returncode:
             raise RuntimeError(result.stderr[-1800:])
         subprocess.run([root / f"groups{suffix}.exe"], cwd=root, env=env, check=True, stdout=subprocess.PIPE)
+        if step is not None:
+            history = input_history(result.stderr)
+            if (not history or history["compared"] < units
+                    or measurement(result.stderr, "checkpoint_step") != dict(checkpoint_step=step)):
+                raise RuntimeError(f"missing group history at {value}: {result.stderr[-1200:]}")
         if anchors is not None:
             observed = measurement(result.stderr, "anchors", "planned")
             if observed != (dict(anchors=anchors, planned=anchors) if anchors >= 0 else None):
@@ -870,7 +922,7 @@ def group_test(root):
         named = mode in ("adapt", "focus", "caller", "feedback", "pool")
         path = folder / ("skyforge-groups-v2.bin" if named else "skyforge-groups-v1.bin")
         metrics = group_counters(result.stderr)
-        if len(objects) != 8:
+        if len(objects) != units:
             raise RuntimeError("changed the requested partition size")
         if mode == "stock":
             if metrics or list(folder.glob("skyforge-groups-*.bin")):
@@ -881,8 +933,8 @@ def group_test(root):
                 costs = (folder / "skyforge-lto-v1.bin").read_bytes()
                 if costs != struct.pack("<II", metrics["lto_optimize"], metrics["lto_copy"]):
                     raise RuntimeError("saved LLVM decision counts differ from the backend trace")
-            if (not metrics or metrics["group_inputs"] < len(names) or metrics["group_count"] != 8
-                    or metrics["plan_reused"] != int(reused) or path.stat().st_size != metrics["plan_bytes"]
+            if (not metrics or metrics["group_inputs"] < len(names) or metrics["group_count"] != units
+                    or metrics["plan_reused"] != int(reused) or (not step and path.stat().st_size != metrics["plan_bytes"])
                     or metrics.get("layout_shared", 0) != shared
                     or metrics.get("layout_published", 0) != published
                     or metrics.get("colocated_inputs", 0) != colocated
@@ -1120,6 +1172,22 @@ def group_test(root):
     if list(root.glob("*.--.rcgu.o")) or (root / ".sf-temporaries").exists():
         raise RuntimeError("a staged object or reservation survived linking")
     print("Verified temporary group names, compiler recovery, collision fallback and object cleanup")
+
+    # A private link alias can change while rustc keeps an older session.
+    # The runtime oracle above depends on every compiled module.
+    inc = root / "journal-layout"
+    with hold_receipt(root, base):
+        journal = dict(mode="adapt", stage="journal")
+        old, path = compile(86, **journal, anchors=0, step=0)
+        info = path.read_bytes()
+        addition = dict(extra=1, reused=True, anchors=1, delta=(1, 0, 0))
+        added, _ = compile(87, **journal, **addition, step=1)
+        restored, _ = compile(88, **journal, reused=True, anchors=0, step=2)
+        if old != added or old != restored or path.read_bytes() != info:
+            raise RuntimeError("deferred group changes modified the previous checkpoint")
+        compile(89, **journal, **addition, step=0)
+        compile(90, **journal, anchors=0, step=1, reused=True, delta=(0, 1, 0))
+    print("Verified private link aliases across deferred additions and removals")
 
 
 if __name__ == "__main__":
