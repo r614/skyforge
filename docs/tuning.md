@@ -685,6 +685,43 @@ This run used a new build of the experimental compiler. Its opening
 command started without the plan in one worktree and with the earlier
 plan in two. The reported medians exclude that command.
 
+The [first compact-link timing](results/windows/tuning/module256-pilot.jsonl)
+compared unrestricted Cargo with this compiler over four waves of three
+simultaneous worktrees. Each mode was primed with ordinary placement.
+Pass timers and object tracking were off.
+
+| Mode | Median edit, s | Total edit time, s | Total job CPU, s | Total compiler CPU, s | Median peak private, GiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Cargo | 16.23 | 64.96 | 820.25 | 797.98 | 3.55 |
+| Skyforge with caller placement | 6.27 | 24.97 | 83.52 | 66.73 | 3.20 |
+
+The ratio was 11.96× for total compiler CPU and 2.59× for median elapsed
+time. Cargo used about 12.6 CPU seconds per second of elapsed time.
+Skyforge used 3.3. A large reduction in parallelizable LLVM work
+left less work that could use all the hardware simultaneously. The
+first command took 17.60 s with Cargo and 20.85 s with Skyforge.
+Including it gave 82.57 and 45.82 s respectively. This pilot alternated
+adding and removing a submodule on **every** edit in every worktree.
+It says little about the gain for ordinary edits within a function.
+
+Use `--count 3 --modes cargo session` on both prime and run. Prime with
+`--batch 2`. Run with `--rounds 4 --first-edit 7090 --cpu-profile --timeline
+--cgu-groups caller --edit-pattern module`.
+
+### Processor placement
+
+On this Windows machine, the operating system reported eight physical
+cores in the higher [efficiency class](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-system_cpu_set_information)
+with logical processor numbers 0–15 and eight other cores numbered
+16–23. In [nine ordinary compiles](results/windows/tuning/cpu3-sample.jsonl)
+and the 21 caller-placement compiles above, all 60 samples at the end of
+expansion and analysis were on logical processors 0–15. The same
+thread ran both callbacks on each compile. In 25 of 30 cases it
+reported a different processor number at the two points. These samples
+cannot show how often a thread moved or the cost of those moves. We
+left scheduling with Windows. Repeat with `--count 3 --modes session
+--rounds 3 --first-edit 7080 --cpu-profile --diagnose`.
+
 ### Revisiting three modules
 
 When the input set is stable, `--cgu-groups focus` looks for a single
