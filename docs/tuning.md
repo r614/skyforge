@@ -565,6 +565,45 @@ with `--isolate-cgu control --first-edit 6920`, then
 `--isolate-cgu one --first-edit 6930`, then
 `--cgu-groups keep --first-edit 6940`.
 
+### Timed helper edits with 64 units
+
+The [seven-round comparison](results/windows/tuning/group64-matched.jsonl)
+turned off the diagnostic pass timers. All three modes started with warm
+ordinary partitions. Every mode built exactly the same sources, opened
+its own targets and linked compact executables. The table shows medians
+of the edited waves and separates out the opening command.
+
+| Mode | Open, s | Edit, s | Job CPU, s | Compiler CPU, s | Peak private, GiB | Seven edits, s | Seven edits CPU, s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Cargo | 17.50 | 17.07 | 230.23 | 224.55 | 3.58 | 119.27 | 1,612.00 |
+| sccache | 17.93 | 16.98 | 229.98 | 224.48 | 3.58 | 118.64 | 1,610.48 |
+| Skyforge retaining groups | 23.28 | 12.18 | 70.14 | 65.22 | 3.28 | 85.57 | 490.78 |
+
+Skyforge finished first on all seven edits. It accepted a plan on every
+edit and on none of the opening builds. It recovered its opening delay
+by edit two, taking 48.19 s cumulatively against Cargo's 51.37 s. Including
+the opening command and all seven edits, elapsed time fell from 136.77 s
+to 108.85 s. All three modes passed their independent checks and all nine
+final executables passed 187 tests each. The sccache server reported 21
+uncacheable edit requests.
+
+The whole session changes more than placement. A [record-only control](results/windows/tuning/group64-record.jsonl)
+with the same experimental compiler and scheduling, including the default
+two backend jobs per warm compile, had a median of 19.41 s and 146.10 CPU
+seconds over four edits. Compared with plain Cargo, it spent less CPU time
+and took longer to finish. Scheduling alone cannot explain the speedup.
+
+To repeat on the same three-worktree fixture, run the following with
+the experimental driver installed locally.
+
+```powershell
+$fixture = @('--root', 'target/sf-scale', '--count', '3', '--codegen-units', '64')
+python tools/scaling.py prime @fixture --batch 2 --modes session
+python tools/scaling.py run @fixture --modes session --edit-pattern extract --cgu-groups record --cpu-profile --rounds 4 --first-edit 6950
+python tools/scaling.py prime @fixture --batch 2 --modes cargo sccache session
+python tools/scaling.py run @fixture --modes cargo sccache session --edit-pattern extract --cgu-groups keep --cpu-profile --rounds 7 --first-edit 6960
+```
+
 ## Keeping Cargo warm
 
 The prepared Cargo now discards the default sparse registry's in-memory
