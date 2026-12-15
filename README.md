@@ -149,23 +149,20 @@ Each row has its own unrestricted Cargo and sccache controls.
 | Change | Skyforge configuration | Cargo | sccache | Skyforge |
 | --- | --- | ---: | ---: | ---: |
 | One function | [Prepared session](docs/scaling.md#updated-measurements) | 15.77 | 15.78 | 13.20 |
-| One function | [Periodic checkpoints](docs/scaling.md#periodic-checkpoints-with-compact-links) | 13.27 | 13.70 | 9.60 |
-| One function | [Checkpoints and incremental linking](docs/scaling.md#combining-incremental-links-with-periodic-checkpoints) | 13.72 | 13.86 | 8.15 |
-| Add or remove a module | [Stable codegen groups and incremental linking](docs/scaling.md#keeping-a-link-incremental-across-module-edits) | 41.95 | 41.28 | 10.30 |
+| One function | [Retained linker inputs](docs/scaling.md#retained-objects-on-function-edits) | 11.99 | 12.26 | 6.69 |
+| Add or remove a module | [Stable codegen groups and linker filenames](docs/scaling.md#stable-linker-filenames-on-module-edits) | 39.31 | 39.28 | 8.60 |
 
 Only the first row uses the regular prepared session. Two stalls made
 its six-wave total slower than Cargo. The remaining experiments require
 a separate compiler build. **Incremental MSVC linking is for development.**
 It changes linker optimizations and roughly triples the test executable's size.
 
-CPU and memory can matter more than the shortest build. With
-[five compiler slots](docs/scaling.md#the-same-five-slots-on-ordinary-edits)
-and ten simultaneous one-function edits, Skyforge used 41% less total
-CPU than Cargo and halved peak private memory. [Read-only metadata](docs/tuning.md#reserving-less-memory-for-dependency-metadata)
-reduced Skyforge's peak Windows commitment by 2.75 GiB in
-a separate ten-compiler trial with little change in resident memory.
-The [combined measurements](docs/scaling.md#combining-read-only-metadata-checkpoints-and-incremental-links)
-include opening costs and tail latencies.
+Compared with Cargo, the experiments cut total CPU time by 35% on
+function edits and 88% on module edits. Median peak private resident
+memory fell from 6.70 to 5.29 GiB and from 7.23 to 5.44 GiB respectively.
+The ten sessions kept about 440 MiB committed between commands. In
+the function comparison, the first edit after opening the sessions
+took 23.73 s versus 13.66 s for Cargo.
 
 After [setting up the benchmark](docs/scaling.md#reproduce), run
 `python tools/bench_warm.py cargo --root target/sf-scale`.

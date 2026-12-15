@@ -8,6 +8,98 @@ cargo test --release --offline --locked -p cargo --lib --no-run
 
 The command selects Cargo's library test target. Each worktree has a private, fully warmed target directory for each of three modes. Plain Cargo and Cargo with sccache use the toolchain's normal job limits. Skyforge uses `skyforge session test` with the same flags. All three set `CARGO_BUILD_INCREMENTAL=true`. This enables incremental release builds and avoids sccache rejecting `CARGO_INCREMENTAL=1`. The project configuration, including its checkout-specific environment variable, is unchanged.
 
+## Stable linker filenames on module edits
+
+When each worktree added or removed a private helper module,
+[the slots experiment](#retained-objects-and-stable-linker-filenames)
+finished a median wave **3.10×, 3.66× and 4.57×** faster than
+unrestricted incremental Cargo. CPU use across all six edits fell
+by factors of 13.19, 10.84 and 8.50. At ten worktrees the 10× goal would require
+finishing in 3.93 s.
+
+This edit changes how rustc partitions code. All 18 opening builds
+read a compatible layout from a warm donor. Skyforge held the existing
+groups steady as it placed new items with their callers. On the ten
+worktrees, rustc selected 15,017 ThinLTO work products for reuse and
+343 for optimization across six edits. The adapter retained 14,927
+linker inputs, including 351 new hardlink names, and borrowed 12,680
+pre-LTO bitcode files during 50 deferrals. The remaining ten compilations
+saved full checkpoints. These counts describe separate steps and overlap.
+The [isolated LINK trace](tuning.md#keeping-a-linker-filename-when-the-object-changes)
+checks for full relinks. The timed builds used normal LINK verbosity.
+
+Median seconds and GiB per edited wave. CPU columns are measured process
+times. Job CPU includes all descendants. Private WS is the sampled peak
+of resident private pages. Commit is the sampled peak of private bytes.
+Job peak is the Windows Job high-water mark across the entire arm,
+including opening and unchanged requests.
+
+| Trees | Mode | Wall | Job CPU | rustc CPU | Cargo CPU | Link CPU | Private WS | Commit | Job peak |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [3](results/windows/tuning/slots256-wide3.jsonl) | Cargo | 14.64 | 199.05 | 194.11 | 1.75 | 2.62 | 2.31 | 3.61 | 3.80 |
+|  | sccache | 14.63 | 199.45 | 194.82 | 1.75 | 2.65 | 2.33 | 3.61 | 3.81 |
+|  | Skyforge | 4.73 | 15.14 | 13.33 | 1.01 | 0.76 | 1.76 | 2.28 | 2.43 |
+| [5](results/windows/tuning/slots256-wide5.jsonl) | Cargo | 21.91 | 344.23 | 335.09 | 3.34 | 5.09 | 3.77 | 5.92 | 6.04 |
+|  | sccache | 22.04 | 345.66 | 336.56 | 3.31 | 5.05 | 3.77 | 5.89 | 6.13 |
+|  | Skyforge | 5.99 | 33.12 | 29.09 | 2.00 | 1.62 | 2.82 | 3.70 | 4.00 |
+| [10](results/windows/tuning/slots256-wide10.jsonl) | Cargo | 39.31 | 721.93 | 694.80 | 9.01 | 15.23 | 7.23 | 11.58 | 12.77 |
+|  | sccache | 39.28 | 723.47 | 695.33 | 8.95 | 15.41 | 7.33 | 11.66 | 11.83 |
+|  | Skyforge | 8.60 | 86.18 | 74.58 | 6.47 | 4.08 | 5.44 | 7.17 | 7.67 |
+
+Opening is a separate edit on warm targets with new processes. Percentiles
+pool individual commands in the next six edits. Unchanged is the median
+wave immediately after an edit. Totals cover those six edits only, in
+seconds. Retained is median private commitment between requests in MiB.
+
+| Trees | Mode | Opening | p50 | p95 | p99 | Unchanged | Wall total | CPU total | rustc total | Retained |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 3 | Cargo | 15.06 | 13.94 | 15.53 | 15.53 | 1.11 | 88.78 | 1193.91 | 1165.31 | 0.00 |
+|  | sccache | 15.22 | 13.94 | 15.00 | 15.00 | 1.11 | 88.01 | 1196.70 | 1167.84 | 7.22 |
+|  | Skyforge | 9.90 | 4.44 | 5.06 | 5.06 | 0.38 | 27.48 | 90.50 | 79.09 | 136.52 |
+| 5 | Cargo | 22.42 | 21.32 | 27.38 | 27.39 | 1.64 | 136.82 | 2070.02 | 2014.59 | 0.00 |
+|  | sccache | 22.62 | 21.08 | 22.35 | 22.35 | 1.64 | 132.11 | 2076.22 | 2019.39 | 7.24 |
+|  | Skyforge | 13.45 | 5.45 | 6.20 | 6.26 | 0.44 | 34.36 | 190.88 | 167.27 | 225.38 |
+| 10 | Cargo | 39.76 | 37.98 | 39.32 | 39.41 | 3.12 | 234.70 | 4334.70 | 4167.48 | 0.00 |
+|  | sccache | 40.40 | 38.06 | 39.54 | 40.09 | 3.15 | 236.11 | 4351.53 | 4176.80 | 8.23 |
+|  | Skyforge | 22.04 | 8.06 | 14.92 | 15.16 | 0.71 | 56.59 | 510.11 | 441.25 | 433.07 |
+
+The first ten-way Skyforge edit took 15.17 s. During the first 6.56 s
+the whole Job used just 0.23 CPU seconds. All ten sessions spent
+6.96–7.00 s in preparation and the first rustc process appeared
+after 7.46 s. That pause happened before compiler object staging.
+The other edits took 7.93, 8.45, 7.42, 8.87 and 8.74 s. Including the opening edit gives
+274.46 s for Cargo, 276.51 s for sccache and 78.63 s for Skyforge.
+Per compiler the median interval from root parsing to expansion was
+2.53 s and the next interval through analysis was 1.61 s. The median
+span from the first to the last batched materialization task was
+only 90 ms. These timings can overlap other work. Eliminating all
+the remaining object staging alone cannot account for the gap to 10×.
+
+The [storage snapshot](results/windows/tuning/slots256-storage.jsonl)
+includes files from earlier experiments on these targets. With ten
+worktrees, unique bytes across the target directories totaled 10.16 GB
+for Cargo and 11.13 GB for Skyforge. Each Skyforge executable was
+about 29.16 MiB versus 10.60 MiB for Cargo and had a private linker
+database of about 52.57 MiB. Median Job reads and writes per wave
+were 434 and 1,091 MiB for Skyforge versus 2,453 and 1,540 MiB
+for Cargo. These include cached I/O.
+
+The 324 timed edits passed a separate value check and all 54 final
+test executables passed the same 187 tests. The 108 sccache requests
+for the changed crate were uncacheable. These Windows 11 runs use
+Rust 1.100.1, sccache 0.18.0 and the same development-only linker
+tradeoffs as the [function comparison](#retained-objects-on-function-edits).
+
+**Measurement quality.** The initial ten-way comparison missed a
+linker after a 10.79 s sampling gap in the last sccache edit. The
+report rejected that file. We repeated all three arms at width ten
+after changing [the sampler](#reading-the-data) and kept every wave
+of the repeat. Its longest gap during a timed edit was 88.4 ms.
+The three- and five-way controls retain the original sampler and have
+gaps up to 3.92 s. Their sampled memory peaks may be low. The Job
+high-water marks and total CPU do not rely on catching the peak
+in a sample.
+
 ## Retained objects on function edits
 
 On Windows 11 with 24 logical CPUs and 32 GB RAM, the [retained
@@ -944,6 +1036,16 @@ if ($LASTEXITCODE) { throw 'Function comparison failed' }
 python tools/scaling.py prime --root target/sf-scale --count 3 --batch 2 --incremental-link
 if ($LASTEXITCODE) { throw 'Module priming failed' }
 python @runner --study slots --first-edit 8450
+```
+
+For the published module results, keep widths 3 and 5 from the
+run above. After the [sampling fix](#reading-the-data) we primed all
+ten worktrees again and used a new range for the entire ten-way run.
+
+```powershell
+python tools/scaling.py prime --root target/sf-scale --count 10 --batch 2 --incremental-link
+if ($LASTEXITCODE) { throw 'Module priming failed' }
+python tools/bench_warm.py cargo --root target/sf-scale --prepared --batch 2 --rounds 6 --widths 10 --timeline --study slots --first-edit 8471
 ```
 
 If space is tight or sccache is unavailable, add `--control cargo`

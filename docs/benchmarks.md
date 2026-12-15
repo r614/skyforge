@@ -1,5 +1,24 @@
 # Skyforge performance log
 
+## Holding codegen groups and linker names steady, 2026-12-15
+
+Adding or removing a private helper module in each copy of Cargo
+triggered much more compilation than changing an existing function.
+The [three-way Windows comparison](scaling.md#stable-linker-filenames-on-module-edits)
+measured six synchronized edits through `--no-run`. At 3, 5 and 10
+worktrees unrestricted Cargo took 14.64, 21.91 and 39.31 s per median
+wave. With sccache it took 14.63, 22.04 and 39.28 s. The experimental
+development compiler took **4.73, 5.99 and 8.60 s**.
+
+At ten worktrees total CPU fell from 4,335 to 510 s across the edits,
+including 4,167 versus 441 s in rustc. Median peak private working
+set fell from 7.23 to 5.44 GiB. The sessions kept about 433 MiB
+committed between builds. Including the opening edit, Cargo took
+274.46 s and Skyforge took 78.63 s. The slow first repeat spent
+over six seconds in preparation before rustc started. This
+development configuration changes MSVC linker optimizations and
+uses more disk space.
+
 ## Avoiding repeated object and bitcode copies, 2026-12-15
 
 On Cargo's library tests, the [Windows development compiler](scaling.md#retained-objects-on-function-edits)
