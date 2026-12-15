@@ -157,7 +157,8 @@ def experiment(args):
 def launcher(options):
     switches = {"SKYFORGE_GRAPH_WRITES", "SKYFORGE_OBJECT_STAGE", "SKYFORGE_BATCH_CGU",
                 "SKYFORGE_PREFETCH_HIR", "SKYFORGE_CGU_ISOLATION", "SKYFORGE_CGU_GROUPS",
-                "SKYFORGE_PHASE_PROFILE", "SKYFORGE_METADATA_VIEW", "SKYFORGE_PHASE_LIMIT"}
+                "SKYFORGE_PHASE_PROFILE", "SKYFORGE_METADATA_VIEW", "SKYFORGE_PHASE_LIMIT",
+                "SKYFORGE_RELEASE_GRAPH"}
     if switches.isdisjoint(options):
         return LAUNCHER
     from build_experiment import DEST
@@ -492,8 +493,13 @@ def worker(cfg):
                             usage["backend_tasks"] = tasks
                             phase_costs.check_tasks(usage)
                 if "SKYFORGE_METADATA_VIEW" in cfg["options"] and case != "unchanged":
-                    usage["metadata_views"] = [measurement(out, *VIEW_FIELDS) for out in outputs]
+                    usage["metadata_views"] = [metadata_counters(out) for out in outputs]
                     check_views(usage["metadata_views"], len(trees), cfg["options"]["SKYFORGE_METADATA_VIEW"])
+                if "SKYFORGE_RELEASE_GRAPH" in cfg["options"] and case != "unchanged":
+                    usage["early_graphs"] = sum(measurement(out, "early_graph") == {"early_graph": 1}
+                                                for out in outputs)
+                    if usage["early_graphs"] != len(trees):
+                        raise RuntimeError("compiler retained the dependency graph until linking")
                 if "SKYFORGE_PHASE_LIMIT" in cfg["options"] and case != "unchanged":
                     usage["phase_limits"] = [measurement(out, *LIMIT_FIELDS) for out in outputs]
                     check_limits(usage["phase_limits"], usage["durations_us"], cfg["options"]["SKYFORGE_PHASE_LIMIT"])
@@ -527,6 +533,8 @@ def measurement(output, *fields):
 
 
 VIEW_FIELDS = ("mapped_rlibs", "verified_rlibs", "fallback_rlibs", "archive_bytes", "section_bytes")
+REUSE_FIELDS = ("view_hits", "view_misses", "view_hit_bytes")
+METADATA_MODES = ("read", "verify", "reuse", "check-reuse")
 LIMIT_FIELDS = ("limited_phase", "phase_wait_us", "phase_hold_us")
 PHASE_LIMITS = {"expansion": 1, "analysis": 2, "backend": 3}
 
@@ -542,15 +550,32 @@ def check_limits(observations, durations, phase):
             raise ValueError("missing or inconsistent phase limit data")
 
 
+def metadata_counters(output):
+    view = measurement(output, *VIEW_FIELDS)
+    counts = measurement(output, *REUSE_FIELDS)
+    if counts:
+        if not view:
+            raise ValueError("unexpected mapping reuse measurements")
+        view.update(counts)
+    return view
+
+
 def check_views(views, count, mode):
-    if len(views) != count or mode not in ("read", "verify"):
+    if len(views) != count or mode not in METADATA_MODES:
         raise ValueError("unexpected metadata view configuration")
+    verify = mode in ("verify", "check-reuse")
+    reuse = mode in ("reuse", "check-reuse")
+    fields = set(VIEW_FIELDS + (REUSE_FIELDS if reuse else ()))
     for view in views:
-        if (not isinstance(view, dict) or set(view) != set(VIEW_FIELDS)
+        if (not isinstance(view, dict) or set(view) != fields
                 or any(type(x) is not int or x < 0 for x in view.values())
-                or view["verified_rlibs"] != (view["mapped_rlibs"] if mode == "verify" else 0)
+                or view["verified_rlibs"] != (view["mapped_rlibs"] if verify else 0)
                 or not 0 < view["mapped_rlibs"] <= view["section_bytes"] < view["archive_bytes"]):
             raise ValueError("missing or inconsistent rlib measurements")
+        if reuse and (view["view_hits"] + view["view_misses"] != view["mapped_rlibs"]
+                      or not view["view_misses"] or view["view_hit_bytes"] >= view["archive_bytes"]
+                      or bool(view["view_hits"]) != bool(view["view_hit_bytes"])):
+            raise ValueError("inconsistent mapping reuse measurements")
 
 
 def object_counters(output):
@@ -670,6 +695,8 @@ def run(args):
     options.update(experiment(args))
     if args.phase_profile:
         options["SKYFORGE_PHASE_PROFILE"] = "1"
+    if args.release_graph:
+        options["SKYFORGE_RELEASE_GRAPH"] = "early"
     if args.metadata_view:
         options["SKYFORGE_METADATA_VIEW"] = args.metadata_view
     if args.phase_limit:
@@ -998,6 +1025,11 @@ def summaries(path):
             elif any(k in b for k in ("new_aliases", "retained_objects", "equal_aliases")):
                 raise ValueError(f"unexpected retained object counts in {path}: {key}")
         view_mode = info.get("session_options", {}).get("SKYFORGE_METADATA_VIEW")
+        early = (edited and row["mode"] == "session"
+                 and info.get("session_options", {}).get("SKYFORGE_RELEASE_GRAPH") == "early")
+        if (early != ("early_graphs" in row)
+                or early and (type(row["early_graphs"]) is not int or row["early_graphs"] != count)):
+            raise ValueError(f"unexpected graph lifetime in {path}: {key}")
         views = edited and row["mode"] == "session" and view_mode is not None
         if views != ("metadata_views" in row):
             raise ValueError(f"unexpected metadata view data in {path}: {key}")
@@ -1046,8 +1078,13 @@ def summaries(path):
             if "session" in group[0]:
                 stats["prepare_s"] = median(s["prepare_us"] for r in group for s in r["session"]) / 1e6
                 if "metadata_views" in group[0]:
-                    for field in VIEW_FIELDS:
+                    for field in group[0]["metadata_views"][0]:
                         stats[field] = sum(v[field] for r in group for v in r["metadata_views"])
+                if info.get("session_options", {}).get("SKYFORGE_BATCH_CGU") == "retain" and case != "unchanged":
+                    for field in ("retained_objects", "new_aliases", "equal_aliases"):
+                        stats[field] = sum(b[field] for r in group for b in r["object_batches"] if b)
+                if "early_graphs" in group[0]:
+                    stats["early_graphs"] = sum(r["early_graphs"] for r in group)
                 if "phase_limits" in group[0]:
                     limits = [sample for r in group for sample in r["phase_limits"]]
                     waits = [s["phase_wait_us"] for s in limits]
@@ -1136,7 +1173,9 @@ def main():
     measure.add_argument("--jobs", type=int, help="Skyforge compiler admission budget only")
     measure.add_argument("--phase-profile", action="store_true",
                          help="record isolated compiler memory, CPU and wall clocks at phase boundaries")
-    measure.add_argument("--metadata-view", choices=("read", "verify"),
+    measure.add_argument("--release-graph", action="store_true",
+                         help="drop the incremental dependency graph when leaving the compiler context")
+    measure.add_argument("--metadata-view", choices=METADATA_MODES,
                          help="map guarded NTFS rlibs read-only, optionally comparing every slice with rustc")
     measure.add_argument("--phase-limit", choices=PHASE_LIMITS,
                          help="also use the link budget for the selected part of warm test compilation")

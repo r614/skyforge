@@ -40,7 +40,7 @@ def patch(stage, env):
         if b"\r\n" in raw:
             path.write_bytes(raw.replace(b"\r\n", b"\n"))
     isolated = dict(env, GIT_CEILING_DIRECTORIES=str(stage.parent))
-    for name in ("compiler", "partition", "driver", "phases", "views", "gate", "kept"):
+    for name in ("compiler", "partition", "driver", "phases", "views", "gate", "kept", "release"):
         data = (PATCHES / f"{name}.patch").read_bytes().replace(b"\r\n", b"\n")
         subprocess.run(["git", "-c", "core.autocrlf=false", "apply", "--no-index", "-"],
                        input=data, check=True, cwd=stage, env=isolated)

@@ -460,6 +460,17 @@ with subprocess.Popen([sys.executable, "-c", "data=bytearray(8388608);print(1,fl
         scaling.check_views([row], 1, "verify")
         read = dict(row, verified_rlibs=0)
         scaling.check_views([read], 1, "read")
+        counts = dict(view_hits=2, view_misses=3, view_hit_bytes=512)
+        extra = "skyforge: measurements view_hits=2 view_misses=3 view_hit_bytes=512"
+        self.assertEqual(scaling.metadata_counters(line + "\n" + extra), {**row, **counts})
+        scaling.check_views([{**row, **counts}], 1, "check-reuse")
+        scaling.check_views([{**read, **counts}], 1, "reuse")
+        for invalid in (dict(view_hits=1), dict(view_hit_bytes=0), dict(view_misses=-1),
+                        dict(view_hit_bytes=4096), dict(view_misses=0, view_hits=5)):
+            with self.assertRaises(ValueError):
+                scaling.check_views([{**read, **counts, **invalid}], 1, "reuse")
+        with self.assertRaises(ValueError):
+            scaling.metadata_counters(extra)
         for views, mode in [([row], "read"), ([read], "verify"), ([row], "unknown"), ([], "verify"),
                             ([None], "verify"), ([dict(row, verified_rlibs=4)], "verify"),
                             ([dict(row, fallback_rlibs=-1)], "verify"), ([dict(row, archive_bytes=1)], "verify"),

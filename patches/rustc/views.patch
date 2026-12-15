@@ -1,6 +1,11 @@
 diff --git a/driver/src/main.rs b/driver/src/main.rs
 --- a/driver/src/main.rs
 +++ b/driver/src/main.rs
+@@ -1,3 +1,4 @@
+ #![feature(rustc_private)]
++#![feature(windows_by_handle)]
+ #![deny(unsafe_code)]
+ 
 @@ -26,6 +26,7 @@
  use rustc_structures::CrateType;
  

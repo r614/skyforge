@@ -1,0 +1,77 @@
+diff --git a/rustc_incremental/src/persist/save.rs b/rustc_incremental/src/persist/save.rs
+--- a/rustc_incremental/src/persist/save.rs
++++ b/rustc_incremental/src/persist/save.rs
+@@ -97,7 +97,7 @@
+ pub fn save_work_product_index(
+     sess: &Session,
+     incr_comp_session: Option<&IncrCompSession>,
+-    dep_graph: &DepGraph,
++    dep_graph: Option<&DepGraph>,
+     new_work_products: WorkProductMap,
+ ) {
+     if sess.opts.incremental.is_none() {
+@@ -109,7 +109,13 @@
+     }
+ 
+     debug!("save_work_product_index()");
+-    dep_graph.assert_ignored();
++    if let Some(graph) = dep_graph {
++        graph.assert_ignored();
++    } else {
++        // There is no dependency task after leaving the type context.
++        // Enforce this even on builds without debug assertions.
++        assert!(rustc_middle::ty::tls::with_context_opt(|cx| cx.is_none()));
++    }
+     let path = work_products_path(incr_comp_session.unwrap());
+     file_format::save_in(sess, path, "work product index", |mut e| {
+         encode_work_product_index(&new_work_products, &mut e);
+diff --git a/rustc_interface/src/queries.rs b/rustc_interface/src/queries.rs
+--- a/rustc_interface/src/queries.rs
++++ b/rustc_interface/src/queries.rs
+@@ -16,7 +16,7 @@
+ use crate::passes;
+ 
+ pub struct Linker {
+-    dep_graph: DepGraph,
++    dep_graph: Option<DepGraph>,
+     output_filenames: Arc<OutputFilenames>,
+     // Only present when incr. comp. is enabled.
+     crate_hash: Option<Svh>,
+@@ -33,7 +33,15 @@
+         let (ongoing_codegen, crate_info, metadata) = passes::start_codegen(codegen_backend, tcx);
+ 
+         Linker {
+-            dep_graph: tcx.dep_graph.clone(),
++            // The backend owns its codegen inputs and session locks. The
++            // work product index only uses this graph to check the TLS.
++            dep_graph: if tcx.sess.opts.test && tcx.sess.opts.incremental.is_some()
++                && std::env::var("SKYFORGE_RELEASE_GRAPH").as_deref() == Ok("early")
++            {
++                None
++            } else {
++                Some(tcx.dep_graph.clone())
++            },
+             output_filenames: Arc::clone(tcx.output_filenames(())),
+             crate_hash: if tcx.sess.opts.incremental.is_some() {
+                 Some(tcx.crate_hash(LOCAL_CRATE))
+@@ -52,6 +60,11 @@
+         incr_comp_session: Option<IncrCompSession>,
+         codegen_backend: &dyn CodegenBackend,
+     ) {
++        if self.dep_graph.is_none() && (std::env::var_os("SKYFORGE_TRACE").is_some()
++            || std::env::var_os("SKYFORGE_SESSION_TRACE").is_some())
++        {
++            eprintln!("skyforge: measurements early_graph=1");
++        }
+         let (compiled_modules, mut work_products) = sess.time("finish_ongoing_codegen", || {
+             match self.ongoing_codegen.downcast::<CompiledModules>() {
+                 // This was a check only build
+@@ -119,7 +132,7 @@
+             rustc_incremental::save_work_product_index(
+                 sess,
+                 incr_comp_session.as_ref(),
+-                &self.dep_graph,
++                self.dep_graph.as_ref(),
+                 work_products,
+             );
+             hint

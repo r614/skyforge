@@ -167,7 +167,7 @@ def phase_test(root):
 
 def metadata_test(root):
     """Exercise rustc fallback, same-path edits and the lifetime of the file guard."""
-    from scaling import VIEW_FIELDS, check_views
+    from scaling import metadata_counters, check_views
     env = benchmark.environment(STABLE)
     work = root / "metadata"
     work.mkdir()
@@ -193,7 +193,7 @@ fn version() {
                            cwd=work, capture_output=True, text=True)
         if p.returncode:
             raise RuntimeError(p.stderr)
-        view = measurement(p.stderr, *VIEW_FIELDS)
+        view = metadata_counters(p.stderr)
         if mode == "off":
             if view is not None:
                 raise RuntimeError("active metadata reader without opt-in")
@@ -209,6 +209,9 @@ fn version() {
     first = build("verify", 8)
     library(9)
     current = build("read", 9)
+    build("check-reuse", 9)
+    library(10)
+    build("reuse", 10)
     control = build("verify", None)
     with lib.open("r+b"):
         guarded = build("verify", None)
@@ -220,7 +223,7 @@ fn version() {
     # Test the exact guard code in isolation, including the lifetime of a cloned slice.
     shutil.copyfile(PATCHES / "views.rs", work / "views.rs")
     (work / "lifetime.rs").write_text(r"""
-#![feature(rustc_private)]
+#![feature(rustc_private, windows_by_handle)]
 #![allow(dead_code)]
 extern crate rustc_driver as _;
 extern crate rustc_data_structures;
@@ -248,6 +251,25 @@ fn lifetime() {
     assert!(guarded(src).is_none());
     drop(writer);
     assert!(guarded(src).is_some());
+    let policy = Policy::default();
+    let (mapped, size) = reused(src, &policy).unwrap();
+    let (hit, hit_size) = reused(alias, &policy).unwrap();
+    assert_eq!(mapped.as_ptr(), hit.as_ptr());
+    assert_eq!(size, hit_size);
+    assert_eq!(&*mapped, &*hit);
+    assert_eq!(policy.hits.load(Relaxed), 1);
+    assert_eq!(policy.hit_bytes.load(Relaxed), size as u64);
+    drop(mapped);
+    assert!(attempt().is_err());
+    drop(hit);
+    // A weak entry must not keep the mapping or handle alive.
+    let writer = attempt().unwrap();
+    assert!(reused(src, &policy).is_none());
+    drop(writer);
+    let _fresh = reused(src, &policy).unwrap();
+    assert_eq!(policy.hits.load(Relaxed), 1);
+    assert_eq!(policy.misses.load(Relaxed), 2);
+    drop(_fresh);
     std::fs::remove_file(alias).unwrap();
 }
 """)
@@ -541,6 +563,8 @@ def object_test(root):
         src.write_text(code, encoding="utf-8")
         compiler = "rustc" if mode == "stock" else driver
         child = dict(env, SKYFORGE_BATCH_CGU=mode)
+        if mode == "retain":
+            child["SKYFORGE_RELEASE_GRAPH"] = "early"
         if mode == "scratch":
             child["SKYFORGE_PHASE_PROFILE"] = "1"
         if step is not None:
@@ -552,6 +576,8 @@ def object_test(root):
         cmd = [compiler, src, "--test", "--edition=2021", opt, "-C", f"incremental={inc}",
                "-C", f"extra-filename={extra}", "--out-dir", root]
         result = subprocess.run(cmd, cwd=root, env=child, capture_output=True, text=True)
+        if (mode == "retain") != (measurement(result.stderr, "early_graph") == {"early_graph": 1}):
+            raise RuntimeError(f"unexpected graph lifetime at edit {number}: {result.stderr[-1000:]}")
         if missing_lib:
             if (not result.returncode or "missing_skyforge_9164" not in result.stderr
                     or measurement(result.stderr, "checkpoint_step") != dict(checkpoint_step=step)
