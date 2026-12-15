@@ -540,6 +540,73 @@ is a better starting point.
 python tools/scaling.py run --root target/sf-scale --count 10 --rounds 6 --first-edit 7740 --modes cargo session --timeline --cpu-profile --graph-writes checkpoint --incremental-link --object-batch fused --stage-objects digest --jobs 5 > fused256-lean10.jsonl
 ```
 
+### Combining read-only metadata, checkpoints and incremental links
+
+These three paired runs repeat unrestricted Cargo alongside Skyforge.
+Both modes start with private, warm incremental targets. They run six
+concurrent edited waves. The single-function study uses digest staging.
+The module study adds shared codegen placement and
+[retains a record of linker inputs](tuning.md#remembering-link-inputs-in-a-session)
+so an earlier incremental checkpoint can still feed a fresh link.
+All Skyforge arms use the [guarded rlib reader](tuning.md#reserving-less-memory-for-dependency-metadata)
+and the development-only MSVC link. The extra compiler phase profiler
+was off. These are separate comparisons from the three-way runs above.
+
+Each time is in seconds. Wall, CPU and sampled peak private memory are
+medians across waves. The p95 pools individual commands. The job peak
+covers all waves and opening the session.
+
+| Edits | Mode | Wall | p95 | Job CPU | rustc CPU | Link CPU | Private GiB | Job peak GiB |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| [Function, 10](results/windows/tuning/guarded256-single10.jsonl) | Cargo | 13.08 | 13.50 | 106.20 | 78.28 | 15.63 | 11.01 | 11.27 |
+| | Skyforge | 8.40 | 13.67 | 76.76 | 66.40 | 3.29 | 7.42 | 7.79 |
+| [Module, 3](results/windows/tuning/guarded256-module3.jsonl) | Cargo | 15.16 | 15.29 | 200.58 | 195.28 | 2.55 | 3.62 | 3.76 |
+| | Skyforge | 4.97 | 5.39 | 18.05 | 15.98 | 0.87 | 2.34 | 2.52 |
+| [Module, 10](results/windows/tuning/guarded256-module10.jsonl) | Cargo | 40.70 | 54.08 | 726.60 | 697.47 | 15.25 | 11.59 | 11.89 |
+| | Skyforge | 9.65 | 10.38 | 109.66 | 98.47 | 3.94 | 7.75 | 8.03 |
+
+| Edits | Mode | Total wall | Total CPU | Total rustc CPU | Opening + edits, wall |
+|---|---|---:|---:|---:|---:|
+| Function, 10 | Cargo | 79.15 | 640.38 | 469.81 | 92.71 |
+| | Skyforge | 55.22 | 480.56 | 423.48 | 69.03 |
+| Module, 3 | Cargo | 90.93 | 1,201.61 | 1,170.44 | 106.47 |
+| | Skyforge | 29.37 | 105.64 | 93.73 | 39.76 |
+| Module, 10 | Cargo | 256.84 | 4,356.50 | 4,186.25 | 290.06 |
+| | Skyforge | 57.39 | 639.38 | 573.84 | 78.84 |
+
+On the single-function edit, the median wall speedup was 1.56× and the
+six-wave speedup was 1.43×. Individual p95 was slightly worse. All ten
+compilers in the second Skyforge wave started within 37 ms of each other,
+but the first linker started 12.68 seconds after dispatch. The full
+13.70-second wave remains in the results. Median peak summed working set
+fell from 8.01 to 7.10 GiB.
+
+On the module change, the speedup at three worktrees was **3.05×**
+for wall time and **11.37×** for aggregate CPU over six edits.
+At ten worktrees the corresponding ratios were **4.22×** and **6.81×**.
+LLVM selected 247–254 of 256 native copies in each Skyforge compilation
+at both widths. In the ten-worktree run, Cargo had a 54.15 s third wave
+and the longest gap between memory samples was 7.52 s. Skyforge's
+longest gap was 0.62 s. The kernel job peak includes every phase and
+remains available across sampling gaps. All 276 edited commands ran
+the changed compiler unit and passed the edit check. All 46 final
+executables passed 187 tests each after timing.
+
+To reproduce with [primed targets](#repeating-the-compiler-experiments)
+and a compatible pool hint, start on the single-function fixture and run
+these commands in order. Edit ranges refer to distinct literal values.
+The opening build covers transitions between fixtures.
+
+```powershell
+$common = 'tools/scaling.py','run','--root','target/sf-scale','--modes','cargo','session',
+          '--cpu-profile','--timeline','--rounds','6','--graph-writes','checkpoint',
+          '--incremental-link','--metadata-view','read'
+python @common --count 10 --first-edit 7855 --object-batch fused --stage-objects digest > guarded256-single10.jsonl
+$modules = '--object-batch','overlap','--stage-objects','journal','--cgu-groups','pool','--edit-pattern','module'
+python @common @modules --count 3 --first-edit 7862 > guarded256-module3.jsonl
+python @common @modules --count 10 --first-edit 7869 > guarded256-module10.jsonl
+```
+
 ### One module change in ten worktrees
 
 In the [mixed comparison](results/windows/tuning/mixed256-wide10.jsonl),

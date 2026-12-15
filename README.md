@@ -160,6 +160,10 @@ test programs separately.
   the experimental compiler used 41% less total CPU than unrestricted
   Cargo and halved median peak private memory. Median wall time went
   from 12.64 to 10.33 seconds.
+* [Read-only dependency metadata](docs/tuning.md#reserving-less-memory-for-dependency-metadata)
+  reduced Windows peak memory commitment from 10.55 to 7.80 GiB in a
+  ten-way Skyforge comparison. Both versions had a 7.18 GiB median
+  peak working set and took about 50 seconds over six edits.
 * When every worktree [added or removed a Rust module](docs/scaling.md#adding-or-removing-a-module),
   an experimental compiler kept unrelated code in its previous codegen
   units. At ten worktrees, median wall time fell from 40.26 to 10.68
@@ -167,7 +171,9 @@ test programs separately.
   another run took 10.30 seconds versus 41.95 for Cargo and 41.28
   for sccache. With [three compiler slots](docs/scaling.md#resource-cost-with-ten-simultaneous-requests)
   Skyforge used 91% less total CPU than Cargo and finished 2.20× faster
-  on this workload. Ordinary edits inside a function saw smaller gains.
+  on this workload. A [follow-up with checkpoints and read-only metadata](docs/scaling.md#combining-read-only-metadata-checkpoints-and-incremental-links)
+  took 9.65 seconds versus 40.70 for Cargo. Ordinary edits inside a
+  function saw smaller gains.
 
 After [setting up the benchmark](docs/scaling.md#reproduce), run
 `python tools/bench_warm.py cargo --root target/sf-scale`.
