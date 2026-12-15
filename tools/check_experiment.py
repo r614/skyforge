@@ -2518,6 +2518,7 @@ if __name__ == "__main__":
     parser.add_argument("--recycle-inputs", action="store_true", help="verify rotation of retired checkpoint inputs")
     parser.add_argument("--candidates", action="store_true", help="verify the late-resolution experiment")
     parser.add_argument("--owners", action="store_true", help="verify the owner hashing experiment")
+    parser.add_argument("--walks", action="store_true", help="verify the syntax traversal experiment")
     parser.add_argument("--expansion", action="store_true", help="verify the macro expansion experiment")
     parser.add_argument("--parser", action="store_true", help="verify the parser and macro expansion experiments")
     parser.add_argument("--frontend", action="store_true", help="verify all four front-end experiments")
@@ -2553,6 +2554,9 @@ if __name__ == "__main__":
             candidate_test(Path(tmp))
         if args.owners:
             owner_test(Path(tmp))
+        if args.walks:
+            from check_leaf import test_leaf
+            test_leaf(Path(tmp))
         if args.expansion or args.parser or args.frontend or args.lazy_cursor:
             expansion_test(Path(tmp))
         if args.parser or args.frontend or args.lazy_cursor:

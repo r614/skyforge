@@ -684,6 +684,9 @@ def check_resolvers(samples, count):
 
 
 TABLE_FIELDS = {
+    "leaf_index": ("leaf_walks", "leaf_candidates", "leaf_verified", "leaf_skipped",
+                   "leaf_replayed", "leaf_complete", "leaf_index_ns"),
+    "move_scan": ("move_scans", "move_candidates", "move_verified", "move_skipped", "move_scan_ns"),
     "recycle_inputs": ("recycle_claimed", "recycled_bitcode", "recycled_objects", "recycle_fallback",
                        "recycle_discard", "recycle_merge_us", "recycle_missed", "recycle_moved"),
     "sysroot_view": ("sysroot_files", "sysroot_read", "sysroot_verified", "sysroot_fallback",
@@ -697,6 +700,7 @@ TABLE_FIELDS = {
                  "pattern_hint", "pattern_entries", "block_hint", "block_entries"),
 }
 TABLE_MODES = {"bridge": ("spans", "streams", "both", "verify"), "decoded": ("roots", "spans", "both", "verify"),
+               "leaf_index": ("verify", "reuse"), "move_scan": ("verify", "reuse"),
                "capacity": ("measure", "partial", "all", "large"), "sysroot_view": GRAPH_READ_MODES,
                "module_profile": ("1",), "recycle_inputs": ("1",)}
 
@@ -708,10 +712,24 @@ def check_tables(feature, samples, count, mode):
     for s in samples:
         if (not isinstance(s, dict) or set(s) != set(fields)
                 or any(type(v) is not int or v < 0 for v in s.values())):
-            flag = ("--" + feature.replace("_", "-")
-                    if feature in ("sysroot_view", "recycle_inputs") else "--frontend")
+            flag = "--frontend"
+            if feature in ("sysroot_view", "recycle_inputs"):
+                flag = "--" + feature.replace("_", "-")
+            elif feature in ("leaf_index", "move_scan"):
+                flag = "--walks"
             raise ValueError(f"expected {feature} measurements, build with {flag}")
-        if feature == "recycle_inputs":
+        if feature == "leaf_index":
+            walks, candidates, verified, skipped, replayed, complete, _ = (s[k] for k in fields)
+            if (complete > 1 or candidates > walks or skipped + replayed != candidates
+                    or verified != (candidates if mode == "verify" else 0)
+                    or replayed != (candidates if mode == "verify" or not complete else 0)):
+                raise ValueError("inconsistent syntax owner walk measurements")
+        elif feature == "move_scan":
+            scans, candidates, verified, skipped, _ = (s[k] for k in fields)
+            if (candidates > scans or verified + skipped != candidates
+                    or verified != (candidates if mode == "verify" else 0)):
+                raise ValueError("inconsistent move initializer measurements")
+        elif feature == "recycle_inputs":
             claimed, bitcode, objects, fallback, discard, micros, missed, moved = (s[k] for k in fields)
             if (claimed > 1 or fallback > 1 or discard > claimed or max(bitcode, objects) > 4096
                     or max(missed, moved) > 8192 or not claimed and (micros or missed or moved)
@@ -1751,6 +1769,10 @@ def main():
                          help="trace and test guarded read-only target standard library metadata")
     measure.add_argument("--module-profile", action="store_const", const="1",
                          help="measure external module scanning and parsing during expansion")
+    measure.add_argument("--leaf-index", choices=TABLE_MODES["leaf_index"],
+                         help="avoid searching owner leaves for nested Rust items")
+    measure.add_argument("--move-scan", choices=TABLE_MODES["move_scan"],
+                         help="avoid collecting unused move-expression initializers")
     measure.add_argument("--phase-profile", action="store_true",
                          help="record isolated compiler memory, CPU and wall clocks at phase boundaries")
     measure.add_argument("--input-io", action="store_true",

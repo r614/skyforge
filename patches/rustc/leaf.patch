@@ -1,0 +1,133 @@
+diff --git a/rustc_ast_lowering/src/lib.rs b/rustc_ast_lowering/src/lib.rs
+--- a/rustc_ast_lowering/src/lib.rs
++++ b/rustc_ast_lowering/src/lib.rs
+@@ -91,6 +91,7 @@
+ mod contract;
+ mod delegation;
+ mod diagnostics;
++pub mod leaf;
+ mod expr;
+ mod format;
+ mod index;
+@@ -598,16 +599,29 @@
+     let mut resolver = resolver.steal();
+     let mut krate = krate.steal();
+ 
++    let leaves = leaf::Plan::new(tcx, &resolver.owners);
+     let mut indexer = Indexer {
+         owners: &resolver.owners,
++        leaves: leaves.as_ref(),
+         index: IndexVec::new(),
+         next_node_id: resolver.next_node_id,
+     };
+     indexer.visit_crate(&mut krate);
+     indexer.insert(CRATE_NODE_ID, AstOwner::Crate(Box::new(krate)));
++    if let Some(plan) = &leaves {
++        let complete = plan.complete(&indexer.index);
++        plan.finish(complete, |id, of_trait| {
++            // Nested insertions can grow the index. Hold the original
++            // owner by value, never a reference into the index vector.
++            let mut owner = mem::replace(&mut indexer.index[id], AstOwner::NonOwner);
++            leaf::walk(&mut indexer, &mut owner, of_trait);
++            indexer.index[id] = owner;
++        });
++    }
+     resolver.next_node_id = indexer.next_node_id;
+ 
+     let index = indexer.index;
++    drop(leaves);
+     let resolver = Arc::new(resolver);
+     // Only real owners lower syntax or look up delegation resolutions.
+     // NonOwner entries go straight to fallback_to_ancestor. Keeping a
+@@ -646,11 +660,18 @@
+ 
+     struct Indexer<'s, 'hir> {
+         owners: &'s NodeMap<PerOwnerResolverData<'hir>>,
++        leaves: Option<&'s leaf::Plan>,
+         index: IndexVec<LocalDefId, AstOwner>,
+         next_node_id: NodeId,
+     }
+ 
+     impl Indexer<'_, '_> {
++        fn defer(&self, id: NodeId, of_trait: bool) -> bool {
++            self.leaves.is_some_and(|plan| {
++                self.owners.get(&id).is_some_and(|owner| plan.defer(owner.def_id, of_trait))
++            })
++        }
++
+         fn insert(&mut self, id: NodeId, node: AstOwner) {
+             let def_id = self.owners[&id].def_id;
+             self.index.ensure_contains_elem(def_id, || AstOwner::NonOwner);
+@@ -705,7 +726,9 @@
+         }
+ 
+         fn flat_map_item(&mut self, mut item: Box<Item>) -> SmallVec<[Box<Item>; 1]> {
+-            mut_visit::walk_item(self, &mut *item);
++            if !self.defer(item.id, false) {
++                mut_visit::walk_item(self, &mut *item);
++            }
+             let dummy = self.make_dummy(item.id, item.span, ItemKind::MacCall);
+             let items = smallvec![dummy];
+             self.insert(item.id, AstOwner::Item(item));
+@@ -713,7 +736,9 @@
+         }
+ 
+         fn visit_assoc_item(&mut self, item: &mut AssocItem, ctxt: visit::AssocCtxt) {
+-            mut_visit::walk_assoc_item(self, item, ctxt);
++            if !self.defer(item.id, matches!(ctxt, visit::AssocCtxt::Impl { of_trait: true })) {
++                mut_visit::walk_assoc_item(self, item, ctxt);
++            }
+             match ctxt {
+                 visit::AssocCtxt::Trait => {
+                     self.replace_with_dummy(item, AssocItemKind::MacCall, AstOwner::TraitItem)
+@@ -725,7 +750,9 @@
+         }
+ 
+         fn visit_foreign_item(&mut self, item: &mut ForeignItem) {
+-            mut_visit::walk_item(self, item);
++            if !self.defer(item.id, false) {
++                mut_visit::walk_item(self, item);
++            }
+             self.replace_with_dummy(item, ForeignItemKind::MacCall, AstOwner::ForeignItem);
+         }
+     }
+diff --git a/rustc_ast_lowering/src/expr.rs b/rustc_ast_lowering/src/expr.rs
+--- a/rustc_ast_lowering/src/expr.rs
++++ b/rustc_ast_lowering/src/expr.rs
+@@ -153,7 +153,11 @@
+         body: &Expr,
+         whole_span: Span,
+     ) -> hir::Expr<'hir> {
+-        let initializers = MoveExprInitializerFinder::collect(body);
++        let initializers = crate::leaf::scan(
++            self.tcx.sess,
++            move_expr_state.occurrences.is_empty(),
++            || MoveExprInitializerFinder::collect(body),
++        );
+         self.lower_expr_with_move_expr_initializers(expr, move_expr_state, initializers, whole_span)
+     }
+ 
+@@ -164,7 +168,11 @@
+         body: &Block,
+         whole_span: Span,
+     ) -> hir::Expr<'hir> {
+-        let initializers = MoveExprInitializerFinder::collect_block(body);
++        let initializers = crate::leaf::scan(
++            self.tcx.sess,
++            move_expr_state.occurrences.is_empty(),
++            || MoveExprInitializerFinder::collect_block(body),
++        );
+         self.lower_expr_with_move_expr_initializers(expr, move_expr_state, initializers, whole_span)
+     }
+ 
+diff --git a/rustc_interface/src/passes.rs b/rustc_interface/src/passes.rs
+--- a/rustc_interface/src/passes.rs
++++ b/rustc_interface/src/passes.rs
+@@ -937,6 +937,7 @@
+     let pre_configured_attrs = rustc_expand::config::pre_configure_attrs(sess, &krate.attrs);
+ 
+     let crate_name = get_crate_name(sess, &pre_configured_attrs);
++    let _move_scan = rustc_ast_lowering::leaf::begin(sess);
+     let crate_types = collect_crate_types(
+         sess,
+         &compiler.codegen_backend.supported_crate_types(sess),

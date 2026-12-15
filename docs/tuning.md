@@ -1927,6 +1927,53 @@ python @save @extra @mods --count 10 --first-edit 9191 --module-profile
 python @save @extra @mods --count 10 --first-edit 9195
 ```
 
+### Skipping two syntax walks
+
+An optional lowering experiment avoids searching an item for nested
+owners if no other resolver owner descends from its local definition.
+The indexer still inserts that item. It checks all resolver owners
+against the index and replays the deferred walks whenever one is
+missing. The second switch avoids a search for closure and coroutine
+initializers when the downstream lowering code has no move expressions
+to process. The [implementation](../patches/rustc/leaf.rs) keeps no
+syntax tree between requests.
+
+The [single](results/windows/tuning/walkverify1.jsonl) and
+[three-way](results/windows/tuning/walkverify3.jsonl) verification
+runs replayed 12,238 predicted leaf walks out of 15,873 item visits per
+compiler. They found no missed owners. All 3,266 closure scans reached
+an empty occurrence set. In the three-way run indexing including
+verification took a median 19.22 ms, versus 9.91 ms with
+[pruning](results/windows/tuning/walkreuse3.jsonl). The closure scans
+together took just 0.87 ms in the verification run. Tests include
+nested items in macros, closures and associated items, changed includes,
+explicit move expressions and diagnostics compared with stock rustc.
+
+| Ten worktrees | Median edit s | Total wall s | Job CPU s | Compiler CPU s | Peak private resident GiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [Control](results/windows/tuning/walk-base-a10.jsonl) and [repeat](results/windows/tuning/walk-base-b10.jsonl) | 6.78 | 40.70 | 399.56 | 342.91 | 5.34 |
+| [Both](results/windows/tuning/walk-reuse-a10.jsonl) and [repeat](results/windows/tuning/walk-reuse-b10.jsonl) | 6.60 | 39.88 | 391.09 | 335.45 | 5.37 |
+
+Each row covers six edited waves including two complete saves. The
+enabled index took a median 13.15 ms. Other phases varied too. The
+small difference in whole-build time cannot all be attributed to
+skipping syntax walks. This trial used the smaller compiler build
+without the extra parser experiments. Use `$save` and `$extra` as above.
+
+```powershell
+$walks = '--bitcode','--query-view','--sysroot-view','--recycle-inputs','--walks'
+python tools/build_experiment.py @walks
+python tools/check_experiment.py @walks
+$trial = '--sysroot-view','read','--recycle-inputs'
+python @save @extra @trial --count 1 --rounds 2 --first-edit 9237 --leaf-index verify --move-scan verify
+python @save @extra @trial --count 3 --rounds 2 --first-edit 9240 --leaf-index verify --move-scan verify
+python @save @extra @trial --count 3 --rounds 2 --first-edit 9243 --leaf-index reuse --move-scan reuse
+python @save @extra @trial --count 10 --rounds 3 --first-edit 9246
+python @save @extra @trial --count 10 --rounds 3 --first-edit 9250 --leaf-index reuse --move-scan reuse
+python @save @extra @trial --count 10 --rounds 3 --first-edit 9254 --leaf-index reuse --move-scan reuse
+python @save @extra @trial --count 10 --rounds 3 --first-edit 9258
+```
+
 ### Updating only the changed portions of a checkpoint
 
 On a complete checkpoint the Windows experiment can claim one retired

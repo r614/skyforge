@@ -109,7 +109,7 @@ DEST = ROOT / "target/experiment/release"
 
 
 def patch(stage, env, *, owners=False, candidates=False, expansion=False, parser=False, frontend=False, lazy=False,
-          sysroot_view=False, recycle_inputs=False):
+          sysroot_view=False, recycle_inputs=False, walks=False):
     shutil.copytree(ROOT / "driver/src", stage / "driver/src")
     (stage / "src").mkdir()
     shutil.copyfile(ROOT / "src/protocol.rs", stage / "src/protocol.rs")
@@ -154,6 +154,9 @@ def patch(stage, env, *, owners=False, candidates=False, expansion=False, parser
     if owners:
         patches.append("owner")
         shutil.copyfile(PATCHES / "owner.rs", stage / "rustc_ast_lowering/src/owner.rs")
+    if walks:
+        patches.append("leaf")
+        shutil.copyfile(PATCHES / "leaf.rs", stage / "rustc_ast_lowering/src/leaf.rs")
     def apply(name):
         data = (PATCHES / f"{name}.patch").read_bytes().replace(b"\r\n", b"\n")
         subprocess.run(["git", "-c", "core.autocrlf=false", "apply", "--no-index", "-"],
@@ -217,7 +220,7 @@ def compiler_flags(generate, profile, native, units):
 
 def build(stage, *, bitcode=False, candidates=False, owners=False, expansion=False, parser=False,
           frontend=False, lazy=False, host_generate=None, host_profile=None, host_native=False, host_units=None,
-          query_view=False, sysroot_view=False, recycle_inputs=False):
+          query_view=False, sysroot_view=False, recycle_inputs=False, walks=False):
     if recycle_inputs and not bitcode:
         raise ValueError("--recycle-inputs needs --bitcode")
     env = benchmark.environment(STABLE)
@@ -276,7 +279,12 @@ def build(stage, *, bitcode=False, candidates=False, owners=False, expansion=Fal
                 raise RuntimeError(f"unexpected parser implementation in {name}")
         i = crates.index("rustc_interface")
         crates[i:i] = ["rustc_parse", "rustc_attr_parsing"]
-    if owners:
+    if walks:
+        expr = compiler / "rustc_ast_lowering/src/expr.rs"
+        expected = "6ed2267b8c5ad3c99e2cf5866a885078a25de476f96e75677558c350f1c4d3d0"
+        if hashlib.sha256(expr.read_text("utf-8").encode()).hexdigest() != expected:
+            raise RuntimeError("unexpected move-expression lowering implementation")
+    if owners or walks:
         for name, expected in OWNER_INPUTS.items():
             if hashlib.sha256((compiler / name).read_text("utf-8").encode()).hexdigest() != expected:
                 raise RuntimeError(f"unexpected HIR fingerprint implementation in {name}")
@@ -307,7 +315,7 @@ def build(stage, *, bitcode=False, candidates=False, owners=False, expansion=Fal
         # The compiler crate points straight at library/proc_macro.
         shutil.copytree(compiler.parent / "library/proc_macro/src", stage / "rustc_proc_macro/src")
     patch(stage, env, owners=owners, candidates=candidates, expansion=expansion, parser=parser,
-          frontend=frontend, lazy=lazy, sysroot_view=sysroot_view, recycle_inputs=recycle_inputs)
+          frontend=frontend, lazy=lazy, sysroot_view=sysroot_view, recycle_inputs=recycle_inputs, walks=walks)
     cfg = dict(env, CFG_RELEASE=STABLE, CFG_VERSION=version.splitlines()[0].removeprefix("rustc "),
                CFG_VER_DATE=fields["commit-date"], CFG_VER_HASH=REV, CFG_RELEASE_CHANNEL="stable",
                RUSTC_INSTALL_BINDIR="bin", CFG_DEFAULT_CODEGEN_BACKEND="llvm",
@@ -415,6 +423,7 @@ if __name__ == "__main__":
     parser.add_argument("--candidates", action="store_true",
                         help="compile the isolated late-resolution experiment")
     parser.add_argument("--owners", action="store_true", help="compile the HIR owner fingerprint experiment")
+    parser.add_argument("--walks", action="store_true", help="compile the syntax traversal experiment")
     parser.add_argument("--expansion", action="store_true", help="compile the macro expansion experiment")
     parser.add_argument("--parser", action="store_true", help="also stage the parser (includes --expansion)")
     parser.add_argument("--lazy-cursor", action="store_true", dest="lazy",

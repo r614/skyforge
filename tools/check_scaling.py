@@ -107,6 +107,22 @@ class Scaling(unittest.TestCase):
         with self.assertRaises(ValueError):
             scaling.check_tables(feature, [sample], 1, "control")
 
+    def test_syntax_walk_accounting(self):
+        for name, verified, reused in (
+                ("leaf_index", [37, 20, 20, 0, 20, 1, 12000], [37, 20, 0, 20, 0, 1, 10000]),
+                ("move_scan", [37, 20, 20, 0, 100], [37, 20, 0, 20, 80])):
+            for mode, values in (("verify", verified), ("reuse", reused)):
+                sample = dict(zip(scaling.TABLE_FIELDS[name], values, strict=True))
+                scaling.check_tables(name, [sample], 1, mode)
+                for bad in (values[:1] + [38] + values[2:], values[:3] + [1] + values[4:]):
+                    invalid = dict(zip(scaling.TABLE_FIELDS[name], bad, strict=True))
+                    with self.assertRaises(ValueError):
+                        scaling.check_tables(name, [invalid], 1, mode)
+        replay = dict(zip(scaling.TABLE_FIELDS["leaf_index"], [20, 10, 0, 0, 10, 0, 100], strict=True))
+        scaling.check_tables("leaf_index", [replay], 1, "reuse")
+        with self.assertRaises(ValueError):
+            scaling.check_tables("leaf_index", [dict(replay, leaf_complete=1)], 1, "reuse")
+
     def test_recycled_inputs_require_complete_checkpoints(self):
         feature = "recycle_inputs"
         fields = scaling.TABLE_FIELDS[feature]
