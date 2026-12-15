@@ -368,6 +368,15 @@ control` with `--isolate-cgu one`. Only the session uses this compiler.
 `retained_compiles` counts those that kept one from a previous session.
 The trace records a null placement if the compiler used its usual layout.
 
+The [module experiments](tuning.md#adding-or-removing-a-rust-module) use
+`--cgu-groups` in place of `--isolate-cgu`. Select `record` for rustc's
+ordinary merger or `keep` to preserve a grouping with the same inputs.
+`adapt` adds support for a small number of new or removed modules.
+`caller` tries to put a new module beside its only caller. `focus` can
+isolate one changed module when the input set stays the same. All
+five settings need the experimental compiler. `plans_reused` counts
+accepted placements. Use `--diagnose` separately for object reuse.
+
 For the [parallel lowering experiment](tuning.md#asking-rustc-to-lower-items-in-parallel),
 use `--prefetch-hir --frontend-jobs 4` on the session run. Compare with
 `--object-batch control --frontend-jobs 4` to keep the same experimental

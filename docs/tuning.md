@@ -666,6 +666,25 @@ Run `--count 3 --modes session --cpu-profile --diagnose --edit-pattern module --
 with `--cgu-groups record --first-edit 6980` and then
 `--cgu-groups adapt --first-edit 6990`. Leave the codegen count unset.
 
+### Placing a new helper with its caller
+
+The [caller experiment](results/windows/tuning/module256-caller.jsonl)
+uses rustc's current [usage map](https://github.com/rust-lang/rust/blob/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/compiler/rustc_monomorphize/src/collector.rs#L259-L287).
+It looks for a single direct user of a new module's roots in an
+existing group. Placing the helper there can spare a second group
+that would otherwise have to change. The compiler uses the smallest
+group if there are multiple users, no suitable root or the combined
+size estimate would exceed twice the mean.
+
+With `--cgu-groups caller --first-edit 7070` and the other arguments
+above, all 12 additions found a sole caller. The nine removals also
+preserved the other groups. The compiler kept 252, 250 and 252 native
+objects respectively. Median elapsed time was 6.43 s, compiler CPU
+17.27 s, total job CPU 24.59 s and peak private memory 3.24 GiB.
+This run used a new build of the experimental compiler. Its opening
+command started without the plan in one worktree and with the earlier
+plan in two. The reported medians exclude that command.
+
 ### Revisiting three modules
 
 When the input set is stable, `--cgu-groups focus` looks for a single

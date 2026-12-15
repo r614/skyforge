@@ -25,7 +25,7 @@ from rustc import STABLE
 from session_bench import CARGO, DRIVER, LAUNCHER, Meter, Session
 
 TARGETS = {"cargo": "a", "sccache": "b", "session": "c"}
-NAMED_LAYOUTS = ("adapt", "focus")
+NAMED_LAYOUTS = ("adapt", "focus", "caller")
 GROUP_LAYOUTS = ("record", "keep", *NAMED_LAYOUTS)
 
 
@@ -678,6 +678,11 @@ def check_compiler_observations(row, count):
 def group_counters(out):
     layout = measurement(out, "group_inputs", "group_count", "plan_reused", "plan_bytes")
     changes = measurement(out, "added_inputs", "removed_inputs", "focused_module")
+    colocated = measurement(out, "colocated_inputs")
+    if colocated:
+        if changes is None:
+            raise ValueError("colocation without module changes")
+        changes.update(colocated)
     if changes:
         if layout is None:
             raise ValueError("changes without a codegen layout")
@@ -703,9 +708,11 @@ def check_layouts(layouts, count, mode):
             raise ValueError("incomplete layout changes")
         if named:
             added, removed, focused = (sample[field] for field in fields)
+            colocated = sample.get("colocated_inputs", 0)
             if (min(added, removed) < 0 or added + removed > 16 or focused not in (0, 1)
                     or not groups < inputs - added + removed <= 8192
                     or (focused and (mode != "focus" or added or removed))
+                    or not 0 <= colocated <= added or (colocated and mode != "caller")
                     or ((added or removed or focused) and not sample["plan_reused"])):
                 raise ValueError("inconsistent layout changes")
 
@@ -804,6 +811,7 @@ def summaries(path):
                     if info["session_options"]["SKYFORGE_CGU_GROUPS"] in NAMED_LAYOUTS:
                         for field in ("added_inputs", "removed_inputs", "focused_module"):
                             stats[field] = sum(c[field] for c in layouts)
+                        stats["colocated_inputs"] = sum(c.get("colocated_inputs", 0) for c in layouts)
                 probes = [compiler_cpu(r) for r in group]
                 if all(probes):
                     for start, end in zip(CPU_MARKS, CPU_MARKS[1:]):

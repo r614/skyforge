@@ -66,7 +66,7 @@ diff --git a/rustc_monomorphize/src/partitioning.rs b/rustc_monomorphize/src/par
      // then at least one of the biggest N will have to grow. codegen_units[N-1]
      // is the smallest of those, and so has the most room to grow.
      let max_codegen_units = cx.tcx.sess.codegen_units().as_usize();
-+    let plan = groups::prepare(cx.tcx, codegen_units, &mut cgu_contents, max_codegen_units);
++    let plan = groups::prepare(cx, codegen_units, &mut cgu_contents, max_codegen_units);
      while codegen_units.len() > max_codegen_units {
          // Sort small CGUs to the back.
          codegen_units.sort_by_key(|cgu| cmp::Reverse(cgu.size_estimate()));

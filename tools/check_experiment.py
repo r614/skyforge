@@ -499,7 +499,7 @@ def group_test(root):
     count = 92
 
     def compile(value, *, heavy=False, renamed=False, mode="keep", reused=False, fail=False,
-                helper=None, extra=0, delta=(0, 0, 0), drop_first=False):
+                helper=None, extra=0, delta=(0, 0, 0), drop_first=False, direct=0, colocated=0):
         names = [f"m{i}" for i in range(count + extra)]
         if drop_first:
             names.pop(0)
@@ -517,18 +517,22 @@ def group_test(root):
             code += "#[inline(never)] pub fn f() -> u32 {"
             code += "let copy = std::hint::black_box(super::copy::<u32> as fn(u32) -> u32);"
             code += f"let x = copy(0x{(i or value):04x}u32);"
+            if i < direct:
+                code += f"let x = x + super::{names[-1]}::f();"
             if i < callers:
                 arg = "std::hint::black_box(5u32)" if helper == "abi" else ""
                 code += f"let x = x + super::m0::helper({arg});"
             if not i:
                 code += "let x = x + super::copy(1);" * steps
             code += "x }}\n"
-        code += "#[test] fn actual() { let result = " + "+".join(name + "::f()" for name in names)
+        tested = names[:-1] if direct else names
+        code += "#[test] fn actual() { let result = " + "+".join(name + "::f()" for name in tested)
         code += '; assert_eq!(result.to_string(), std::env::var("VALUE").unwrap()); }'
         if fail:
             code += 'const BROKEN: u32 = "rejected";'
         src.write_bytes(code.encode())
-        expected = value + sum(range(len(names))) + steps + callers * (5 if helper == "abi" else 3)
+        expected = value + sum(range(len(tested))) + steps + callers * (5 if helper == "abi" else 3)
+        expected += direct * (len(names) - 1)
         env = dict(base, SKYFORGE_CGU_GROUPS=mode, VALUE=str(expected))
         cmd = ["rustc" if mode == "stock" else driver, src, "--test", "--edition=2021", "-O",
                "-C", "codegen-units=8", "-C", f"incremental={inc}", "--out-dir", root]
@@ -542,7 +546,7 @@ def group_test(root):
         subprocess.run([root / "groups.exe"], cwd=root, env=env, check=True, stdout=subprocess.PIPE)
         folder, = (p for p in inc.glob("*/s-*") if p.is_dir() and not p.name.endswith("-working"))
         objects = {p.name: hashlib.sha256(p.read_bytes()).digest() for p in folder.glob("*.o")}
-        named = mode in ("adapt", "focus")
+        named = mode in ("adapt", "focus", "caller")
         path = folder / ("skyforge-groups-v2.bin" if named else "skyforge-groups-v1.bin")
         metrics = group_counters(result.stderr)
         if len(objects) != 8:
@@ -554,6 +558,7 @@ def group_test(root):
             check_layouts([metrics], 1, mode)
             if (not metrics or metrics["group_inputs"] < len(names) or metrics["group_count"] != 8
                     or metrics["plan_reused"] != int(reused) or path.stat().st_size != metrics["plan_bytes"]
+                    or metrics.get("colocated_inputs", 0) != colocated
                     or (named and tuple(metrics[k] for k in ("added_inputs", "removed_inputs", "focused_module")) != delta)):
                 raise RuntimeError(f"unexpected grouping counters for value={value}: {metrics}")
         return objects, path
@@ -636,7 +641,10 @@ def group_test(root):
     if len(reduced.keys() & focused.keys()) != 6:
         raise RuntimeError("removing the singleton should only change it and one donor group")
     compile(42, mode="adapt", reused=True, delta=(1, 0, 0))
-    compile(43, mode="stock")
+    compile(43, mode="caller", extra=1, direct=1, colocated=1, reused=True, delta=(1, 0, 0))
+    compile(44, mode="caller", reused=True, delta=(0, 1, 0))
+    compile(45, mode="caller", extra=1, direct=2, reused=True, delta=(1, 0, 0))
+    compile(46, mode="stock")
     print("Verified group retention across MIR changes, input changes, corrupt layouts and stock rustc")
 
 

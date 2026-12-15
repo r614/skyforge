@@ -30,6 +30,7 @@ struct Changes {
     added: usize,
     removed: usize,
     focused: bool,
+    colocated: usize,
 }
 
 fn byte_len(inputs: usize, groups: usize, named: bool) -> usize {
@@ -39,11 +40,12 @@ fn byte_len(inputs: usize, groups: usize, named: bool) -> usize {
 // Check the entire partition before mutating any compiler state. Every
 // input must occur exactly once. The proposed group names must reproduce
 // rustc's own previous work-product names, including all unmerged units.
-fn read(
-    tcx: TyCtxt<'_>,
-    units: &[CodegenUnit<'_>],
+fn read<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    units: &[CodegenUnit<'tcx>],
     cap: usize,
     named: bool,
+    callers: Option<&UsageMap<'tcx>>,
 ) -> Option<(Vec<Vec<u16>>, Changes)> {
     let old = tcx.incr_comp_session?.old_session_directory.as_ref()?;
     let products = tcx.dep_graph.previous_work_products();
@@ -135,7 +137,7 @@ fn read(
     }
     let mut changes = Changes::default();
     if named && previous != current {
-        changes = align(&mut layout, units, &previous, &current)?;
+        changes = align(&mut layout, units, &previous, &current, callers)?;
     }
     Some((layout, changes))
 }
@@ -149,11 +151,12 @@ fn valid_name(name: &str) -> bool {
 
 /// Translate old positions to today's units only after reproducing all
 /// prior work-product names. Never turn strings from disk into symbols.
-fn align(
+fn align<'tcx>(
     groups: &mut [Vec<u16>],
-    units: &[CodegenUnit<'_>],
+    units: &[CodegenUnit<'tcx>],
     previous: &[&str],
     current: &[&str],
+    callers: Option<&UsageMap<'tcx>>,
 ) -> Option<Changes> {
     let mut added = Vec::new();
     let mut next = vec![None; previous.len()];
@@ -169,10 +172,10 @@ fn align(
     if added.len() + removed > 16 || removed == previous.len() {
         return None;
     }
-    let changes = Changes {
+    let mut changes = Changes {
         added: added.len(),
         removed,
-        focused: false,
+        ..Changes::default()
     };
     for group in groups.iter_mut() {
         group.retain_mut(|i| {
@@ -206,9 +209,55 @@ fn align(
         }
     }
     for id in added {
-        groups.iter_mut().min_by_key(|g| size(g))?.push(id);
+        let parent = callers.and_then(|users| caller_group(id, groups, units, users));
+        if let Some(parent) = parent {
+            groups[parent].push(id);
+            changes.colocated += 1;
+        } else {
+            groups.iter_mut().min_by_key(|g| size(g))?.push(id);
+        }
     }
     Some(changes)
+}
+
+// A newly extracted helper can share the group of its sole direct user.
+// Avoid perturbing another module just because its group happens to be
+// small. Ambiguous, recursive and inlined callers use ordinary placement.
+fn caller_group<'tcx>(
+    id: u16,
+    groups: &[Vec<u16>],
+    units: &[CodegenUnit<'tcx>],
+    users: &UsageMap<'tcx>,
+) -> Option<usize> {
+    let new = &units[id as usize];
+    let mut caller = None;
+    for (&item, data) in new.items() {
+        if data.inlined {
+            continue;
+        }
+        for &user in users.get_user_items(item) {
+            if caller.is_some_and(|old| old != user) {
+                return None;
+            }
+            caller = Some(user);
+        }
+    }
+    let caller = caller?;
+    let parent = groups.iter().position(|group| {
+        group.iter().any(|&i| {
+            units[i as usize]
+                .items()
+                .get(&caller)
+                .is_some_and(|d| !d.inlined)
+        })
+    })?;
+    let combined = new.size_estimate()
+        + groups[parent]
+            .iter()
+            .map(|&i| units[i as usize].size_estimate())
+            .sum::<usize>();
+    let total = units.iter().map(|u| u.size_estimate()).sum::<usize>();
+    (combined <= 2 * total.div_ceil(groups.len())).then_some(parent)
 }
 
 // On a local edit, separate a single changed source module from a
@@ -273,16 +322,16 @@ fn focus(tcx: TyCtxt<'_>, units: &[CodegenUnit<'_>], groups: &mut [Vec<u16>]) ->
 }
 
 pub(super) fn prepare<'tcx>(
-    tcx: TyCtxt<'tcx>,
+    cx: &PartitioningCx<'_, 'tcx>,
     units: &mut Vec<CodegenUnit<'tcx>>,
     contents: &mut UnordMap<Symbol, Vec<Symbol>>,
     cap: usize,
 ) -> Option<Plan> {
-    let (keep, named, single) = match env::var("SKYFORGE_CGU_GROUPS").as_deref() {
-        Ok("keep") => (true, false, false),
-        Ok("record") => (false, false, false),
-        Ok("adapt") => (true, true, false),
-        Ok("focus") => (true, true, true),
+    let tcx = cx.tcx;
+    let mode = env::var("SKYFORGE_CGU_GROUPS").ok()?;
+    let named = match mode.as_str() {
+        "keep" | "record" => false,
+        "adapt" | "focus" | "caller" => true,
         _ => return None,
     };
     if cap < 2
@@ -317,13 +366,14 @@ pub(super) fn prepare<'tcx>(
         reused: false,
         changes: Changes::default(),
     };
-    if !keep {
+    if mode == "record" {
         return Some(plan);
     }
-    let Some((mut layout, mut changes)) = read(tcx, units, cap, named) else {
+    let callers = (mode == "caller").then_some(cx.usage_map);
+    let Some((mut layout, mut changes)) = read(tcx, units, cap, named, callers) else {
         return Some(plan);
     };
-    if single && changes.added == 0 && changes.removed == 0 {
+    if mode == "focus" && changes.added == 0 && changes.removed == 0 {
         changes.focused = focus(tcx, units, &mut layout);
     }
 
@@ -400,6 +450,12 @@ impl Plan {
                     self.changes.removed,
                     u8::from(self.changes.focused)
                 );
+                if self.changes.colocated > 0 {
+                    eprintln!(
+                        "skyforge: measurements colocated_inputs={}",
+                        self.changes.colocated
+                    );
+                }
             }
         }
     }

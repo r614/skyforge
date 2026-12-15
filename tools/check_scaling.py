@@ -106,6 +106,12 @@ class Scaling(unittest.TestCase):
         sample = scaling.group_counters(line)
         self.assertEqual(sample["added_inputs"], 1)
         scaling.check_layouts([sample], 1, "adapt")
+        aligned = scaling.group_counters(line + "\nskyforge: measurements colocated_inputs=1")
+        scaling.check_layouts([aligned], 1, "caller")
+        with self.assertRaises(ValueError):
+            scaling.check_layouts([aligned], 1, "adapt")
+        with self.assertRaises(ValueError):
+            scaling.check_layouts([{**aligned, "colocated_inputs": 2}], 1, "caller")
         focused = {**sample, "added_inputs": 0, "focused_module": 1}
         scaling.check_layouts([focused], 1, "focus")
         for mode, bad in (("adapt", focused), ("keep", sample), ("adapt", {**sample, "plan_reused": 0}),
