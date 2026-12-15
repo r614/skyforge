@@ -342,7 +342,7 @@ requires both eligible input and matching keys. The key comparison
 and the object identity check run independently. The probe only reads
 the compiler's files and publishes counts.
 
-For a deeper local trace add `--self-profile`. This writes rustc profile data under each checkout's `target/skyforge-profile`. Inspect it with [measureme's summarize tool](https://github.com/rust-lang/measureme/tree/12.0.1/summarize). Profiles can include paths and compiler arguments. Keep them local.
+For a deeper local trace add `--self-profile` to a session run with `--diagnose`. This writes rustc profile data under each checkout's `target/skyforge-profile`. The runner disables the separate pass timer for this trace because its memory probes add overhead to individual profile events. Use `--self-profile both` to reproduce the original instrumentation. Inspect the data with [measureme's summarize tool](https://github.com/rust-lang/measureme/tree/12.0.1/summarize). Profiles can include paths and compiler arguments. Keep them local.
 
 The driver can report user and kernel CPU at the start of compilation, after expansion, analysis, codegen submission and joining, before linking, and at compiler return. The summary reports differences between successive markers, summed over all worktrees per wave. These intervals include concurrent backend work. External linker CPU is separate. Use `--timeline --cpu-profile` for a 250 ms sequence of job and machine counters. See the [tuning report](tuning.md) for the experiments and limitations.
 

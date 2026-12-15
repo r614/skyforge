@@ -542,8 +542,12 @@ def run(args):
     elif args.diagnose and info["project"] != "cargo":
         raise ValueError("object identity probes require the Cargo fixture")
     if args.self_profile:
-        if not args.diagnose:
-            raise ValueError("--self-profile requires --diagnose")
+        if not args.diagnose or "session" not in args.modes:
+            raise ValueError("--self-profile requires --diagnose and session mode")
+        # The pass reporter samples RSS for scopes as small as an individual
+        # AST owner. That reporting cost is visible inside the profile.
+        if args.self_profile != "both":
+            options.pop("SKYFORGE_TIME_PASSES")
         options["SKYFORGE_SELF_PROFILE"] = "target/skyforge-profile"
     for key in ("jobs", "link_jobs", "frontend_jobs", "backend_jobs", "lld_jobs"):
         value = getattr(args, key)
@@ -814,7 +818,8 @@ def main():
     measure.add_argument("--timeline", action="store_true",
                          help="record Job and system counters every 250 ms for diagnosing stalls")
     measure.add_argument("--diagnose", action="store_true", help="separate instrumented rustc study")
-    measure.add_argument("--self-profile", action="store_true", help="also save rustc measureme traces")
+    measure.add_argument("--self-profile", nargs="?", const="alone", choices=("alone", "both"),
+                         help="save measureme traces, optionally also collect time-passes events")
     measure.add_argument("--jobs", type=int, help="Skyforge compiler admission budget only")
     measure.add_argument("--link-jobs", type=int)
     measure.add_argument("--frontend-jobs", type=int)

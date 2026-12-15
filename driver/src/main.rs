@@ -134,10 +134,10 @@ impl Callbacks for Driver {
                 config.opts.unstable_opts.time_passes = true;
                 config.opts.unstable_opts.time_passes_format =
                     rustc_data_structures::profiling::TimePassesFormat::Json;
-                if let Some(path) = env::var_os("SKYFORGE_SELF_PROFILE") {
-                    config.opts.unstable_opts.self_profile =
-                        rustc_session::config::SwitchWithOptPath::Enabled(Some(path.into()));
-                }
+            }
+            if let Some(path) = env::var_os("SKYFORGE_SELF_PROFILE") {
+                config.opts.unstable_opts.self_profile =
+                    rustc_session::config::SwitchWithOptPath::Enabled(Some(path.into()));
             }
             if let Some(count) = job_cap("SKYFORGE_FRONTEND_JOBS", config) {
                 config.opts.jobs.frontend =
