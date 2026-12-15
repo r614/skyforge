@@ -807,6 +807,58 @@ The report includes a cumulative comparison. Choose how many edited
 waves to count after the first command to see when the session recovers
 its opening cost. Unchanged builds and test execution are excluded.
 
+### Retained objects and stable linker filenames
+
+Starting with the installation above, build the isolated Windows
+experiment once. It checks the pinned compiler sources and adds
+the [pre-LTO input hook](tuning.md#using-the-original-thinlto-bitcode)
+to the experiment only. The regular installed compiler stays unchanged.
+
+```powershell
+python tools/build_experiment.py --bitcode
+if ($LASTEXITCODE) { throw 'Experiment build failed' }
+python tools/check_experiment.py --bitcode
+if ($LASTEXITCODE) { throw 'Experiment checks failed' }
+```
+
+Both presets keep Cargo and sccache unrestricted and run the same
+release profile in all three arms. Only Skyforge uses the experimental
+driver, read-only dependency metadata, compact syntax indices, early
+graph release, incremental MSVC links and a six-edit checkpoint interval.
+The compiler can borrow bitcode from its last checkpoint on deferred
+waves. Every command still verifies inputs, compiles and links as needed.
+
+* `--study retained` changes one existing function. Unchanged objects
+  can reach LINK through a bounded directory of content-named hardlinks.
+* `--study slots` adds or removes a helper module. It combines a validated
+  layout with [per-session filenames](tuning.md#keeping-a-linker-filename-when-the-object-changes).
+  For best results, put the temporary directory and build outputs
+  on the same local NTFS volume.
+
+On a new machine, run either command with a new `--root` and omit
+`--prepared` to include setup. For an already primed root, use an
+unused edit range. The commands below time six changes per worktree
+so that every Skyforge target has an opportunity to save a complete
+checkpoint. Fewer rounds are useful for debugging and can miss this
+cost entirely.
+
+```powershell
+$runner = 'tools/bench_warm.py','cargo','--root','target/sf-scale','--prepared',
+          '--batch','2','--rounds','6','--widths','3','5','10','--timeline'
+python @runner --study retained --first-edit 8400
+if ($LASTEXITCODE) { throw 'Function comparison failed' }
+python @runner --study slots --first-edit 8450
+```
+
+If space is tight or sccache is unavailable, add `--control cargo`
+to run only Cargo and Skyforge. Use `--control sccache` for just
+sccache and Skyforge. The runner only primes and measures the selected
+targets, appends the control name to the results directory and labels
+the report with that control. Supply the same option when using
+`tools/render_scaling.py` separately. By default both tools require
+all three modes. Reports reject mixed control sets and mismatched
+compiler settings.
+
 ### Repeating the compiler experiments
 
 On x64 Windows MSVC, first build the isolated driver after session setup.

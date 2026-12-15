@@ -741,16 +741,19 @@ with subprocess.Popen([sys.executable, "-c", "data=bytearray(8388608);print(1,fl
                 render_scaling.render([control, path], collection=True)
 
     def test_canonical_study_commands(self):
-        cases = ("local", "checkpoint", "module", "mixed", "pool", "delta", "feedback", "function64", "feedback64")
-        for study, digest in [(name, False) for name in cases] + [("checkpoint", True)]:
-            with self.subTest(study=study, digest=digest), tempfile.TemporaryDirectory() as tmp:
+        cases = ("local", "checkpoint", "module", "mixed", "pool", "delta", "feedback", "function64",
+                 "feedback64", "retained", "slots")
+        examples = [(name, False, None) for name in cases] + [
+            ("checkpoint", True, None), ("slots", False, "cargo"), ("retained", False, "sccache")]
+        for study, digest, control in examples:
+            with self.subTest(study=study, digest=digest, control=control), tempfile.TemporaryDirectory() as tmp:
                 args = SimpleNamespace(study=study, project="cargo", root=Path(tmp), batch=1,
                                        widths=[3, 5], rounds=6, first_edit=100, prepared=False,
-                                       incremental_link=digest, timeline=True, worktrees_root=None)
+                                       incremental_link=digest, timeline=True, worktrees_root=None, control=control)
                 with (patch.object(bench_warm, "sys", SimpleNamespace(platform="win32", executable="python",
                                                                      stderr=StringIO())),
                       patch.dict("sys.modules", {"psutil": object()}),
-                      patch("bench_warm.shutil.which", return_value="sccache"),
+                      patch("bench_warm.shutil.which", return_value=None if control == "cargo" else "sccache"),
                       patch("bench_warm.subprocess.run") as run, patch("bench_warm.render", return_value="ok"),
                       patch("scaling.summaries", return_value=()), patch("scaling.launcher"),
                       patch.object(Path, "is_file", return_value=True)):
@@ -758,35 +761,52 @@ with subprocess.Popen([sys.executable, "-c", "data=bytearray(8388608);print(1,fl
                 steps = [call.args[0][3:] for call in run.call_args_list]
                 prime = [s for s in steps if s[0] == "prime"]
                 timed = [s for s in steps if s[0] == "run"]
-                pool = study in ("pool", "delta")
+                pool = study in ("pool", "delta", "slots")
+                leased = study in ("retained", "slots")
+                if control:
+                    for s in [*timed, steps[-1]]:
+                        self.assertEqual(s[s.index("--modes") + 1:][:2], [control, "session"])
+                    self.assertNotIn("sccache" if control == "cargo" else "cargo",
+                                     [word for step in prime for word in step])
                 self.assertEqual(len(prime), 4 if pool else 1 if study == "local" else 2)
                 if pool:
                     controls, donor, peers, again = prime
-                    self.assertEqual(controls[controls.index("--modes") + 1:][:2], ["cargo", "sccache"])
+                    self.assertEqual(controls[controls.index("--modes") + 1:][:2],
+                                     [control, "--root"] if control else ["cargo", "sccache"])
                     self.assertEqual(donor[donor.index("--count") + 1], "1")
                     self.assertEqual(donor[donor.index("--modes") + 1], "session")
                     self.assertEqual(peers[peers.index("--count") + 1], "3")
                     self.assertEqual(peers[peers.index("--modes") + 1], "session")
                     self.assertEqual(peers[peers.index("--start") + 1], "1")
                     self.assertEqual(again[again.index("--count") + 1], "5")
-                    self.assertNotIn("--modes", again)
+                    self.assertEqual("--modes" in again, bool(control))
                     self.assertNotIn("--start", again)
                 self.assertEqual([s[s.index("--first-edit") + 1] for s in timed], ["100", "107"])
                 for s in prime + timed:
                     self.assertEqual("--codegen-units" in s, study in ("function64", "feedback64"))
                     self.assertEqual("--timeline" in s, s[0] == "run")
                     donor = pool and s[0] == "prime" and s[s.index("--count") + 1] == "1"
-                    self.assertEqual("--stage-objects" in s, (study == "delta" or digest) and s[0] == "run")
+                    self.assertEqual("--stage-objects" in s, (study == "delta" or digest or leased) and s[0] == "run")
                     if "--stage-objects" in s:
-                        self.assertEqual(s[s.index("--stage-objects") + 1], "digest" if digest else "delta")
-                    self.assertEqual("--incremental-link" in s, digest or (study == "delta" and s != prime[0]))
+                        stage = {"slots": "journal", "delta": "delta"}.get(study, "digest")
+                        self.assertEqual(s[s.index("--stage-objects") + 1], stage)
+                    self.assertEqual("--incremental-link" in s,
+                                     digest or study == "retained" or (study in ("delta", "slots") and s != prime[0]))
                     self.assertEqual("--cgu-groups" in s,
-                                     donor or (s[0] == "run" and study not in ("local", "checkpoint", "function64")))
-                    self.assertEqual("--graph-writes" in s, study == "checkpoint" and s[0] == "run")
-                    self.assertEqual("--object-batch" in s, study == "checkpoint" and s[0] == "run")
+                                     donor or (s[0] == "run" and study not in ("local", "checkpoint", "function64", "retained")))
+                    checkpoint = (study == "checkpoint" or leased) and s[0] == "run"
+                    self.assertEqual("--graph-writes" in s, checkpoint)
+                    self.assertEqual("--object-batch" in s, checkpoint)
+                    for flag in ("--borrow-bitcode", "--checkpoint-interval", "--phase-profile", "--metadata-view",
+                                 "--compact-resolver", "--release-graph"):
+                        self.assertEqual(flag in s, leased and s[0] == "run")
+                    if "--borrow-bitcode" in s:
+                        self.assertEqual(s[s.index("--checkpoint-interval") + 1], "6")
+                        self.assertEqual(s[s.index("--metadata-view") + 1], "read")
                     if "--graph-writes" in s:
                         self.assertEqual(s[s.index("--graph-writes") + 1], "checkpoint")
-                        self.assertEqual(s[s.index("--object-batch") + 1], "fused" if digest else "overlap")
+                        batch = {"slots": "slots", "retained": "retain"}.get(study, "fused" if digest else "overlap")
+                        self.assertEqual(s[s.index("--object-batch") + 1], batch)
                     if "--cgu-groups" in s:
                         self.assertEqual(s[s.index("--cgu-groups") + 1], "pool" if pool else "feedback")
                     self.assertEqual("--edit-pattern" in s, s[0] == "run" and (pool or study in ("module", "mixed")))

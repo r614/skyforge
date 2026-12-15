@@ -222,7 +222,8 @@ def storage(args):
     if not 1 <= args.count <= len(trees):
         raise ValueError("choose a measured worktree count")
     trees = trees[:args.count]
-    for mode, name in TARGETS.items():
+    for mode in args.modes:
+        name = TARGETS[mode]
         outputs = [tree / "target" / name for tree in trees]
         if not all(p.is_dir() for p in outputs):
             raise ValueError(f"missing targets for {mode}")
@@ -1286,6 +1287,7 @@ def main():
     warm.add_argument("--count", type=int, default=10)
     warm.add_argument("--batch", type=int, default=2)
     sizes = commands.add_parser("storage")
+    sizes.add_argument("--modes", nargs="+", choices=TARGETS, default=list(TARGETS))
     sizes.add_argument("--root", type=Path, required=True)
     sizes.add_argument("--count", type=int, default=10)
     measure = commands.add_parser("run")

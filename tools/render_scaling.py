@@ -66,10 +66,8 @@ def process_windows(row, count):
     return [sorted(compilers), sorted(linkers)]
 
 
-def compact(path):
-    summary = list(scaling.summaries(path))
-    with path.open(encoding="utf-8-sig") as stream:
-        info, *rows = map(json.loads, stream)
+def comparison_settings(info, path):
+    """Match a whole benchmark configuration before assigning a display label."""
     options = info.get("session_options", {}).copy()
     incremental = options.pop("SKYFORGE_MSVC_INCREMENTAL", None)
     pattern = info.get("edit_pattern", "single")
@@ -78,10 +76,26 @@ def compact(path):
     checkpoint = {"SKYFORGE_GRAPH_WRITES": "checkpoint", "SKYFORGE_BATCH_CGU": "overlap"}
     if incremental:
         checkpoint.update(SKYFORGE_BATCH_CGU="fused", SKYFORGE_OBJECT_STAGE="digest")
+    # Keep these exact. Other checkpoint intervals, diagnostics or compiler
+    # limits would change the measurements under the same report label.
+    shared = dict(SKYFORGE_GRAPH_WRITES="checkpoint", SKYFORGE_CHECKPOINT_INTERVAL="6",
+                  SKYFORGE_BORROW_BITCODE="1", SKYFORGE_PHASE_PROFILE="1",
+                  SKYFORGE_RELEASE_GRAPH="early", SKYFORGE_COMPACT_RESOLVER="1",
+                  SKYFORGE_METADATA_VIEW="read")
+    retained = dict(shared, SKYFORGE_OBJECT_STAGE="digest", SKYFORGE_BATCH_CGU="retain")
+    slots = dict(shared, SKYFORGE_OBJECT_STAGE="journal", SKYFORGE_BATCH_CGU="slots",
+                 SKYFORGE_CGU_GROUPS="pool")
     if pattern == "single" and units is None and not options:
         study = "local"
     elif info["project"] == "cargo" and pattern == "single" and units is None and options == checkpoint:
         study = "checkpoint"
+    elif (info["project"] == "cargo" and pattern == "single" and units is None
+          and incremental == "force" and options == retained):
+        study = "retained"
+    elif (info["project"] == "cargo" and pattern == "module" and units is None
+          and incremental == "force" and options == slots):
+        study = "slots"
+        feedback = True
     elif (info["project"] == "cargo" and pattern == "module" and units is None
           and incremental == "force"
           and options == {"SKYFORGE_CGU_GROUPS": "pool", "SKYFORGE_OBJECT_STAGE": "delta"}):
@@ -101,16 +115,31 @@ def compact(path):
         study = "function64"
     else:
         raise ValueError(f"unknown comparison settings in {path}")
-    if (set(info["modes"]) != set(scaling.TARGETS)
-            or incremental not in (None, "force")
-            or info.get("diagnostics") or info.get("host_opt_level") is not None
-            or info.get("lto_off")):
-        raise ValueError(f"expected three matched modes in {path}")
+    if (incremental not in (None, "force") or info.get("diagnostics")
+            or info.get("host_opt_level") is not None or info.get("lto_off")):
+        raise ValueError(f"unsupported compiler settings in {path}")
+    return study, feedback, incremental
+
+
+def compact(path, *, control=None):
+    if control not in (None, "cargo", "sccache"):
+        raise ValueError("choose cargo or sccache for a paired report")
+    expected = set(scaling.TARGETS) if control is None else {control, "session"}
+    summary = list(scaling.summaries(path))
+    with path.open(encoding="utf-8-sig") as stream:
+        info, *rows = map(json.loads, stream)
+    if set(info["modes"]) != expected:
+        modes = "three matched modes" if control is None else f"only {control} and session"
+        raise ValueError(f"expected {modes} in {path}")
+    if "sccache" in expected and not info.get("sccache"):
+        raise ValueError(f"missing sccache version in {path}")
+    study, feedback, incremental = comparison_settings(info, path)
     if not info.get("cpu_profile") or "memory_bytes" not in info:
         raise ValueError(f"record {path} on Windows with --cpu-profile")
     config = {k: info[k] for k in ("project", "revision", "lock_sha256", "command", "rustc",
-                                   "cargo", "sccache", "platform", "logical_cpus", "memory_bytes",
+                                   "cargo", "platform", "logical_cpus", "memory_bytes",
                                    "profile", "rounds", "psutil")}
+    config["sccache"] = info["sccache"] if "sccache" in expected else None
     config["tests"] = next(r["tests_sha256"] for r in rows if r["full"])
     config["study"] = study
     config["feedback"] = feedback
@@ -152,13 +181,13 @@ def comparison(data):
                 cache=config["sccache"])
 
 
-def render(paths, *, collection=False):
+def render(paths, *, collection=False, control=None):
     # Different edit sequences have different Cargo baselines. Never
     # combine samples across studies, even in a multi-study report.
     studies = {}
     common = None
     for path in paths:
-        item = compact(path)
+        item = compact(path, control=control)
         config = item[0]
         key = {k: v for k, v in config.items() if k not in ("study", "rounds", "feedback")}
         if common is not None and common != key:
@@ -168,7 +197,7 @@ def render(paths, *, collection=False):
     if not studies or (len(studies) != 1 and not collection):
         raise ValueError("expected a single study unless --collection is selected")
     result = [comparison(sorted(studies[study], key=lambda pair: pair[1][0]["agents"]))
-              for study in ("local", "checkpoint", "module", "pool", "delta", "mixed", "feedback",
+              for study in ("local", "checkpoint", "retained", "module", "pool", "delta", "slots", "mixed", "feedback",
                             "function64", "feedback64")
               if study in studies]
     return PAGE.replace("__DATA__", json.dumps(result, separators=(",", ":")).replace("<", "\\u003c"))
@@ -236,8 +265,7 @@ font-size:12px;gap:4px}button,select{padding:8px 7px;font-size:12px}#cases{gap:4
 <summary>Compare wall time, CPU and memory across workloads</summary>
 <div class="choices">
 <label>Worktrees <select id="compareWidth"></select></label>
-<label>Compare Skyforge with <select id="compareBase"><option value="cargo">Cargo</option>
-<option value="sccache">sccache</option></select></label>
+<label>Compare Skyforge with <select id="compareBase"></select></label>
 <label><input type="checkbox" id="withEntry"> Include opening build</label></div>
 <small id="compareHelp"></small>
 <div class="scroll"><table aria-describedby="compareHelp"><thead><tr>
@@ -250,7 +278,7 @@ MSVC incremental links are for development. The 64-unit studies change code gene
 <label id="studyLabel">Edit pattern <select id="study"></select></label>
 <label id="linkageLabel">Comparison <select id="linkage"></select></label></div>
 <p id="description"></p><code id="command"></code>
-<p id="warning" hidden>Development only. Skyforge uses incremental MSVC linking without dead-code removal or identical-code folding. This produces larger executables. Each comparison has its own Cargo and sccache measurements.</p>
+<p id="warning" hidden>Development only. Skyforge uses incremental MSVC linking without dead-code removal or identical-code folding. This produces larger executables. Each comparison has its own control measurements.</p>
 <nav><div id="cases" role="group" aria-label="Build scenario"></div>
 <label>Measure <select id="metric"></select></label></nav>
 <section aria-live="polite"><div class="heading"><h2 id="title"></h2><small id="legend"></small></div>
@@ -259,8 +287,7 @@ MSVC incremental links are for development. The 64-unit studies change code gene
 <div class="heading"><h2>Including the opening build</h2>
 <label>Subsequent edits <select id="repeats"></select></label></div>
 <p id="sumLabel"></p>
-<div class="scroll"><table id="total"><thead><tr><th>Worktrees</th>
-<th>Cargo</th><th>sccache</th><th>Skyforge</th><th>Cargo / Skyforge</th></tr></thead><tbody></tbody></table></div>
+<div class="scroll"><table id="total"><thead><tr id="totalColumns"><th>Worktrees</th></tr></thead><tbody></tbody></table></div>
 <p><small>Totals start with the first command on prepared targets. They exclude unchanged builds and time spent running tests.</small></p>
 </section>
 <section id="processes" hidden>
@@ -268,7 +295,7 @@ MSVC incremental links are for development. The 64-unit studies change code gene
 <div><label>Worktrees <select id="width"></select></label> <label id="waveLabel">Wave <select id="wave"></select></label></div></div>
 <p>Each line shows one process from creation to exit. A compiler can wait for its linker. The lines include waiting time and overlap. Compiler probes are excluded from the tracks and included in the job totals.</p>
 <div id="tracks"></div>
-<small>All three use the same scale in seconds. Process offsets start just before dispatch. Each mode ran separately.</small>
+<small>All modes use the same scale in seconds. Process offsets start just before dispatch. Each mode ran separately.</small>
 <div class="scroll"><table id="usage"><thead><tr><th>Mode</th><th>Wall, s</th><th>Job CPU, s</th>
 <th>Avg. CPUs</th><th>rustc CPU, s</th><th>Link CPU, s</th><th>Peak private, GiB</th>
 <th>Peak working set, GiB</th><th>Longest gap, ms</th><th>Whole job peak, GiB</th></tr></thead><tbody></tbody></table></div>
@@ -288,7 +315,7 @@ Windows tracks job memory through the last timed sample, including opening, unch
 </div>
 <div class="budget" id="budget" aria-live="polite">
 <div class="heading"><h2>CPU budget for this wave</h2>
-<label>Target speedup over Cargo <select id="goal"><option value="2">2×</option><option value="5">5×</option><option value="10" selected>10×</option></select></label></div>
+<label>Target speedup over <span id="goalBase"></span> <select id="goal"><option value="2">2×</option><option value="5">5×</option><option value="10" selected>10×</option></select></label></div>
 <p id="deadline"></p><div id="costs"></div><p id="constraint"></p>
 <small>The budget assumes every logical CPU can work for the entire target time. Dependencies and serial work can make that impossible. Compiler CPU is included in job CPU.</small>
 </div>
@@ -311,16 +338,32 @@ const formats={
  cargo_cpu_s:["Cargo CPU time","s","CPU of observed Cargo processes, including prepared sessions."],
  peak_private_gib:["Peak private memory","GiB","Each wave uses the highest sampled sum of private memory across live child processes."],
  peak_working_set_gib:["Peak working set","GiB","Summed working sets can count shared mappings more than once. Samples can miss brief peaks."],
+ peak_private_ws_gib:["Peak private working set","GiB","Highest sampled sum of resident pages private to each process. This excludes shared mappings."],
+ private_gib_seconds:["Private memory over time","GiB·s","Area under the sampled private memory curve over the measurement window."],
+ working_set_gib_seconds:["Working set over time","GiB·s","Area under the sampled working set curve. Shared mappings may count more than once."],
+ private_ws_gib_seconds:["Private working set over time","GiB·s","Area under the sampled private working set curve. One GiB held for one second contributes one GiB·s."],
  retained_private_mib:["Retained private memory","MiB","Child process memory just after completion, before idle shutdown. The benchmark keeps sessions open."],
+ retained_private_ws_mib:["Retained private working set","MiB","Private resident memory sampled after the wave and before idle shutdown."],
  read_mib:["Logical reads","MiB","Transfer counts include cached and non-disk I/O."],
  write_mib:["Logical writes","MiB","Transfer counts include cached and non-disk I/O."]
 };
 const modes={cargo:["Cargo","#38516c"],sccache:["sccache","#9f591f"],session:["Skyforge session","#007366"]};
+// The renderer requires the same mode set across all input files. Give
+// the columns a consistent order even if a run started with Skyforge.
+const order=Object.keys(modes).filter(mode=>studies[0].runs.some(r=>r.mode===mode));
+const baseline=order[0],baseName=modes[baseline][0];
+for(const id of order.filter(id=>id!=="session"))$("compareBase").add(new Option(modes[id][0],id));
+$("compareBase").disabled=$("compareBase").length===1;
+$("goalBase").textContent=baseName;
+for(const name of [...order.map(id=>id==="session"?"Skyforge":modes[id][0]),baseName+" / Skyforge"]){
+ const column=document.createElement("th");column.textContent=name;$("totalColumns").append(column);
+}
 const cases={edit:"Edited",unchanged:"Unchanged",open:"First edit on entry"};
 let scenario="edit";
 let data,widths;
 const studyNames={local:"Local edit",module:"Add or remove a module",pool:"Module edit · shared layout",mixed:"One module change per wave",
  checkpoint:"Local edit · periodic checkpoints",
+ retained:"Local edit · retained objects",slots:"Module edit · stable linker names",
  delta:"Module edit · incremental LINK",
  feedback:"Local edit · compiler feedback",function64:"Isolate a function · 64 units",feedback64:"Compiler feedback · 64 units"};
 for(const item of studies)$("study").add(new Option(studyNames[item.study],item.study));
@@ -382,12 +425,12 @@ for(const [id,label] of [["compact","Compact link · default"],["incremental","I
 $("linkageLabel").hidden=$("linkage").length===1;
 $("host").textContent="Windows  ·  "+data.cores+" logical CPUs  ·  "+data.ram+" GiB RAM";
 $("description").textContent=data.project+" @ "+data.rev+"  /  Independent Git worktrees, synchronized starts, incremental release compilation.";
-if(["local","checkpoint"].includes(data.study))$("description").textContent+=" Each worktree changes the same function differently.";
+if(["local","checkpoint","retained"].includes(data.study))$("description").textContent+=" Each worktree changes the same function differently.";
 if(data.study==="checkpoint"){
  $("description").textContent+=" The experimental compiler batches native object copies and can defer up to two saves of the incremental cache. Every edit still compiles and links.";
 }
-if(["module","pool","delta"].includes(data.study)) {
- $("description").textContent+=" Each edit adds or removes a helper submodule. Skyforge runs an experimental compiler that tries to place new code with its caller. All three modes use the default codegen unit count.";
+if(["module","pool","delta","slots"].includes(data.study)) {
+ $("description").textContent+=" Each edit adds or removes a helper submodule. Skyforge runs an experimental compiler that tries to place new code with its caller. All modes use the default codegen unit count.";
 }
 if(data.study==="mixed") {
  $("description").textContent+=" One worktree adds or removes a helper submodule. The others change conditions inside existing functions. Skyforge runs the same experimental caller placement as the full module study.";
@@ -397,13 +440,18 @@ if(data.study==="function64") {
 }
 if(data.study==="feedback64")$("description").textContent+=" All modes use 64 codegen units.";
 if(data.feedback)$("description").textContent+=" The experimental compiler can separate a repeatedly edited module after an expensive LLVM rebuild.";
-if(data.study==="pool"||data.study==="delta") {
+if(["pool","delta","slots"].includes(data.study)) {
  $("description").textContent+=" A worktree with no local layout can check a shared placement hint against its own compiler history.";
 }
 if(data.study==="delta")$("description").textContent+=" The driver keeps a private layout to stabilize changed object filenames for LINK.";
+if(["retained","slots"].includes(data.study)){
+ $("description").textContent+=" Skyforge can defer up to five consecutive checkpoint saves and read previous ThinLTO bitcode directly on those builds.";
+ $("description").textContent+=data.study==="slots"?" A private session directory keeps linker filenames stable when objects change.":
+  " The compiler keeps verified native objects at names based on their contents.";
+}
 $("command").textContent=data.command;
-$("details").textContent=data.compiler+"  ·  "+data.cache+". Each target was primed before measurement. The harness checked every edit and ran all "+data.runs[0].passed+" selected tests per final binary outside timing. The first edit on entry includes Skyforge session setup. Later commands reuse the prepared session.";
-if (data.rebuilt) $("details").textContent+=" The report includes different Skyforge builds. Compare the three modes within a width and comparison.";
+$("details").textContent=[data.compiler,data.cache].filter(Boolean).join("  ·  ")+". Each target was primed before measurement. The harness checked every edit and ran all "+data.runs[0].passed+" selected tests per final binary outside timing. The first edit on entry includes Skyforge session setup. Later commands reuse the prepared session.";
+if (data.rebuilt) $("details").textContent+=" The report includes different Skyforge builds. Compare modes within a width and comparison.";
 for (const [id,[name]] of Object.entries(formats))
  if(data.runs.every(r=>Number.isFinite(r[id]))) $("metric").add(new Option(name,id));
  if(chosen&&[...$("metric").options].some(option=>option.value===chosen))$("metric").value=chosen;
@@ -414,13 +462,13 @@ for (const [id,title] of Object.entries(cases)){
  button.onclick=()=>{scenario=id;draw()};$("cases").append(button)
 }
 function drawBudget(runs,i){
- const base=runs.find(r=>r.mode==="cargo").waves[i],sf=runs.find(r=>r.mode==="session").waves[i];
+ const base=runs.find(r=>r.mode===baseline).waves[i],sf=runs.find(r=>r.mode==="session").waves[i];
  const goal=Number($("goal").value),seconds=base.wall_s/goal,ceiling=seconds*data.cores;
  const compiler=sf.compiler_cpu_s,job=sf.cpu_s;
  $("budget").hidden=!(ceiling>0&&compiler>0&&job>0);
  if($("budget").hidden)return;
  const time=v=>v.toFixed(2)+" s";
- $("deadline").textContent="At "+goal+"×, the "+time(base.wall_s)+" Cargo wave would have to finish in "+time(seconds)+
+ $("deadline").textContent="At "+goal+"×, the "+time(base.wall_s)+" "+baseName+" wave would have to finish in "+time(seconds)+
   ". Across "+data.cores+" logical CPUs that allows up to "+ceiling.toFixed(2)+" CPU seconds.";
  const limit=Math.max(ceiling,compiler,job);
  $("costs").replaceChildren();
@@ -454,7 +502,7 @@ function drawUsage(runs,i){
  if(decisions){
   const d=decisions;
   const count=(n,what)=>n+" "+what+(n===1?"":"s");
-  let msg="Across Skyforge compilers, LLVM chose to copy "+count(d.lto_copy,"native object")+" and optimize "+
+  let msg="Across Skyforge compilers, LLVM selected "+count(d.lto_copy,"native object")+" for reuse and chose to optimize "+
    count(d.lto_optimize,"unit")+".";
   if(d.colocated_inputs)msg+=" Skyforge grouped "+count(d.colocated_inputs,"new module")+" with the calling code.";
   if(d.focused_module)msg+=" Skyforge separated "+count(d.focused_module,"repeatedly edited module")+".";
@@ -604,19 +652,19 @@ function showPauses(rows){
 }
 function totals(){
  const k=$("metric").value, [title,unit]=formats[k];
- $("cumulative").hidden=scenario!=="edit"||!(k.endsWith("_s")||k==="read_mib"||k==="write_mib");
+ $("cumulative").hidden=scenario!=="edit"||!(k.endsWith("_s")||k.endsWith("_gib_seconds")||k==="read_mib"||k==="write_mib");
  if($("cumulative").hidden)return;
  const n=Number($("repeats").value),body=$("total").tBodies[0];
  $("sumLabel").textContent=title+" in "+(unit==="s"?"seconds":unit)+" across "+(n+1)+" concurrent build wave"+(n?"s":"")+".";
  body.replaceChildren();
  for (const width of widths){
   const r=data.runs.filter(x=>x.linkage===$("linkage").value&&x.agents===width);
-  const values=Object.keys(modes).map(mode=>{
+  const values=order.map(mode=>{
    const find=s=>r.find(x=>x.scenario===s&&x.mode===mode);
    return find("edit").waves.slice(0,n).reduce((a,w)=>a+w[k],find("open").waves[0][k]);
   });
   const tr=body.insertRow();
-  for(const v of [width,...values.map(v=>v.toFixed(2)),values[2]>0?(values[0]/values[2]).toFixed(2)+"×":"—"])
+  for(const v of [width,...values.map(v=>v.toFixed(2)),values.at(-1)>0?(values[0]/values.at(-1)).toFixed(2)+"×":"—"])
    tr.insertCell().textContent=v;
  }
 }
@@ -630,17 +678,22 @@ function draw(){
  $("title").textContent=title; $("legend").textContent=(scenario==="open"?"Single wave":"Median per wave")+"  ·  Lower is better";
  const interactive=scenario!=="unchanged"&&inspectable(rows);
  $("note").textContent=(interactive?"Select a dot to inspect that wave. ":"Each dot is one wave. ")+note+
-  " The right column compares each mode with Cargo at the same width.";
- if((data.study==="pool"||data.study==="delta")&&scenario!=="unchanged"){
+  " The right column compares each mode with "+baseName+" at the same width.";
+ if(["pool","delta","slots"].includes(data.study)&&scenario!=="unchanged"){
   const counts=rows.filter(r=>r.mode==="session").map(r=>r.agents+" worktrees, "+
    (r.layout_shared??0)+" of "+(r.agents*r.trials)+" compiles");
   $("note").textContent+=" Skyforge accepted a shared layout in these builds ("+counts.join(" · ")+").";
  }
- if(data.study==="checkpoint"&&scenario!=="unchanged"){
+ if(["checkpoint","retained","slots"].includes(data.study)&&scenario!=="unchanged"){
   const counts=rows.filter(r=>r.mode==="session").map(r=>r.agents+" worktrees, "+
    r.deferred_saves+" of "+(r.agents*r.trials)+" compiles");
   $("note").textContent+=" Skyforge deferred saving incremental state ("+counts.join(" · ")+").";
-  if(kind==="incremental"){
+  if(data.study!=="checkpoint"){
+   const sum=key=>rows.filter(r=>r.mode==="session").reduce((n,r)=>n+r[key],0).toLocaleString("en-US");
+   $("note").textContent+=" Across the displayed waves, Skyforge read "+sum("borrowed_bitcode")+
+    " bitcode inputs directly and used "+sum("retained_objects")+" retained object paths, including "+
+    sum("new_aliases")+" newly created links. LINK chooses when to do a full link.";
+  }else if(kind==="incremental"){
    const inputs=rows.filter(r=>r.mode==="session").reduce((n,r)=>n+r.digested_objects,0);
    $("note").textContent+=" Across the displayed waves, "+inputs.toLocaleString("en-US")+
     " temporary inputs received names based on their contents. LINK chooses when to do a full link.";
@@ -648,13 +701,13 @@ function draw(){
  }
  $("chart").replaceChildren(); for (const body of [...$("latency").tBodies])body.remove();
  for (const n of widths){
-  const g=rows.filter(r=>r.agents===n),base=g.find(r=>r.mode==="cargo")[k],group=document.createElement("div");
+  const g=rows.filter(r=>r.agents===n),base=g.find(r=>r.mode===baseline)[k],group=document.createElement("div");
   group.className="group";group.innerHTML="<strong>"+n+" worktrees</strong>";const body=$("latency").createTBody();
   for (const r of g){
    const [name,color]=modes[r.mode],v=r[k],row=document.createElement("div");
    row.className="row";row.style.setProperty("--color",color);
    const change=base?100*(v/base-1):null;
-   const diff=r.mode==="cargo"?"baseline":change===null?"—":k==="wall_s"?(base/v).toFixed(2)+"×":(change>0?"+":"")+change.toFixed(1)+"%";
+   const diff=r.mode===baseline?"baseline":change===null?"—":k==="wall_s"?(base/v).toFixed(2)+"×":(change>0?"+":"")+change.toFixed(1)+"%";
    row.innerHTML='<span class="name">'+name+'</span><div class="bar"><div class="fill" style="width:'+ratio(v)+'%"></div></div>'+
     '<span class="number">'+v.toFixed(unit==="MiB"?1:2)+' '+unit+'</span><span class="number '+(change<0?"up":change>0?"down":"")+'">'+diff+'</span>';
    r.waves.forEach((wave,i)=>{
@@ -687,5 +740,7 @@ if __name__ == "__main__":
     parser.add_argument("files", type=Path, nargs="+")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--collection", action="store_true", help="switch between studies without pooling runs")
+    parser.add_argument("--control", choices=("cargo", "sccache"),
+                        help="require only this control and Skyforge in every input file")
     args = parser.parse_args()
-    args.output.write_text(render(args.files, collection=args.collection), encoding="utf-8")
+    args.output.write_text(render(args.files, collection=args.collection, control=args.control), encoding="utf-8")

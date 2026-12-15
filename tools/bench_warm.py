@@ -20,22 +20,34 @@ def bench(args):
     for path in (scaling.DRIVER, scaling.CARGO, scaling.LAUNCHER):
         if not path.is_file():
             raise RuntimeError("run python tools/rustc.py --stable session-setup first")
-    if not shutil.which("sccache"):
-        raise RuntimeError("sccache is required for the three-way comparison")
+    controls = [args.control] if args.control else ["cargo", "sccache"]
+    modes = ["--modes", *controls, "session"] if args.control else []
+    if "sccache" in controls and not shutil.which("sccache"):
+        raise RuntimeError("sccache is missing. Use --control cargo for a two-way comparison.")
     windows = sys.platform == "win32"
-    incremental = args.incremental_link or args.study == "delta"
+    incremental = args.incremental_link or args.study in ("delta", "retained", "slots")
     if incremental and not windows:
         raise ValueError("this linker trial needs Windows MSVC")
     if args.timeline and not windows:
         raise ValueError("timeline sampling needs Windows Job counters")
     profile, changes = [], []
-    pool = args.study in ("pool", "delta")
+    pool = args.study in ("pool", "delta", "slots")
     if args.study != "local":
         if args.project != "cargo" or not windows:
             raise ValueError("the experimental compiler studies use Cargo on Windows MSVC")
         if args.study in ("function64", "feedback64"):
             profile = ["--codegen-units", "64"]
-        if args.study == "checkpoint":
+        if args.study in ("retained", "slots"):
+            changes = ["--graph-writes", "checkpoint", "--checkpoint-interval", "6",
+                       "--metadata-view", "read", "--phase-profile", "--compact-resolver",
+                       "--release-graph", "--borrow-bitcode"]
+            if pool:
+                changes.extend(["--object-batch", "slots", "--stage-objects", "journal",
+                                "--cgu-groups", "pool", "--edit-pattern", "module"])
+            else:
+                changes.extend(["--object-batch", "retain", "--stage-objects", "digest"])
+            scaling.launcher({"SKYFORGE_GRAPH_WRITES": "checkpoint"})
+        elif args.study == "checkpoint":
             changes = ["--graph-writes", "checkpoint", "--object-batch",
                        "fused" if incremental else "overlap"]
             if incremental:
@@ -66,13 +78,14 @@ def bench(args):
         paths = ["--worktrees-root", args.worktrees_root] if args.worktrees_root else []
         step("prepare", args.project, "--count", str(max(widths)), *paths)
         if not changes:
-            step("prime", "--count", str(max(widths)), "--batch", str(args.batch), *link)
+            step("prime", "--count", str(max(widths)), "--batch", str(args.batch), *modes, *link)
     else:
         info, _, _, trees = scaling.load(args.root, scaling.environment(args.root))
         if info["project"] != args.project or len(trees) < max(widths):
             raise ValueError("prepared worktrees do not match the requested matrix")
 
-    results = args.root / f"results-{args.first_edit}"
+    suffix = f"-{args.control}" if args.control else ""
+    results = args.root / f"results-{args.first_edit}{suffix}"
     results.mkdir()
     files = []
     first = args.first_edit
@@ -85,25 +98,25 @@ def bench(args):
                 # Record a single donor during the first warm-up. Prime
                 # later widths with ordinary placement everywhere, including
                 # the donor. They can still consult that initial publication.
-                step("prime", *warm, "--modes", "cargo", "sccache")
+                step("prime", *warm, "--modes", *controls)
                 step("prime", "--count", "1", "--modes", "session", "--cgu-groups", "pool", *link)
                 if width > 1:
                     step("prime", *warm, "--start", "1", "--modes", "session", *link)
             else:
-                step("prime", *warm, *profile, *link)
+                step("prime", *warm, *modes, *profile, *link)
         path = results / f"warm-{width}.jsonl"
         with path.open("xb") as out:
             step("run", "--count", str(width), "--rounds", str(args.rounds),
                  "--first-edit", str(first), *(["--cpu-profile"] if windows else []),
-                 *(["--timeline"] if args.timeline else []), *profile, *changes, *link, output=out)
+                 *(["--timeline"] if args.timeline else []), *modes, *profile, *changes, *link, output=out)
         for row in scaling.summaries(path):
             scaling.oss.emit(**row)
         files.append(path)
         first += args.rounds + 1
     if windows:
-        (results / "comparison.html").write_text(render(files), encoding="utf-8")
+        (results / "comparison.html").write_text(render(files, control=args.control), encoding="utf-8")
     with (results / "storage.jsonl").open("xb") as out:
-        step("storage", "--count", str(max(widths)), output=out)
+        step("storage", "--count", str(max(widths)), *modes, output=out)
     print(f"Verified results in {results}", file=sys.stderr)
 
 
@@ -117,8 +130,10 @@ if __name__ == "__main__":
     parser.add_argument("--rounds", type=int, default=6)
     parser.add_argument("--first-edit", type=int, default=1)
     parser.add_argument("--study", choices=("local", "checkpoint", "module", "mixed", "pool", "delta", "feedback",
-                                            "function64", "feedback64"),
-                        default="local", help="delta adds experimental incremental MSVC links to the pool study")
+                                            "function64", "feedback64", "retained", "slots"),
+                        default="local", help="retained and slots need the --bitcode experiment on Windows")
+    parser.add_argument("--control", choices=("cargo", "sccache"),
+                        help="compare Skyforge with just one control (default: both)")
     parser.add_argument("--incremental-link", action="store_true",
                         help="measure experimental MSVC linking in the Skyforge arm only")
     parser.add_argument("--timeline", action="store_true", help="include detailed Windows resource samples")

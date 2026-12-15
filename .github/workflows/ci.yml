@@ -64,6 +64,7 @@ jobs:
         with:
           python-version: '3.13'
       - run: python tools/check_scaling.py
+      - run: python tools/check_pair_view.py
       - run: rustup toolchain install 1.100.1 --profile minimal --component rustc-dev,llvm-tools-preview
       - run: python tools/rustc.py --stable session-setup
       - if: runner.os == 'Linux'
