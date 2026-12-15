@@ -202,16 +202,21 @@ pub fn unreserved_digest() -> bool {
     ) && !rustc_incremental::graph::digest_reserved()
 }
 
-// Name the exact LINK input. The name is scoped to the current invocation's
-// reserved tag. It never grants a cache hit or overwrites another object.
-/// Hold the checked source against writes and renames through native
-/// materialization. Reject redirections even inside a trusted target.
-pub fn digest_name(path: &Path, name: &str) -> io::Result<(fs::File, String)> {
-    let (file, digest) = native_hash(path, name, "o")?;
-    Ok((file, format!("-h{}", digest.to_hex())))
+/// The checked metadata and digest belong to this one open handle.
+/// Keep it protected against writes and renames through staging.
+pub struct Native {
+    pub file: fs::File,
+    pub meta: fs::Metadata,
+    hash: blake3::Hash,
 }
 
-fn native_hash(path: &Path, name: &str, ext: &str) -> io::Result<(fs::File, blake3::Hash)> {
+pub fn digest_name(path: &Path, name: &str) -> io::Result<(Native, String)> {
+    let input = native_hash(path, name, "o")?;
+    let digest = format!("-h{}", input.hash.to_hex());
+    Ok((input, digest))
+}
+
+fn native_hash(path: &Path, name: &str, ext: &str) -> io::Result<Native> {
     const FILE_SHARE_READ: u32 = 1;
     const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     let mut input = crate::phases::timed("source_open", || {
@@ -225,8 +230,12 @@ fn native_hash(path: &Path, name: &str, ext: &str) -> io::Result<(fs::File, blak
     if !meta.is_file() || meta.file_attributes() & 0x400 != 0 {
         return Err(io::Error::other("expected a regular object"));
     }
-    let digest = hash_bytes(&mut input, meta.len(), name, ext)?;
-    Ok((input, digest))
+    let hash = hash_bytes(&mut input, meta.len(), name, ext)?;
+    Ok(Native {
+        file: input,
+        meta,
+        hash,
+    })
 }
 
 fn hash_bytes(input: &mut fs::File, size: u64, name: &str, ext: &str) -> io::Result<blake3::Hash> {
@@ -235,7 +244,9 @@ fn hash_bytes(input: &mut fs::File, size: u64, name: &str, ext: &str) -> io::Res
     if ext != "o" {
         hash.update(ext.as_bytes()).update(&[0]);
     }
-    if crate::phases::timed("hash", || io::copy(input, &mut hash))? != size {
+    let prefix = hash.count();
+    crate::phases::timed("hash", || hash.update_reader(input))?;
+    if hash.count() - prefix != size {
         return Err(io::Error::other("incomplete native object"));
     }
     crate::phases::object(crate::phases::Object::Hash(size));
@@ -309,13 +320,13 @@ fn digest_inputs(
                 assert!(input.is_none() && kept.slots());
                 let entry = journal.as_mut().expect("session inputs require a journal");
                 let visible = outputs.temp_path_ext_for_cgu(ext, alias.unwrap_or(&module.name));
-                if entry.reusable(&visible, &source.hash)
+                if entry.reusable(&visible, &source.input.hash)
                     && let Some((pin, time)) =
                         kept.pool
                             .as_ref()
                             .unwrap()
                             .cached(&source, &module.name, &visible)
-                    && entry.stable(&visible, &source.hash, Some(time), false)
+                    && entry.stable(&visible, &source.input.hash, Some(time), false)
                 {
                     let key = journal::key(&visible).unwrap();
                     if !used.insert(key) {
@@ -362,9 +373,10 @@ fn digest_inputs(
                 // the private layout only to propose a name.
                 let alias = alias.map(|name| outputs.temp_path_ext_for_cgu(ext, name));
                 planned += usize::from(ext == "o" && alias.is_some());
-                let (input, hash) = native_hash(path, &module.name, ext)?;
+                let input = native_hash(path, &module.name, ext)?;
+                let hash = input.hash;
                 let copied = ext == "o" && names.refreshed.contains(&module.name);
-                let modified = input.metadata()?.modified().ok().filter(|t| precise(*t));
+                let modified = input.meta.modified().ok().filter(|t| precise(*t));
                 let new = (generated_here || copied)
                     && prior.zip(modified).is_some_and(|(exe, obj)| obj > exe);
                 compared += 1;

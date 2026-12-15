@@ -1,6 +1,6 @@
 //! Borrow a bounded set of unchanged LINK inputs. Never pass a persistent
 //! name as a CompiledModule output. rustc unlinks those after linking.
-use super::{Pending, blake3, cleanup, journal};
+use super::{Native, Pending, blake3, cleanup, journal};
 use crate::phases;
 use rustc_codegen_ssa::{CompiledModules, CrateInfo, NativeLib};
 use rustc_middle::middle::dependency_format::Linkage;
@@ -32,25 +32,22 @@ const MAX_BYTES: u64 = 64 << 20;
 /// partition. Its actual LINK name can depend on all the work products.
 pub struct Source {
     path: PathBuf,
-    file: File,
-    pub(super) hash: blake3::Hash,
+    pub(super) input: Native,
 }
 
 impl Source {
     pub fn read(path: &Path, name: &str) -> io::Result<Self> {
-        let (file, hash) = super::native_hash(path, name, "o")?;
         Ok(Self {
             path: path.to_owned(),
-            file,
-            hash,
+            input: super::native_hash(path, name, "o")?,
         })
     }
 
     pub(super) fn refresh(mut self, target: &Path) -> io::Result<()> {
-        self.file.rewind()?;
+        self.input.file.rewind()?;
         let mut fresh = File::create_new(target)?;
-        let len = self.file.metadata()?.len();
-        if io::copy(&mut self.file, &mut fresh)? != len {
+        let len = self.input.meta.len();
+        if io::copy(&mut self.input.file, &mut fresh)? != len {
             return Err(io::Error::other("incomplete private linker input"));
         }
         phases::object(phases::Object::Copy(len));
@@ -149,9 +146,9 @@ impl Pool {
 
     /// Caller holds the original against writes and renames from before
     /// hashing until after this operation. Names alone never establish a hit.
-    pub fn pin(&self, original: &File, source: &Path, cgu: &str, digest: &str) -> Option<Input> {
+    pub fn pin(&self, original: &Native, source: &Path, cgu: &str, digest: &str) -> Option<Input> {
         assert!(!self.slots);
-        self.link(original, source, cgu, digest, format!("{digest}.o"))
+        self.link(original, source, cgu, format!("{digest}.o"))
     }
 
     fn reserve(&self, size: u64) -> Option<()> {
@@ -163,18 +160,11 @@ impl Pool {
             .map(|_| ())
     }
 
-    fn link(
-        &self,
-        original: &File,
-        source: &Path,
-        cgu: &str,
-        digest: &str,
-        leaf: String,
-    ) -> Option<Input> {
+    fn link(&self, original: &Native, source: &Path, cgu: &str, leaf: String) -> Option<Input> {
         let path = self.dir.join(&leaf);
         let new = !self.existing.contains(&leaf);
+        let size = original.meta.len();
         if new {
-            let size = original.metadata().ok()?.len();
             self.reserve(size)?;
             // Never open an existing destination for writing or unlink it.
             phases::timed("alias_link", || fs::hard_link(source, &path)).ok()?;
@@ -183,28 +173,24 @@ impl Pool {
         // While rustc collects old session names, allow unlink but exclude
         // writers. Keep this handle alive so file IDs cannot be recycled.
         let mut file = phases::timed("alias_open", || open(&path, READ | DELETE)).ok()?;
-        if file.metadata().ok()?.permissions().readonly() {
+        let meta = file.metadata().ok()?;
+        if meta.permissions().readonly() || meta.len() != size {
             return None;
         }
-        let compared = cleanup::identity(&file)? != cleanup::identity(original)?;
+        let id = cleanup::identity_of(&meta)?;
+        let compared = id != cleanup::identity_of(&original.meta)?;
         if compared {
             // A rebuilt incremental directory can have identical native
             // objects under new file IDs. Rehash the actual guarded bytes.
-            let size = original.metadata().ok()?.len();
-            if new
-                || file.metadata().ok()?.len() != size
-                || super::hash_bytes(&mut file, size, cgu, "o")
-                    .ok()?
-                    .to_hex()
-                    .as_str()
-                    != digest.strip_prefix("-h")?
-            {
+            if new || super::hash_bytes(&mut file, size, cgu, "o").ok()? != original.hash {
                 return None;
             }
         }
         Some(Input {
             path,
-            file,
+            _guard: file,
+            id,
+            modified: meta.modified().ok(),
             new,
             compared,
         })
@@ -224,19 +210,12 @@ impl Pool {
         logical: &Path,
     ) -> Option<(Input, std::time::SystemTime)> {
         assert!(self.slots);
-        let meta = source.file.metadata().ok()?;
+        let meta = &source.input.meta;
         if meta.permissions().readonly() || !super::precise(meta.modified().ok()?) {
             return None;
         }
-        let digest = format!("-h{}", source.hash.to_hex());
-        let pin = self.link(
-            &source.file,
-            &source.path,
-            name,
-            &digest,
-            Self::leaf(logical)?,
-        )?;
-        let time = pin.file.metadata().ok()?.modified().ok()?;
+        let pin = self.link(&source.input, &source.path, name, Self::leaf(logical)?)?;
+        let time = pin.modified?;
         // A byte-identical alias can have a different file ID and
         // timestamp. Keep future times out of the journal watermark.
         super::precise(time).then_some((pin, time))
@@ -287,7 +266,10 @@ fn open(path: &Path, share: u32) -> io::Result<File> {
 
 pub struct Input {
     path: PathBuf,
-    file: File,
+    // Keep this handle open until after the final path identity check.
+    _guard: File,
+    id: (u32, u64),
+    modified: Option<std::time::SystemTime>,
     pub new: bool,
     pub compared: bool,
 }
@@ -296,7 +278,7 @@ impl Input {
     fn check(&self) -> Option<File> {
         // Now also exclude deletion and rename until LINK has exited.
         let final_guard = open(&self.path, READ).ok()?;
-        if cleanup::identity(&final_guard)? != cleanup::identity(&self.file)? {
+        if cleanup::identity(&final_guard)? != self.id {
             return None;
         }
         Some(final_guard)

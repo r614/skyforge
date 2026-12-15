@@ -20,7 +20,10 @@ pub(super) fn open(path: &Path, rights: u32) -> Option<File> {
 }
 
 pub(super) fn identity(file: &File) -> Option<(u32, u64)> {
-    let m = file.metadata().ok()?;
+    identity_of(&file.metadata().ok()?)
+}
+
+pub(super) fn identity_of(m: &std::fs::Metadata) -> Option<(u32, u64)> {
     if !m.is_file() || m.file_attributes() & 0x400 != 0 {
         return None;
     }

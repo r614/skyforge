@@ -322,6 +322,42 @@ isolated `--bitcode` driver, then use the `$bench` arguments from
 [the parser experiment](#removing-copies-inside-rustcs-front-end) with
 `--count 10 --rounds 6 --first-edit 8930 --input-waits`.
 
+#### Reusing metadata on an open object
+
+The staged compiler reads a native object's size, attributes, modification
+time and file ID from its guarded handle once. It keeps the digest next
+to that observation, lets BLAKE3 read in its preferred chunks and still
+checks the byte count. Any retained name with a different file ID must
+match the guarded bytes. The last open before LINK still checks the name's
+identity while excluding writes, deletion and rename. There is no
+cross-build cache of unchecked file metadata.
+
+Ten checkouts ran six edits per block in control, change, change, control
+order. Each row pools 12 edited waves. Each arm hashed 42,360 objects
+(1,675.9 MiB), made 5,200 links and copied zero native objects. Spans are
+medians per compiler. Staging CPU is the median per wave summed over
+materialization threads. The last three columns are totals in seconds.
+
+| Staging | Span ms | Staging CPU s | Wave s | Peak private resident GiB | Wall s | Job CPU s | Compiler CPU s |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| [Old](results/windows/tuning/handles256-base10.jsonl) and [repeat](results/windows/tuning/handles256-close10.jsonl) | 91.86 | 1.50 | 6.42 | 5.40 | 79.50 | 777.83 | 673.36 |
+| [One read](results/windows/tuning/handles256-meta10.jsonl) and [repeat](results/windows/tuning/handles256-repeat10.jsonl) | 80.19 | 1.27 | 6.34 | 5.43 | 83.53 | 768.36 | 668.92 |
+
+The smaller staging cost is useful in the isolated driver. End-to-end
+totals regressed. The third edit in the second changed block took 10.98 s,
+including a 3.94 s [low-activity interval](#long-pauses) with five
+external linkers present. All ten compilers had already joined their
+backends. No instrumented file operation exceeded 50 ms during that edit.
+This does not identify the cause of the pause. Median Job peak commit
+was 7.51 and 7.46 GiB respectively. These small memory differences give
+little evidence of a change in either direction.
+
+Use the command above on `5d18378` for edits 8930 and 8951 and on the
+updated isolated driver for 8937 and 8944. Each edit number starts its
+own six-round run. `tools/check_experiment.py --bitcode` checks partial
+staging, aliases, failed links, output restoration, concurrent publishers
+and agreement with stock rustc.
+
 ### Keeping linker inputs across commands
 
 Creating and removing thousands of hard links took appreciable kernel

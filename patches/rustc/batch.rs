@@ -132,7 +132,7 @@ impl Plan {
         let (mut guard, digest) = stage::digest_name(source, name)?;
         // A read-only hardlink would also be read-only under the output
         // name. Never try to change the attributes of a cached object.
-        if guard.metadata()?.permissions().readonly() {
+        if guard.meta.permissions().readonly() {
             let dest = self.outputs.temp_path_for_cgu(
                 OutputType::Object,
                 if self.journal { name } else { &digest },
@@ -294,11 +294,12 @@ fn copy_private(src: &Path, dst: &Path) -> io::Result<()> {
 // Preserve its mtime for incremental LINK. The private file lasts only
 // until rustc cleans up after linking. Never tag an incremental object
 // or any of its hard links as temporary.
-fn scratch_input(input: &mut fs::File, dst: &Path) -> io::Result<()> {
+fn scratch_input(guard: &mut stage::Native, dst: &Path) -> io::Result<()> {
     use std::{io::Seek, os::windows::fs::OpenOptionsExt};
     const FILE_ATTRIBUTE_TEMPORARY: u32 = 0x100;
     const FILE_SHARE_READ: u32 = 1;
-    let source = input.metadata()?;
+    let source = &guard.meta;
+    let input = &mut guard.file;
     let modified = source.modified()?;
     input.rewind()?;
     let mut output = fs::File::options()
