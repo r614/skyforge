@@ -1011,6 +1011,58 @@ python @inputs @retain --count 10 --first-edit 8627 --graph-read read
 python @inputs @retain --count 10 --first-edit 8634 --graph-read control
 ```
 
+### Updating only the changed portions of a checkpoint
+
+On a complete checkpoint the Windows experiment can claim one retired
+dependency graph after rustc has finished with its session. It still
+serializes the entire new graph. It checks for a private local file,
+compares in 4 MiB read-only windows and groups changes on 4 KiB pages.
+It retains at most 64 KiB of changed bytes and 32 ranges before falling
+back to a buffered comparison. Each view drops before any file write.
+Missing, busy and shared scratch files use the stock writer. This adds
+up to one graph of disk storage per participating incremental unit.
+
+A [three-worktree verification](results/windows/tuning/windows256-verify3.jsonl)
+compared the complete bytes with the stock stream. All three edited
+checkpoints matched, with 66,102 bytes written per graph. Tests cover
+oversize and truncated files, dense changes, competing readers and
+multiple hardlinks. A separate switch shortens only the first interval
+by a session-specific offset so later saves can fall on different edits.
+
+| Ten warm checkouts | Median edit (s) | Longest (s) | Six edits (s) | Job CPU (s) | rustc CPU (s) | Peak private resident (GiB) | Job reads (MiB) | Host writes (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [Control 1](results/windows/tuning/windows256-base10.jsonl) | 6.37 | 7.79 | 40.08 | 389.42 | 338.23 | 5.38 | 2,864 | 1,537 |
+| [Buffered](results/windows/tuning/windows256-stream10.jsonl) | 6.44 | 7.83 | 39.85 | 390.62 | 337.84 | 5.41 | 3,879 | 988 |
+| [Windowed](results/windows/tuning/windows256-window10.jsonl) | 6.35 | 7.76 | 39.37 | 386.47 | 334.91 | 5.41 | 2,865 | 444 |
+| [Staggered](results/windows/tuning/windows256-spread10.jsonl) | 6.63 | 7.10 | 39.96 | 385.25 | 330.70 | 5.40 | 2,866 | 1,656 |
+| [Control 2](results/windows/tuning/windows256-base-b10.jsonl) | 6.28 | 7.93 | 39.41 | 385.09 | 335.53 | 5.39 | 2,866 | 1,547 |
+
+Only edited waves are included. CPU and I/O are totals. Memory is the
+median peak across waves. Host writes come from machine-wide counters
+and may include unrelated activity and delayed writes. Job transfers
+count the null-device stream too and can miss mapped reads. The host
+and Job counts cannot isolate bytes written to the SSD.
+
+Both comparisons claimed ten graphs of 1,014.26 MiB total on edit six.
+The buffered writer submitted 6.60 MiB to those files. The windowed
+writer submitted 0.69 MiB and needed no buffered fallback across 260
+views. The query cache, object index, LLVM output and links still ran.
+The staggered saves fell 3, 2, 2, 0, 2 and 1 per wave. The longest
+wave was shorter but the median was higher. One series cannot establish
+a tail latency improvement. Neither policy changes default behavior.
+
+Using the same `$inputs` and `$retain` arrays as above, save stdout from
+each command to a different JSONL file.
+
+```powershell
+python @inputs @retain --count 3 --first-edit 8690 --graph-delta verify --spread-checkpoints
+python @inputs @retain --count 10 --first-edit 8700
+python @inputs @retain --count 10 --first-edit 8707 --graph-delta stream
+python @inputs @retain --count 10 --first-edit 8714 --graph-delta window
+python @inputs @retain --count 10 --first-edit 8721 --spread-checkpoints
+python @inputs @retain --count 10 --first-edit 8728
+```
+
 ### Can the compiler avoid rewriting unchanged graph bytes?
 
 After seven edited waves, a [block comparison](results/windows/tuning/state-compare.jsonl)

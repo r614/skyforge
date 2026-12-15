@@ -641,7 +641,13 @@ fn main() {
     save(72, 0, session=10, claimed=False)
     for n, step in enumerate((2, 0, 1, 2, 0), 73):
         save(n, step)
-    compile(first, 78, "stock")
+    previous, = completed()
+    state = contents()
+    compile(first, 78, "checkpoint", fail=True)
+    if completed() != [previous] or contents() != state:
+        raise RuntimeError("failed edit changed a staggered checkpoint")
+    save(79, 2)
+    compile(first, 80, "stock")
     print("Verified bounded graph windows, fallbacks, byte equality, deferral and staggered saves")
 
 
