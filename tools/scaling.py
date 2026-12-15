@@ -157,7 +157,7 @@ def experiment(args):
 def launcher(options):
     switches = {"SKYFORGE_GRAPH_WRITES", "SKYFORGE_OBJECT_STAGE", "SKYFORGE_BATCH_CGU",
                 "SKYFORGE_PREFETCH_HIR", "SKYFORGE_CGU_ISOLATION", "SKYFORGE_CGU_GROUPS",
-                "SKYFORGE_PHASE_PROFILE"}
+                "SKYFORGE_PHASE_PROFILE", "SKYFORGE_METADATA_VIEW"}
     if switches.isdisjoint(options):
         return LAUNCHER
     from build_experiment import DEST
@@ -486,6 +486,9 @@ def worker(cfg):
                 if "SKYFORGE_PHASE_PROFILE" in cfg["options"] and case != "unchanged":
                     import phase_costs
                     usage["compiler_phases"] = [phase_costs.parse(out) for out in outputs]
+                if "SKYFORGE_METADATA_VIEW" in cfg["options"] and case != "unchanged":
+                    usage["metadata_views"] = [measurement(out, *VIEW_FIELDS) for out in outputs]
+                    check_views(usage["metadata_views"], len(trees), cfg["options"]["SKYFORGE_METADATA_VIEW"])
                 if "SKYFORGE_PREFETCH_HIR" in cfg["options"] and case != "unchanged":
                     usage["hir_prefetch"] = [measurement(out, "hir_prefetched", "index_us", "prefetch_us")
                                              for out in outputs]
@@ -513,6 +516,20 @@ def measurement(output, *fields):
     if not re.fullmatch(" ".join(name + "=[0-9]+" for name in fields), line):
         raise ValueError(f"invalid compiler measurement: {line}")
     return oss.counters(line)
+
+
+VIEW_FIELDS = ("mapped_rlibs", "verified_rlibs", "fallback_rlibs", "archive_bytes", "section_bytes")
+
+
+def check_views(views, count, mode):
+    if len(views) != count or mode not in ("read", "verify"):
+        raise ValueError("unexpected metadata view configuration")
+    for view in views:
+        if (not isinstance(view, dict) or set(view) != set(VIEW_FIELDS)
+                or any(type(x) is not int or x < 0 for x in view.values())
+                or view["verified_rlibs"] != (view["mapped_rlibs"] if mode == "verify" else 0)
+                or not 0 < view["mapped_rlibs"] <= view["section_bytes"] < view["archive_bytes"]):
+            raise ValueError("missing or inconsistent rlib measurements")
 
 
 def object_counters(output):
@@ -614,6 +631,8 @@ def run(args):
     options.update(experiment(args))
     if args.phase_profile:
         options["SKYFORGE_PHASE_PROFILE"] = "1"
+    if args.metadata_view:
+        options["SKYFORGE_METADATA_VIEW"] = args.metadata_view
     if options and "session" not in args.modes:
         raise ValueError("session options need session mode")
     data = dict(project=info["project"], revision=project.revision, lock_sha256=info["lock_sha256"],
@@ -911,6 +930,12 @@ def summaries(path):
         if profiled:
             import phase_costs
             phase_costs.check(row["compiler_phases"], count)
+        view_mode = info.get("session_options", {}).get("SKYFORGE_METADATA_VIEW")
+        views = edited and row["mode"] == "session" and view_mode is not None
+        if views != ("metadata_views" in row):
+            raise ValueError(f"unexpected metadata view data in {path}: {key}")
+        if views:
+            check_views(row["metadata_views"], count, view_mode)
         if row["full"]:
             if row["tests_passed"] < 2 or (info["project"] == "cargo" and row["tests_passed"] != 187):
                 raise ValueError("missing final checks")
@@ -947,6 +972,9 @@ def summaries(path):
                 stats["arm_peak_commit_gib"] = max(r["job_peak_commit_bytes"] for r in arm) / 2**30
             if "session" in group[0]:
                 stats["prepare_s"] = median(s["prepare_us"] for r in group for s in r["session"]) / 1e6
+                if "metadata_views" in group[0]:
+                    for field in VIEW_FIELDS:
+                        stats[field] = sum(v[field] for r in group for v in r["metadata_views"])
                 if "isolations" in group[0]:
                     choices = [c for r in group for c in r["isolations"] if c]
                     stats["isolated_compiles"] = len(choices)
@@ -1029,6 +1057,8 @@ def main():
     measure.add_argument("--jobs", type=int, help="Skyforge compiler admission budget only")
     measure.add_argument("--phase-profile", action="store_true",
                          help="record isolated compiler memory, CPU and wall clocks at phase boundaries")
+    measure.add_argument("--metadata-view", choices=("read", "verify"),
+                         help="map guarded NTFS rlibs read-only, optionally comparing every slice with rustc")
     measure.add_argument("--link-jobs", type=int)
     measure.add_argument("--frontend-jobs", type=int)
     measure.add_argument("--backend-jobs", type=int)

@@ -100,6 +100,105 @@ fn main() {
     print("Verified failed-link cleanup preserves replacement names and other hard links")
 
 
+def metadata_test(root):
+    """Exercise rustc fallback, same-path edits and the lifetime of the file guard."""
+    from scaling import VIEW_FIELDS, check_views
+    env = benchmark.environment(STABLE)
+    work = root / "metadata"
+    work.mkdir()
+    lib = work / "libprobe.rlib"
+    driver = DEST / "skyforge-rustc.exe"
+    args = ["--edition=2021", "--test", "read.rs", "--extern", f"probe={lib}", "-Cincremental=inc"]
+    (work / "read.rs").write_text("""
+#[test]
+fn version() {
+    assert_eq!(probe::ANSWER.to_string(), std::env::var("EXPECTED").unwrap());
+}
+""", encoding="utf-8")
+
+    def library(n):
+        (work / "probe.rs").write_text(f"pub const ANSWER: i32 = {n};", encoding="utf-8")
+        subprocess.run(["rustc", "--crate-type=rlib", "probe.rs", "-o", lib], cwd=work, check=True, env=env)
+
+    def build(mode, expected):
+        # LINK refuses an open writer even with stock rustc. Stop at native
+        # objects when exercising the loader with a conflicting handle.
+        flags = ["--emit=obj"] if expected is None else []
+        p = subprocess.run([driver, *args, *flags], env=dict(env, SKYFORGE_METADATA_VIEW=mode),
+                           cwd=work, capture_output=True, text=True)
+        if p.returncode:
+            raise RuntimeError(p.stderr)
+        view = measurement(p.stderr, *VIEW_FIELDS)
+        if mode == "off":
+            if view is not None:
+                raise RuntimeError("active metadata reader without opt-in")
+        else:
+            check_views([view], 1, mode)
+        if expected is not None:
+            subprocess.run([work / "read.exe"], env=dict(env, EXPECTED=str(expected)), cwd=work,
+                           check=True, capture_output=True, timeout=30)
+        return view
+
+    library(8)
+    build("off", 8)
+    first = build("verify", 8)
+    library(9)
+    current = build("read", 9)
+    control = build("verify", None)
+    with lib.open("r+b"):
+        guarded = build("verify", None)
+    if (current["mapped_rlibs"] != first["mapped_rlibs"]
+            or guarded["fallback_rlibs"] <= control["fallback_rlibs"]
+            or guarded["mapped_rlibs"] >= control["mapped_rlibs"]):
+        raise RuntimeError((first, current, control, guarded))
+
+    # Test the exact guard code in isolation, including the lifetime of a cloned slice.
+    shutil.copyfile(PATCHES / "views.rs", work / "views.rs")
+    (work / "lifetime.rs").write_text(r"""
+#![feature(rustc_private)]
+#![allow(dead_code)]
+extern crate rustc_driver as _;
+extern crate rustc_data_structures;
+extern crate rustc_metadata;
+extern crate rustc_session;
+extern crate rustc_target;
+mod views;
+""", encoding="utf-8")
+    with (work / "views.rs").open("a", encoding="utf-8") as harness:
+        harness.write(r"""
+#[test]
+fn lifetime() {
+    let src = Path::new("libprobe.rlib");
+    let alias = Path::new("alias.rlib");
+    std::fs::hard_link(src, alias).unwrap();
+    let (owner, len) = guarded(src).unwrap();
+    let last = owner.clone();
+    drop(owner);
+    assert!(last.len() > 0 && last.len() < len);
+    let attempt = || File::options().write(true).open(alias);
+    assert_eq!(attempt().unwrap_err().raw_os_error(), Some(32));
+    assert!(std::fs::remove_file(src).is_err());
+    drop(last);
+    let writer = attempt().unwrap();
+    assert!(guarded(src).is_none());
+    drop(writer);
+    assert!(guarded(src).is_some());
+    std::fs::remove_file(alias).unwrap();
+}
+""")
+    subprocess.run(["rustc", "--crate-name", "lifetime", "--edition=2021", "-Cprefer-dynamic",
+                    "--test", "lifetime.rs"],
+                   cwd=work, check=True, env=dict(env, RUSTC_BOOTSTRAP="lifetime"))
+    subprocess.run([work / "lifetime.exe"], cwd=work, check=True, env=env, timeout=30)
+    lib.write_bytes(b"!<arch>\n")
+    for compiler in ("rustc", driver):
+        p = subprocess.run([compiler, *args], env=dict(env, SKYFORGE_METADATA_VIEW="read"),
+                           cwd=work, capture_output=True, text=True)
+        if p.returncode != 1 or "E0786" not in p.stderr:
+            raise RuntimeError(f"unexpected bad archive handling: {p.stderr}")
+    print("Verified metadata bytes, dependency replacement, guard lifetime and fallback")
+
+
 def check(root):
     env = benchmark.environment(STABLE)
     driver = DEST / "skyforge-rustc.exe"
@@ -1194,6 +1293,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(dir=ROOT / "target", prefix="compiler-test-") as tmp:
         claim_test(Path(tmp))
         cleanup_test(Path(tmp))
+        metadata_test(Path(tmp))
         check(Path(tmp))
         object_test(Path(tmp))
         lowering_test(Path(tmp))

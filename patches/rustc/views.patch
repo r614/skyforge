@@ -1,0 +1,43 @@
+diff --git a/driver/src/main.rs b/driver/src/main.rs
+--- a/driver/src/main.rs
++++ b/driver/src/main.rs
+@@ -26,6 +26,7 @@
+ use rustc_structures::CrateType;
+ 
+ mod batch;
++mod views;
+ mod lowering;
+ mod cpu;
+ mod functions;
+@@ -216,6 +217,7 @@
+                 &sess.target,
+             );
+             Box::new(Backend {
++                views: views::policy(sess, inner.name()),
+                 inputs,
+                 inner,
+                 trace,
+@@ -270,6 +272,7 @@
+ }
+ 
+ struct Backend {
++    views: Option<Arc<views::Policy>>,
+     inputs: Option<Arc<inputs::Stats>>,
+     incremental_link: bool,
+     link: Option<String>,
+@@ -307,6 +310,7 @@
+     }
+     fn metadata_loader(&self) -> Box<MetadataLoaderDyn> {
+         let loader = self.inner.metadata_loader();
++        let loader = views::select(&self.views, loader);
+         match &self.inputs {
+             Some(stats) => Box::new(inputs::Metadata(stats.clone(), loader)),
+             None => loader,
+@@ -382,6 +386,7 @@
+         } else {
+             self.inner.join_codegen(work, sess, incr, outputs, info)
+         };
++        views::report(&self.views);
+         rustc_interface::phases::mark("joined");
+         if self.incremental_link {
+             rustc_interface::stage::anchor(

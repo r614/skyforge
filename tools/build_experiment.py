@@ -18,6 +18,7 @@ from session_bench import BIN
 HOST = "x86_64-pc-windows-msvc"
 REV = "20ddd01716a87c0fcf06ae4752d85a4abc15bcdf"
 LLVM_BACKEND = "db5a883cf038c30af18de09151c86e295bfca022434f0f9c8f87c2d7bd005646"
+METADATA_LOADER = "cb11be9978528bdd6950b7c07c61a9ad914569cc0a20281cb7a564a7bae1881b"
 CRATES = ("rustc_incremental", "rustc_monomorphize", "rustc_interface", "rustc_driver_impl")
 PATCHES = ROOT / "patches/rustc"
 DEST = ROOT / "target/experiment/release"
@@ -34,7 +35,7 @@ def patch(stage, env):
         if b"\r\n" in raw:
             path.write_bytes(raw.replace(b"\r\n", b"\n"))
     isolated = dict(env, GIT_CEILING_DIRECTORIES=str(stage.parent))
-    for name in ("compiler", "partition", "driver", "phases"):
+    for name in ("compiler", "partition", "driver", "phases", "views"):
         data = (PATCHES / f"{name}.patch").read_bytes().replace(b"\r\n", b"\n")
         subprocess.run(["git", "-c", "core.autocrlf=false", "apply", "--no-index", "-"],
                        input=data, check=True, cwd=stage, env=isolated)
@@ -44,7 +45,7 @@ def patch(stage, env):
         shutil.copyfile(PATCHES / name, stage / "rustc_monomorphize/src" / name)
     for name in ("stage.rs", "cleanup.rs", "journal.rs", "receipt.rs", "phases.rs"):
         shutil.copyfile(PATCHES / name, stage / "rustc_interface/src" / name)
-    for name in ("batch.rs", "lowering.rs"):
+    for name in ("batch.rs", "lowering.rs", "views.rs"):
         shutil.copyfile(PATCHES / name, stage / "driver/src" / name)
 
 
@@ -65,6 +66,9 @@ def build(stage):
     backend = compiler / "rustc_codegen_llvm/src/back/llvm_backend.rs"
     if hashlib.sha256(backend.read_text("utf-8").encode()).hexdigest() != LLVM_BACKEND:
         raise RuntimeError("unknown LLVM backend implementation")
+    metadata = compiler / "rustc_codegen_ssa/src/back/metadata.rs"
+    if hashlib.sha256(metadata.read_text("utf-8").encode()).hexdigest() != METADATA_LOADER:
+        raise RuntimeError("unknown rlib metadata extraction")
     for name in CRATES:
         shutil.copytree(compiler / name, stage / name)
     patch(stage, env)

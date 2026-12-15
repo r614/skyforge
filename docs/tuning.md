@@ -133,6 +133,69 @@ The other traces cover [three worktrees](results/windows/tuning/phase256-local3.
 Each header records the first edit and session options. These profiling
 runs measure Skyforge alone.
 
+### Reserving less memory for dependency metadata
+
+At ten worktrees the compiler's median private commitment at the end
+of expansion fell from **800 to 520 MiB**. At codegen submission it
+fell from 1,003 to 722 MiB. The difference vanished when rustc released
+its context. The resident working set and elapsed time changed little.
+
+The pinned [metadata loader](https://github.com/rust-lang/rust/blob/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/compiler/rustc_codegen_ssa/src/back/metadata.rs)
+maps an entire rlib and returns a slice of it. Rustc's
+[mapping helper](https://github.com/rust-lang/rust/blob/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/compiler/rustc_data_structures/src/memmap.rs)
+uses copy-on-write views. [Windows charges commitment](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-mapviewoffile)
+for potential writes to the whole view. The distinction matters on
+a machine approaching its commit limit.
+
+The [experimental reader](../patches/rustc/views.rs) only handles a
+regular local NTFS archive for the x64 MSVC LLVM test target. It
+[denies writes and deletion](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew)
+through an open read handle, checks the resolved volume and retains the
+handle in the owner of the read-only view until after unmapping. A writer,
+redirection at the file, missing section, unsupported format or failed
+check sends the request to rustc. Dynamic libraries and standalone
+metadata files use rustc's usual paths. The experimental build pins the
+original loader source. There is no lookup of saved metadata by pathname.
+Keep this opt-in for private targets since a concurrent writer can be
+denied access while the compiler lives.
+
+The [verification run](results/windows/tuning/views256-verify3.jsonl)
+compared 4,404 returned sections byte for byte with the stock loader
+over six changed compilations. Each compiler mapped 734 archives totaling
+1,690 MB and selected 501 MB of metadata, counting repeated loads. These
+are logical view sizes. The [tests](../tools/check_experiment.py) also
+replace a dependency at the same path, exercise a conflicting writer and
+a hard link, retain a clone after dropping the first slice, and check
+the diagnostic from a malformed library.
+
+Both arms below use the same isolated driver with phase counters.
+Each pair ran in the order shown, three edits at three worktrees and
+six at ten. Times are seconds. Private and resident memory are sampled
+peaks in GiB. The job peak is Windows' high-water commitment over
+the whole arm, including entry.
+
+| Worktrees | Loader | Wall | Job CPU | rustc CPU | Private | Resident | Job peak | Total wall | Total CPU |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 3 | [Original](results/windows/tuning/views256-base3.jsonl) | 3.95 | 13.12 | 11.09 | 3.08 | 2.21 | 3.27 | 11.98 | 40.80 |
+| 3 | [Read-only](results/windows/tuning/views256-read3.jsonl) | 4.01 | 13.41 | 11.12 | 2.27 | 2.20 | 2.45 | 12.18 | 41.20 |
+| 10 | [Read-only](results/windows/tuning/views256-read10.jsonl) | 8.09 | 77.34 | 67.90 | 7.43 | 7.18 | 7.80 | 49.87 | 487.56 |
+| 10 | [Original](results/windows/tuning/views256-base10.jsonl) | 8.02 | 76.90 | 66.80 | 10.18 | 7.18 | 10.55 | 49.90 | 484.83 |
+
+The change reduced job peak commitment by 2.75 GiB at ten. Total CPU
+rose 0.6%. To repeat on [prepared targets](scaling.md#repeating-the-compiler-experiments),
+run the following in PowerShell. Use separate output files for each command.
+
+```powershell
+$base = 'tools/scaling.py','run','--root','target/sf-scale','--modes','session',
+        '--cpu-profile','--timeline','--phase-profile','--graph-writes','checkpoint',
+        '--incremental-link','--object-batch','fused','--stage-objects','digest'
+python @base --count 3 --rounds 2 --first-edit 7830 --metadata-view verify
+python @base --count 3 --rounds 3 --first-edit 7833
+python @base --count 3 --rounds 3 --first-edit 7837 --metadata-view read
+python @base --count 10 --rounds 6 --first-edit 7841 --metadata-view read
+python @base --count 10 --rounds 6 --first-edit 7848
+```
+
 ### Can the compiler avoid rewriting unchanged graph bytes?
 
 After seven edited waves, a [block comparison](results/windows/tuning/state-compare.jsonl)

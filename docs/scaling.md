@@ -1010,6 +1010,11 @@ for the session. Use `control` to measure the same compiler without the
 corresponding hook.
 
 * `--graph-writes control|compare|verify|checkpoint` selects the save policy.
+* `--phase-profile` records [CPU and memory at compiler boundaries](tuning.md#separating-the-calling-thread-from-backend-work).
+  Pass the resulting JSONL file to `python tools/phase_costs.py`.
+* `--metadata-view read|verify` enables [read-only NTFS rlib mappings](tuning.md#reserving-less-memory-for-dependency-metadata).
+  Verification compares the metadata bytes with the original loader.
+  The summary sums loads and logical byte counts over all worktrees and waves.
 * `--object-batch control|after|overlap|fused` selects the copy strategy.
   The fused strategy requires digest staging.
 * `--stage-objects [directory|tag|group|delta|digest|journal]` requires

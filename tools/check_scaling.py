@@ -392,6 +392,20 @@ class Scaling(unittest.TestCase):
         self.assertEqual(metrics, dict(wall_s=1.25, cpu_s=5, peak_private_gib=2, sample_gap_ms=2.75,
                                        compiler_cpu_s=2.6, linker_cpu_s=0.9, cargo_cpu_s=1.3))
 
+    def test_metadata_measurements(self):
+        row = dict(mapped_rlibs=5, verified_rlibs=5, fallback_rlibs=1, archive_bytes=2048, section_bytes=800)
+        line = "skyforge: measurements " + " ".join(f"{k}={v}" for k, v in row.items())
+        self.assertEqual(scaling.measurement(line, *scaling.VIEW_FIELDS), row)
+        scaling.check_views([row], 1, "verify")
+        read = dict(row, verified_rlibs=0)
+        scaling.check_views([read], 1, "read")
+        for views, mode in [([row], "read"), ([read], "verify"), ([row], "unknown"), ([], "verify"),
+                            ([None], "verify"), ([dict(row, verified_rlibs=4)], "verify"),
+                            ([dict(row, fallback_rlibs=-1)], "verify"), ([dict(row, archive_bytes=1)], "verify"),
+                            ([dict(row, section_bytes=0)], "verify"), ([dict(row, verified_rlibs=True)], "verify")]:
+            with self.assertRaises(ValueError):
+                scaling.check_views(views, 1, mode)
+
     def test_compiler_phases(self):
         import phase_costs
         text = ""
