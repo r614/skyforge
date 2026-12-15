@@ -209,6 +209,94 @@ by LLVM, LINK and Cargo, bitcode, filesystem metadata and other
 rustc paths. Bytes here describe operations at the application
 level. They cannot establish physical disk traffic or CPU savings.
 
+#### Direct counts on the Cargo fixture
+
+On Windows x64 we changed one function in each of three warm worktrees
+six times, through the final link. We tested four ways of supplying
+the same compiler-selected native objects to LINK. All runs used
+the same build of the isolated compiler, incremental release settings,
+256 codegen units, the six-edit checkpoint interval and direct bitcode
+reads during deferrals. Each row comes from a separate session with
+an opening build outside the six edits. Every edit passed its value
+check and every final executable passed 187 tests.
+
+| Input policy | Opening s | Median edit s | Six edits s | Job CPU s | rustc CPU s | Median private WS GiB | Object span ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [Private copies](results/windows/tuning/inputs256-scratch3.jsonl) | 8.28 | 3.98 | 24.34 | 79.22 | 68.78 | 1.62 | 383 |
+| [Temporary hardlinks](results/windows/tuning/inputs256-fused3.jsonl) | 5.88 | 3.89 | 25.79 | 76.44 | 65.84 | 1.66 | 218 |
+| [Retained by content](results/windows/tuning/inputs256-retained3.jsonl) | 6.11 | 3.65 | 22.27 | 72.19 | 61.48 | 1.66 | 51 |
+| [Session filenames](results/windows/tuning/inputs256-linked3.jsonl) | 6.05 | 3.61 | 22.19 | 70.70 | 60.95 | 1.65 | 28 |
+
+Job and rustc CPU are totals for the six edits. Private WS measures
+the peak resident pages private to each process, summed at each sample.
+Object span is the median per-compiler time between the first and last
+batched object materialization events. It overlaps other work. The
+temporary hardlink run had a 6.10 s fifth edit. The two fastest
+medians differ by 40 ms, too little to choose between them here.
+
+Across the timed edits the adapter recorded the following operations.
+Object links include the additional names for full checkpoint writes.
+Alias links refer to the bounded content directory or private session
+slots. The retained baseline directory was already populated.
+
+| Worktrees | Change | Input policy | Copies | MiB copied | MiB hashed | Object links | Alias links |
+| ---: | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 3 | Function | Private copies | 4,572 | 172.63 | 172.63 | 762 | 0 |
+| 3 | Function | Temporary hardlinks | 0 | 0 | 172.63 | 5,334 | 0 |
+| 3 | Function | Retained by content | 0 | 0 | 344.15 | 780 | 0 |
+| 3 | Function | Session filenames | 18 | 1.11 | 173.45 | 762 | 54 |
+| 10 | Function | [Retained by content](results/windows/tuning/inputs256-retained10.jsonl) | 0 | 0 | 837.96 | 2,600 | 0 |
+| 10 | Function | [Session filenames](results/windows/tuning/inputs256-linked10.jsonl) | 60 | 3.71 | 578.15 | 2,540 | 510 |
+| 10 | Module | [Session filenames with groups](results/windows/tuning/inputs256-module10.jsonl) | 90 | 4.30 | 579.49 | 2,490 | 517 |
+
+At ten worktrees, retained names avoided all private object copies and
+all new aliases. Validation still hashed 837.96 MiB. A content match
+under a different file identity requires hashing both guarded files.
+Session filenames used fewer hashes but required fresh private inputs
+when an earlier use of a name could have presented different bytes
+to LINK. Never retimestamp an immutable hardlink to avoid such a copy.
+
+On the ten-way function edits, the two policies took 7.27 and 6.41 s
+per median wave respectively. Job CPU across six waves was nearly
+identical at 385.64 and 386.45 s. Including the opening build gives
+57.83 and 61.46 s. The median object spans were 91 and 56 ms.
+These comparisons include run-to-run variation.
+
+With the same operations counted for the module edit, limiting concurrency
+reduced CPU and peak resident memory at a cost in wall time.
+
+| Ten worktrees | Median edit s | Six edits s | Job CPU s | rustc CPU s | Median private WS GiB | Job peak GiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| [Session defaults](results/windows/tuning/inputs256-module10.jsonl) | 8.23 | 47.32 | 496.59 | 437.30 | 5.54 | 7.57 |
+| [Five compiler slots](results/windows/tuning/inputs256-budget10.jsonl) | 11.31 | 64.70 | 385.16 | 334.72 | 3.05 | 4.17 |
+| [Limit the backend](results/windows/tuning/inputs256-backend10.jsonl) | 8.95 | 50.98 | 445.48 | 389.09 | 5.35 | 7.19 |
+
+Job peak includes opening and unchanged commands. Use the
+[paired measurements](scaling.md) for comparisons to unrestricted
+Cargo and sccache. The setup and the `--bitcode` driver are
+[the same as in those runs](scaling.md#retained-objects-and-stable-linker-filenames).
+These are the individual commands in run order. The example omits
+output redirection. Save stdout as JSONL for `tools/input_costs.py`.
+
+```powershell
+$inputs = 'tools/scaling.py','run','--root','target/sf-scale','--rounds','6',
+          '--modes','session','--cpu-profile','--timeline','--input-io',
+          '--graph-writes','checkpoint','--checkpoint-interval','6',
+          '--incremental-link','--metadata-view','read','--phase-profile',
+          '--compact-resolver','--release-graph','--borrow-bitcode'
+$slots = '--object-batch','slots','--stage-objects','journal'
+$module = '--cgu-groups','pool','--edit-pattern','module'
+python @inputs @slots @module --count 10 --first-edit 8500
+python @inputs @slots @module --count 10 --first-edit 8507 --jobs 5
+python @inputs @slots @module --count 10 --first-edit 8514 --phase-limit backend
+python @inputs @slots --count 10 --first-edit 8521
+python @inputs --stage-objects digest --object-batch retain --count 10 --first-edit 8528
+python @inputs --stage-objects digest --object-batch scratch --count 3 --first-edit 8535
+python @inputs --stage-objects digest --object-batch fused --count 3 --first-edit 8542
+python @inputs --stage-objects digest --object-batch retain --count 3 --first-edit 8549
+python @inputs @slots --count 3 --first-edit 8556
+```
+
 ### Keeping linker inputs across commands
 
 Creating and removing thousands of hard links took appreciable kernel
