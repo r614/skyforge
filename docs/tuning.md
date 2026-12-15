@@ -841,6 +841,126 @@ python @base @ten --first-edit 8329
 python @base @ten --first-edit 8336 --owner-hash reuse
 ```
 
+### Opening a baseline in a different checkout
+
+The normal sharing wrapper creates a private history before invoking
+rustc. It tries to hardlink closed native objects and copies compiler
+metadata and pre-LTO bitcode. The direct-read experiment lets the pinned
+Windows compiler use the donor as its previous session just once.
+It holds the producer's shared lock while reading, checks the session
+shape and work product names and keeps file handles open to exclude data
+writers. The compiler writes the next complete checkpoint into a new
+private directory. A second edit uses that directory.
+
+This is an opt-in experiment for trusted, local NTFS stores. It depends
+on the **pinned compiler's** use of distinct previous and working
+directories. It excludes reusable compiler workers, custom linkers,
+semantic restores and the experimental incremental linker. A rejected
+candidate builds privately. Unknown layouts, busy files and bad headers
+must not cause the producer to be deleted. A selected donor is only a
+candidate until rustc loads it. The driver does not authenticate caches
+from other users or sandbox code in a build.
+
+#### What the copy costs
+
+The [runner](../tools/bench_seeds.py) times three concurrent Cargo library
+test builds through `--no-run`. It uses the same regular release linker
+and warm dependencies for both arms. Each wave starts with three missing
+private incremental histories. A single 517-file, 159.85 MiB baseline is
+renamed into each isolated store between waves. The runner checks file
+IDs, timestamps, lengths and SHA-256 digests of the donor after every wave,
+requires successful graph decoding, checks independent metadata file IDs
+and runs all 187 tests on every resulting executable outside the timer.
+Each of four distinct edits ran once per arm, alternating the order in
+pairs. Ordinary private *warm edit* results are a separate experiment.
+
+The pilot let one of the timed checkouts supply the baseline. In the main
+comparison all three checkouts differed from the fourth donor. The reduced
+memory experiment enables the read-only graph and dependency metadata
+views, compact resolver and earlier graph release on **both** paths.
+
+| Setup | Path | Median wave (s) | Four waves (s) | Job CPU (s) | rustc CPU (s) | LINK CPU (s) | Read / write (MiB) | Peak private resident (GiB) | Peak private commit (GiB) | Private GiB·s resident |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [Pilot](results/windows/tuning/direct256-root3.jsonl) | Fork | 14.33 | 57.32 | 93.55 | 85.41 | 4.21 | 1,514 / 900 | 2.16 | 3.19 | 17.78 |
+| Pilot | Direct | 12.87 | 51.49 | 92.34 | 84.98 | 4.15 | 1,064 / 449 | 2.16 | 3.24 | 16.61 |
+| [Separate donor](results/windows/tuning/direct256-away3.jsonl) | Fork | 15.78 | 63.49 | 129.10 | 122.63 | 3.21 | 1,202 / 907 | 2.66 | 4.04 | 23.23 |
+| Separate donor | Direct | 14.65 | 58.49 | 129.66 | 123.27 | 3.33 | 752 / 457 | 2.88 | 4.18 | 23.19 |
+| [Reduced memory](results/windows/tuning/direct256-lean3.jsonl) | Fork | 15.81 | 63.47 | 129.09 | 122.22 | 3.18 | 1,202 / 907 | 2.58 | 3.13 | 18.98 |
+| Reduced memory | Direct | 14.53 | 57.92 | 129.08 | 123.02 | 3.19 | 752 / 457 | 2.82 | 3.31 | 19.55 |
+
+Except for the four-wave wall sum, each column is a median over four
+waves. I/O counts are logical transfers recorded by the Windows Job.
+The separate donor saved 451 MiB of writes and about 1.13 seconds per
+wave. Total Job CPU across four waves was 517.20 seconds for the fork
+and 518.64 seconds for direct reads. Removing the fork did not remove
+the compilation. Peak resident memory increased as the compiler phases
+overlapped more. Releasing state earlier reduced the area under the
+memory curve and peak commit but left a resident peak above the regular
+fork. This is one reason direct reads remain opt-in.
+
+In each separate-donor wave, 546 of 768 native objects retained donor
+file identities in **both** arms. Of 768 pre-LTO files, 666 retained
+donor identities on the direct path and zero on the fork path. Across
+three private checkpoints the native files totaled 67.20 MiB logically,
+of which 45.00 MiB shared donor IDs on the direct path and 15.37 MiB on
+the fork path. The three new graphs, query caches and work product
+indexes occupied 412.84 MiB of private bytes in each arm. File identities
+measure physical sharing. Copies can still be reused by LLVM.
+
+#### Compiler concurrency for the first private build
+
+The following shorter comparisons used two paired edits per row, on
+three different checkouts with a fourth donor. Each ran with the reduced
+memory options. The budget is `CARGO_BUILD_JOBS` per checkout after
+priming. There was no global change to the user's Cargo configuration.
+
+| Jobs per checkout | Path | Median wave (s) | Job CPU (s) | rustc CPU (s) | Peak private resident (GiB) | Private GiB·s resident |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| [8](results/windows/tuning/direct256-jobs8.jsonl) | Fork | 14.86 | 121.71 | 114.84 | 2.56 | 17.28 |
+| 8 | Direct | 13.46 | 122.12 | 115.76 | 2.71 | 17.40 |
+| [6](results/windows/tuning/direct256-jobs6.jsonl) | Fork | 15.24 | 115.63 | 108.33 | 2.54 | 17.57 |
+| 6 | Direct | 13.75 | 116.20 | 109.84 | 2.68 | 17.42 |
+| [4](results/windows/tuning/direct256-jobs4.jsonl) | Fork | 16.33 | 100.61 | 93.13 | 2.51 | 18.60 |
+| 4 | Direct | 14.81 | 100.72 | 94.59 | 2.62 | 18.47 |
+
+The fastest option had eight jobs. The four-job direct run had both
+lower CPU and a slightly lower peak than the earlier unrestricted
+15.78 s fork. At the **same** job budget the direct path still peaked
+higher. The job limit affects the computation as well as the overlap.
+All six short series retained 549 native object names per wave against
+546 in the unrestricted trials. These small trials do not justify a
+global default.
+
+The six- and four-job profiles also compared every native file with the
+donor by name and SHA-256 after timing. In every wave, 741 of 768 native
+objects and 747 of 768 pre-LTO files matched by bytes. Direct reads
+retained 549 and 666 file identities respectively. The recorded colors
+after codegen submission were green for all 256 units per build, even
+when work had clearly taken place. A final green count cannot measure
+avoided computation. Neither the observation nor a matching post-build
+hash authorizes reuse.
+
+#### Reproduce the direct-read comparison
+
+Use the Windows Cargo fixture from [the scaling guide](scaling.md) with
+at least four checkouts, the profiling Python environment and the
+experimental driver built with `--bitcode`. All setups share the private
+`target/seed` dependency directory inside each benchmark checkout. The optional `--prime-cache`
+uses a private sccache server for preparation and shuts it down before
+the timed commands.
+
+```powershell
+$seed = 'tools/bench_seeds.py','--root','target/sf-scale','--count','3','--pairs','4','--prime-cache'
+python @seed --first-edit 8650 --include-producer > target/direct256-root3.jsonl
+python @seed --first-edit 8660 > target/direct256-away3.jsonl
+python @seed --first-edit 8670 --lean --graph-read read > target/direct256-lean3.jsonl
+$lean = '--pairs','2','--lean','--graph-read','read'
+python @seed @lean --first-edit 8680 --cargo-jobs 8 > target/direct256-jobs8.jsonl
+python @seed @lean --first-edit 8684 --cargo-jobs 6 --observe > target/direct256-jobs6.jsonl
+python @seed @lean --first-edit 8688 --cargo-jobs 4 --observe > target/direct256-jobs4.jsonl
+python tools/bench_seeds.py --summarize target/direct256-away3.jsonl
+```
+
 ### Opening the previous graph without a private copy
 
 Rust's pinned Windows file mapping for incremental state reserves private

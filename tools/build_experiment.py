@@ -76,7 +76,7 @@ def patch(stage, env, *, owners=False, candidates=False):
     isolated = dict(env, GIT_CEILING_DIRECTORIES=str(stage.parent))
     patches = ["compiler", "partition", "driver", "phases", "views", "gate", "kept", "release", "resolver",
                "reading", "seed", "seed_driver"]
-    for name in ("graph.rs", "spare.rs", "seed.rs", "window.rs"):
+    for name in ("graph.rs", "spare.rs", "seed.rs", "window.rs", "causes.rs"):
         (stage / "rustc_incremental/src" / name).write_bytes((PATCHES / name).read_bytes().replace(b"\r\n", b"\n"))
     shutil.copyfile(PATCHES / "reading.rs", stage / "rustc_incremental/src/persist/reading.rs")
     if candidates:

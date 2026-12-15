@@ -21,6 +21,37 @@ BASE = Path(__file__).resolve().parents[1] / "docs/results/windows"
 
 
 class Scaling(unittest.TestCase):
+    def test_seed_pairs(self):
+        import bench_seeds as seeds
+        self.assertEqual(list(seeds.design(12, 4)), [
+            ("fork", 12), ("direct", 13), ("direct", 12), ("fork", 13),
+            ("direct", 14), ("fork", 15), ("fork", 14), ("direct", 15)])
+        trace = ("skyforge: measurements observed_cgus=7 observed_green=5\n"
+                 "skyforge: previous red path 2 CompileCodegenUnit.unknown\n")
+        self.assertEqual(seeds.causes(trace)["observed_green"], 5)
+        with self.assertRaises(ValueError):
+            seeds.causes(trace.replace("path 2", "path 1"))
+        data = BASE / "tuning/direct256-away3.jsonl"
+        fork, direct = seeds.summaries(data)
+        self.assertEqual((fork["mode"], direct["mode"]), ("fork", "direct"))
+        self.assertEqual(fork["pairs"], direct["pairs"])
+        self.assertFalse(fork["include_producer"])
+        header, *rows = map(json.loads, data.read_bytes().splitlines())
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "seed.jsonl"
+
+            def reject(samples):
+                path.write_text("\n".join(map(json.dumps, [header, *samples])), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    list(seeds.summaries(path))
+
+            reject(rows[:-1])
+            reject([rows[1], rows[0], *rows[2:]])
+            for invalid in (dict(edit=5), dict(donor_unchanged=False), dict(same_object=10000),
+                            dict(tests_sha256="a" * 64), dict(tests_passed=0), dict(selections=[None] * 3),
+                            dict(graph_reads=None), dict(shared_native_bytes=-1), dict(events_us=[])):
+                reject([rows[0], dict(rows[1], **invalid), *rows[2:]])
+
     def test_process_label_uses_command_line_only_for_rustc(self):
         def exited():
             raise OSError("process already exited")

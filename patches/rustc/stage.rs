@@ -4,6 +4,7 @@
 use crate::interface::Config;
 extern crate blake3;
 use rustc_codegen_ssa::{CompiledModules, CrateInfo};
+pub use rustc_incremental::graph::causes;
 pub use rustc_incremental::graph::direct_seed;
 pub use rustc_incremental::graph::transient;
 use rustc_middle::dep_graph::WorkProductMap;

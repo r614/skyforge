@@ -231,10 +231,16 @@ impl Reader {
         Ok(opened)
     }
 
-    pub(super) fn decode<T>(&mut self, decode: impl FnOnce() -> T) -> T {
+    pub(super) fn decode(
+        &mut self,
+        decode: impl FnOnce() -> std::sync::Arc<rustc_middle::dep_graph::SerializedDepGraph>,
+    ) -> std::sync::Arc<rustc_middle::dep_graph::SerializedDepGraph> {
         let start = self.trace.then(Instant::now);
         let graph = decode();
         self.decode_us = start.map(|t| t.elapsed().as_micros());
+        if self.trace {
+            crate::graph::causes::observe(&graph);
+        }
         graph
     }
 }

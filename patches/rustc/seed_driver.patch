@@ -1,6 +1,17 @@
 diff --git a/driver/src/main.rs b/driver/src/main.rs
 --- a/driver/src/main.rs
 +++ b/driver/src/main.rs
+@@ -351,6 +351,10 @@
+                         .filter(|unit| tcx.dep_graph.is_green(&unit.codegen_dep_node(tcx)))
+                         .count();
+                     eprintln!("skyforge: backend cgus={} green_cgus={green}", units.len());
++                    rustc_interface::stage::causes::report(
++                        tcx,
++                        units.iter().map(|unit| unit.codegen_dep_node(tcx)),
++                    );
+                 });
+             }
+         }
 @@ -446,6 +446,22 @@
      if link.is_some() {
          args.remove(1);
