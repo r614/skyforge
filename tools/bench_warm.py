@@ -25,6 +25,21 @@ def bench(args):
     windows = sys.platform == "win32"
     if args.incremental_link and not windows:
         raise ValueError("this linker trial needs Windows MSVC")
+    if args.timeline and not windows:
+        raise ValueError("timeline sampling needs Windows Job counters")
+    profile, changes = [], []
+    if args.study != "local":
+        if args.project != "cargo" or not windows:
+            raise ValueError("the experimental placement studies use Cargo on Windows MSVC")
+        if args.study == "module":
+            changes = ["--edit-pattern", "module", "--cgu-groups", "caller"]
+            scaling.launcher({"SKYFORGE_CGU_GROUPS": "caller"})
+        elif args.study == "function64":
+            profile = ["--codegen-units", "64"]
+            changes = ["--isolate-cgu", "one"]
+            scaling.launcher({"SKYFORGE_CGU_ISOLATION": "one"})
+        else:
+            raise ValueError("unknown study")
     if windows:
         import psutil  # Fail before priming if the measurement dependency is missing.
 
@@ -32,11 +47,12 @@ def bench(args):
         cmd = [sys.executable, "-u", Path(scaling.__file__), action, *options, "--root", args.root]
         subprocess.run(cmd, check=True, stdout=output)
 
+    link = ["--incremental-link"] if args.incremental_link else []
     if not args.prepared:
         paths = ["--worktrees-root", args.worktrees_root] if args.worktrees_root else []
         step("prepare", args.project, "--count", str(max(widths)), *paths)
-        step("prime", "--count", str(max(widths)), "--batch", str(args.batch),
-             *(["--incremental-link"] if args.incremental_link else []))
+        if not changes:
+            step("prime", "--count", str(max(widths)), "--batch", str(args.batch), *link)
     else:
         info, _, _, trees = scaling.load(args.root, scaling.environment(args.root))
         if info["project"] != args.project or len(trees) < max(widths):
@@ -47,11 +63,15 @@ def bench(args):
     files = []
     first = args.first_edit
     for width in widths:
+        if changes and (not args.prepared or files):
+            # Start each width from warm ordinary rustc placement. An earlier
+            # width can leave both a grouping hint and a different last edit.
+            step("prime", "--count", str(width), "--batch", str(args.batch), *profile, *link)
         path = results / f"warm-{width}.jsonl"
         with path.open("xb") as out:
             step("run", "--count", str(width), "--rounds", str(args.rounds),
                  "--first-edit", str(first), *(["--cpu-profile"] if windows else []),
-                 *(["--incremental-link"] if args.incremental_link else []), output=out)
+                 *(["--timeline"] if args.timeline else []), *profile, *changes, *link, output=out)
         for row in scaling.summaries(path):
             scaling.oss.emit(**row)
         files.append(path)
@@ -72,8 +92,11 @@ if __name__ == "__main__":
     parser.add_argument("--batch", type=int, default=3, help="parallelism during priming only")
     parser.add_argument("--rounds", type=int, default=6)
     parser.add_argument("--first-edit", type=int, default=1)
+    parser.add_argument("--study", choices=("local", "module", "function64"), default="local",
+                        help="ordinary local edits, helper submodules or 64-unit function isolation")
     parser.add_argument("--incremental-link", action="store_true",
                         help="measure experimental MSVC linking in the Skyforge arm only")
+    parser.add_argument("--timeline", action="store_true", help="include detailed Windows resource samples")
     parser.add_argument("--prepared", action="store_true",
                         help="use already primed targets with an unused edit range")
     options = parser.parse_args()

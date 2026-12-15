@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+import bench_warm
 import render_scaling
 import rotating
 import scaling
@@ -308,6 +309,63 @@ class Scaling(unittest.TestCase):
         self.assertIn("--no-run", render_scaling.render([path]))
         with self.assertRaises(ValueError):
             render_scaling.render([path, path])
+
+    def test_experimental_reports(self):
+        control = BASE / "warm-3.jsonl"
+        isolated = BASE / "tuning/unit64-matched.jsonl"
+        config, rows, _ = render_scaling.compact(isolated)
+        self.assertEqual(config["study"], "function64")
+        self.assertEqual(set(row["linkage"] for row in rows), {"compact"})
+        with self.assertRaises(ValueError):
+            render_scaling.render([control, isolated])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "module.jsonl"
+            head, *rows = map(json.loads, control.read_text("utf-8").splitlines())
+            head.update(edit_pattern="module", session_options={"SKYFORGE_CGU_GROUPS": "caller"})
+            for row in rows:
+                if row["scenario"] == "edit":
+                    row["edited_sites"] = [rotating.SITES[rotating.site(i, row["trial"])] for i in range(3)]
+                if row["mode"] == "session" and row["scenario"] != "unchanged":
+                    row["layouts"] = [None] * 3
+            path.write_text("\n".join(map(json.dumps, [head, *rows])), "utf-8")
+            self.assertEqual(render_scaling.compact(path)[0]["study"], "module")
+            with self.assertRaises(ValueError):
+                render_scaling.render([control, path])
+            report = render_scaling.render([isolated, path, control], collection=True)
+            for key in ("local", "module", "function64"):
+                self.assertIn(f'"study":"{key}"', report)
+            self.assertIn('id="repeats"', report)
+            with self.assertRaises(ValueError):
+                render_scaling.render([control, isolated, isolated], collection=True)
+            head["logical_cpus"] += 1
+            path.write_text("\n".join(map(json.dumps, [head, *rows])), "utf-8")
+            with self.assertRaises(ValueError):
+                render_scaling.render([control, path], collection=True)
+
+    def test_canonical_study_commands(self):
+        for study in ("local", "module", "function64"):
+            with self.subTest(study=study), tempfile.TemporaryDirectory() as tmp:
+                args = SimpleNamespace(study=study, project="cargo", root=Path(tmp), batch=1,
+                                       widths=[3, 5], rounds=6, first_edit=100, prepared=False,
+                                       incremental_link=False, timeline=True, worktrees_root=None)
+                with (patch.object(bench_warm, "sys", SimpleNamespace(platform="win32", executable="python",
+                                                                     stderr=StringIO())),
+                      patch.dict("sys.modules", {"psutil": object()}),
+                      patch("bench_warm.shutil.which", return_value="sccache"),
+                      patch("bench_warm.subprocess.run") as run, patch("bench_warm.render", return_value="ok"),
+                      patch("scaling.summaries", return_value=()), patch("scaling.launcher"),
+                      patch.object(Path, "is_file", return_value=True)):
+                    bench_warm.bench(args)
+                steps = [call.args[0][3:] for call in run.call_args_list]
+                prime = [s for s in steps if s[0] == "prime"]
+                timed = [s for s in steps if s[0] == "run"]
+                self.assertEqual(len(prime), 1 if study == "local" else 2)
+                self.assertEqual([s[s.index("--first-edit") + 1] for s in timed], ["100", "107"])
+                for s in prime + timed:
+                    self.assertEqual("--codegen-units" in s, study == "function64")
+                    self.assertEqual("--timeline" in s, s[0] == "run")
+                    self.assertEqual("--cgu-groups" in s, s[0] == "run" and study == "module")
+                    self.assertEqual("--isolate-cgu" in s, s[0] == "run" and study == "function64")
 
     def test_linker_comparisons(self):
         compact = BASE / "warm-3.jsonl"

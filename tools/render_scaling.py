@@ -29,23 +29,36 @@ def compact(path):
     summary = list(scaling.summaries(path))
     with path.open(encoding="utf-8-sig") as stream:
         info, *rows = map(json.loads, stream)
-    options = info.get("session_options", {})
+    options = info.get("session_options", {}).copy()
+    incremental = options.pop("SKYFORGE_MSVC_INCREMENTAL", None)
+    pattern = info.get("edit_pattern", "single")
+    units = info.get("codegen_units")
+    if pattern == "single" and units is None and not options:
+        study = "local"
+    elif (info["project"] == "cargo" and pattern == "module" and units is None
+          and options == {"SKYFORGE_CGU_GROUPS": "caller"}):
+        study = "module"
+    elif (info["project"] == "cargo" and pattern == "single" and units == 64
+          and options == {"SKYFORGE_CGU_ISOLATION": "one"}):
+        study = "function64"
+    else:
+        raise ValueError(f"unknown comparison settings in {path}")
     if (set(info["modes"]) != set(scaling.TARGETS)
-            or info.get("edit_pattern", "single") != "single"
-            or options not in ({}, {"SKYFORGE_MSVC_INCREMENTAL": "force"})
+            or incremental not in (None, "force")
             or info.get("diagnostics") or info.get("host_opt_level") is not None
-            or info.get("codegen_units") is not None or info.get("lto_off")):
-        raise ValueError(f"expected the three default modes in {path}")
+            or info.get("lto_off")):
+        raise ValueError(f"expected three matched modes in {path}")
     if not info.get("cpu_profile") or "memory_bytes" not in info:
         raise ValueError(f"record {path} on Windows with --cpu-profile")
     config = {k: info[k] for k in ("project", "revision", "lock_sha256", "command", "rustc",
                                    "cargo", "sccache", "platform", "logical_cpus", "memory_bytes",
                                    "profile", "rounds", "psutil")}
     config["tests"] = next(r["tests_sha256"] for r in rows if r["full"])
+    config["study"] = study
     for group in summary:
         selected = [r for r in rows if r["scenario"] == group["scenario"] and r["mode"] == group["mode"]]
-        group["linkage"] = "incremental" if options else "compact"
-        if options and group["mode"] == "session":
+        group["linkage"] = "incremental" if incremental else "compact"
+        if incremental and group["mode"] == "session":
             if any(len(r.get("ilk_bytes", [])) != info["agents"] or min(r["ilk_bytes"]) <= 0
                    for r in selected):
                 raise ValueError(f"missing MSVC linker database sizes in {path}")
@@ -60,19 +73,38 @@ def compact(path):
     return config, summary, info["binaries"]
 
 
-def render(paths):
-    data = sorted((compact(p) for p in paths), key=lambda pair: pair[1][0]["agents"])
+def comparison(data):
     config = data[0][0]
     labels = {(item[1][0]["agents"], item[1][0]["linkage"]) for item in data}
     widths = {n for n, _ in labels}
     if (any(item[0] != config for item in data) or len(labels) != len(data)
             or len(widths) * len({kind for _, kind in labels}) != len(labels)):
         raise ValueError("different fixtures, machines, toolchains, tests or duplicate widths")
-    result = dict(runs=[row for _, groups, _ in data for row in groups],
-                  rebuilt=any(x[2] != data[0][2] for x in data),
-                  project=config["project"], rev=config["revision"][:9], cores=config["logical_cpus"],
-                  ram=round(config["memory_bytes"] / 2**30), compiler=config["rustc"].splitlines()[0],
-                  command=" ".join(config["command"]), cache=config["sccache"])
+    return dict(runs=[row for _, groups, _ in data for row in groups],
+                rebuilt=any(x[2] != data[0][2] for x in data),
+                project=config["project"], study=config["study"], rev=config["revision"][:9],
+                cores=config["logical_cpus"], ram=round(config["memory_bytes"] / 2**30),
+                compiler=config["rustc"].splitlines()[0], command=" ".join(config["command"]),
+                cache=config["sccache"])
+
+
+def render(paths, *, collection=False):
+    # Different edit sequences have different Cargo baselines. Never
+    # combine samples across studies, even in a multi-study report.
+    studies = {}
+    common = None
+    for path in paths:
+        item = compact(path)
+        config = item[0]
+        key = {k: v for k, v in config.items() if k not in ("study", "rounds")}
+        if common is not None and common != key:
+            raise ValueError("different fixtures, machines, toolchains or tests")
+        common = key
+        studies.setdefault(config["study"], []).append(item)
+    if not studies or (len(studies) != 1 and not collection):
+        raise ValueError("expected a single study unless --collection is selected")
+    result = [comparison(sorted(studies[study], key=lambda pair: pair[1][0]["agents"]))
+              for study in ("local", "module", "function64") if study in studies]
     return PAGE.replace("__DATA__", json.dumps(result, separators=(",", ":")).replace("<", "\\u003c"))
 
 
@@ -91,6 +123,8 @@ padding:9px 14px;border-radius:7px;cursor:pointer}button[aria-pressed=true]{back
 button:focus-visible,select:focus-visible{outline:3px solid #cf7917}#cases{display:flex;gap:6px;flex-wrap:wrap}
 section{background:white;border:1px solid #d9e1e6;border-radius:13px;margin-bottom:16px;padding:22px 26px}
 .heading{display:flex;align-items:baseline;gap:13px;justify-content:space-between;flex-wrap:wrap}
+.choices{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap;margin-top:15px}
+.choices label{max-width:100%}select{max-width:100%}#total td,#total th{text-align:right}
 .group{margin-top:18px;padding-top:12px;border-top:1px solid #e1e8ed}.group strong{display:block;margin-bottom:8px}
 .row{display:grid;grid-template-columns:140px minmax(60px,1fr) 98px 88px;align-items:center;gap:8px;margin:9px 0}
 .bar{position:relative;background:#edf2f5;height:15px;border-radius:3px}.fill{background:var(--color);height:100%;border-radius:3px}
@@ -116,13 +150,23 @@ font-size:12px;gap:4px}button,select{padding:8px 7px;font-size:12px}#cases{gap:4
 </style></head><body><main>
 <header><b>Skyforge / Build measurements</b><small id="host"></small></header>
 <h1>Concurrent warm builds</h1>
+<div class="choices">
+<label id="studyLabel">Edit pattern <select id="study"></select></label>
+<label id="linkageLabel">Comparison <select id="linkage"></select></label></div>
 <p id="description"></p><code id="command"></code>
-<p><label id="linkageLabel">Comparison <select id="linkage"></select></label></p>
 <p id="warning" hidden>Development only. Skyforge uses incremental MSVC linking without dead-code removal or identical-code folding. This produces larger executables. Each comparison has its own Cargo and sccache measurements.</p>
 <nav><div id="cases" role="group" aria-label="Build scenario"></div>
 <label>Measure <select id="metric"></select></label></nav>
 <section aria-live="polite"><div class="heading"><h2 id="title"></h2><small id="legend"></small></div>
 <div id="chart"></div><p id="note"></p></section>
+<section id="cumulative">
+<div class="heading"><h2>Including the opening build</h2>
+<label>Subsequent edits <select id="repeats"></select></label></div>
+<p id="sumLabel"></p>
+<div class="scroll"><table id="total"><thead><tr><th>Worktrees</th>
+<th>Cargo</th><th>sccache</th><th>Skyforge</th><th>Cargo / Skyforge</th></tr></thead><tbody></tbody></table></div>
+<p><small>Totals start with the first command on prepared targets. They exclude unchanged builds and time spent running tests.</small></p>
+</section>
 <section id="processes" hidden>
 <div class="heading"><h2>Inside an edited wave</h2>
 <div><label>Worktrees <select id="width"></select></label> <label>Wave <select id="wave"></select></label></div></div>
@@ -142,7 +186,7 @@ font-size:12px;gap:4px}button,select{padding:8px 7px;font-size:12px}#cases{gap:4
 <p><small>Nearest-rank percentiles pool the individual commands. With fewer than 100 commands, p99 can be the slowest sample.</small></p></section>
 <footer id="details"></footer>
 </main><script>
-const data=__DATA__;
+const studies=__DATA__;
 const $=id=>document.getElementById(id);
 const formats={
  wall_s:["End-to-end wall time","s","A wave ends when the last linked test executable is ready."],
@@ -161,22 +205,42 @@ const formats={
 const modes={cargo:["Cargo","#38516c"],sccache:["sccache","#9f591f"],session:["Skyforge session","#007366"]};
 const cases={edit:"Edited",unchanged:"Unchanged",open:"First edit on entry"};
 let scenario="edit";
-const widths=[...new Set(data.runs.map(r=>r.agents))];
+let data,widths;
+const studyNames={local:"Local edit",module:"Add or remove a module",function64:"Isolate a function · 64 units"};
+for(const item of studies)$("study").add(new Option(studyNames[item.study],item.study));
+$("studyLabel").hidden=studies.length===1;
+function chooseStudy(){
+ data=studies.find(item=>item.study===$("study").value);
+ const chosen=$("metric").value;
+ for(const id of ["width","wave","linkage","metric","repeats"])$(id).replaceChildren();
+ widths=[...new Set(data.runs.map(r=>r.agents))];
 for(const n of widths) $("width").add(new Option(n,n));
 $("width").value=widths.at(-1);
 const rounds=data.runs.find(r=>r.scenario==="edit").trials;
 for(let i=1;i<=rounds;++i) $("wave").add(new Option(i,i));
+for(let i=0;i<=rounds;++i) $("repeats").add(new Option(i,i));
+$("repeats").value=rounds;
 for(const [id,label] of [["compact","Compact link · default"],["incremental","Incremental LINK · experimental"]]){
  if(data.runs.some(r=>r.linkage===id)) $("linkage").add(new Option(label,id));
 }
 $("linkageLabel").hidden=$("linkage").length===1;
 $("host").textContent="Windows  ·  "+data.cores+" logical CPUs  ·  "+data.ram+" GiB RAM";
 $("description").textContent=data.project+" @ "+data.rev+"  /  Independent Git worktrees, synchronized starts, incremental release compilation.";
+if(data.study==="local")$("description").textContent+=" Each worktree changes the same function differently.";
+if(data.study==="module") {
+ $("description").textContent+=" Each edit adds or removes a helper submodule. Skyforge runs an experimental compiler that tries to place new code with its caller. All three modes use the default codegen unit count.";
+}
+if(data.study==="function64") {
+ $("description").textContent+=" All modes use 64 codegen units. Skyforge runs an experimental compiler that can isolate one edited function. Compare speeds within this profile.";
+}
 $("command").textContent=data.command;
 $("details").textContent=data.compiler+"  ·  "+data.cache+". Each target was primed before measurement. The harness checked every edit and ran all "+data.runs[0].passed+" selected tests per final binary outside timing. The first edit on entry includes Skyforge session setup. Later commands reuse the prepared session.";
 if (data.rebuilt) $("details").textContent+=" The report includes different Skyforge builds. Compare the three modes within a width and comparison.";
 for (const [id,[name]] of Object.entries(formats))
  if(data.runs.every(r=>Number.isFinite(r[id]))) $("metric").add(new Option(name,id));
+ if(chosen&&[...$("metric").options].some(option=>option.value===chosen))$("metric").value=chosen;
+ draw();
+}
 for (const [id,title] of Object.entries(cases)){
  const button=document.createElement("button"); button.textContent=title;button.dataset.case=id;
  button.onclick=()=>{scenario=id;draw()};$("cases").append(button)
@@ -237,6 +301,24 @@ function drawProcesses(){
  body.append(ticks);
 }
 $("width").onchange=drawProcesses;$("wave").onchange=drawProcesses;$("goal").onchange=drawProcesses;
+function totals(){
+ const k=$("metric").value, [title,unit]=formats[k];
+ $("cumulative").hidden=scenario!=="edit"||!(k.endsWith("_s")||k==="read_mib"||k==="write_mib");
+ if($("cumulative").hidden)return;
+ const n=Number($("repeats").value),body=$("total").tBodies[0];
+ $("sumLabel").textContent=title+" in "+(unit==="s"?"seconds":unit)+" across "+(n+1)+" concurrent build wave"+(n?"s":"")+".";
+ body.replaceChildren();
+ for (const width of widths){
+  const r=data.runs.filter(x=>x.linkage===$("linkage").value&&x.agents===width);
+  const values=Object.keys(modes).map(mode=>{
+   const find=s=>r.find(x=>x.scenario===s&&x.mode===mode);
+   return find("edit").waves.slice(0,n).reduce((a,w)=>a+w[k],find("open").waves[0][k]);
+  });
+  const tr=body.insertRow();
+  for(const v of [width,...values.map(v=>v.toFixed(2)),values[2]>0?(values[0]/values[2]).toFixed(2)+"×":"—"])
+   tr.insertCell().textContent=v;
+ }
+}
 function draw(){
  const kind=$("linkage").value;
  $("warning").hidden=kind!=="incremental";
@@ -269,9 +351,10 @@ function draw(){
   }
   $("chart").append(group)
  }
- drawProcesses();
+ totals();drawProcesses();
 }
-$("metric").onchange=draw;$("linkage").onchange=draw;draw();
+$("metric").onchange=draw;$("linkage").onchange=draw;$("repeats").onchange=totals;
+$("study").onchange=chooseStudy;chooseStudy();
 </script></body></html>"""
 
 
@@ -279,5 +362,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("files", type=Path, nargs="+")
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--collection", action="store_true", help="switch between studies without pooling runs")
     args = parser.parse_args()
-    args.output.write_text(render(args.files), encoding="utf-8")
+    args.output.write_text(render(args.files, collection=args.collection), encoding="utf-8")

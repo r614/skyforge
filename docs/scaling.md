@@ -240,6 +240,42 @@ $files = foreach ($layout in 'warm', 'ilk') {
 python tools/render_scaling.py @files --output comparison.html
 ```
 
+The report includes a cumulative comparison. Choose how many edited
+waves to count after the first command to see when the session recovers
+its opening cost. Unchanged builds and test execution are excluded.
+
+### Repeating the compiler experiments
+
+On x64 Windows MSVC, first build the isolated driver after session setup.
+The following runs use fresh disposable roots. Pick short worktree paths
+and reclaim old release outputs between studies if space is limited.
+Only the Skyforge arm uses the experimental compiler.
+
+```powershell
+python tools/build_experiment.py
+if ($LASTEXITCODE) { throw 'Experimental compiler build failed' }
+python tools/check_experiment.py
+if ($LASTEXITCODE) { throw 'Compiler checks failed' }
+python tools/bench_warm.py cargo --root target/sf-mod --worktrees-root C:\sf-mod --study module --batch 1 --timeline
+python tools/bench_warm.py cargo --root target/sf-fn --worktrees-root C:\sf-fn --study function64 --batch 1 --timeline
+```
+
+The `module` study uses the default codegen count. It alternates adding
+and removing a submodule and tries to keep its code with its caller.
+The `function64` study sets **all modes** to 64 codegen units and
+isolates one edited function in Skyforge. Both studies start each
+width with ordinary warm placement. With `--prepared`, the first width
+uses the targets as supplied. Later widths re-prime the targets to
+reset their placement. `--batch` controls priming only.
+
+Use `--collection` on `tools/render_scaling.py` to open separate studies in
+the same offline report. Each study must include the same three modes.
+Each link setting in one study must cover the same widths. The viewer
+checks project, command, test list, machine settings and toolchain
+before presenting the studies separately.
+
+### Storage and individual commands
+
 The final storage scan covers the private release target directories and each tool's extra cache. To repeat just that step, run `python tools/scaling.py storage --root target/sf-scale --count 10`. Logical bytes sum file lengths. Unique bytes count each file identity once within a group of targets or a cache. Block allocation, storage compression and filesystem metadata can make the actual free space change differ.
 
 For the original interleaved priming order, use the individual commands below on a new scratch root instead.
