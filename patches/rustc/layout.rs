@@ -11,6 +11,7 @@ use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 pub(crate) const NAMED: &str = "skyforge-groups-v2.bin";
+const LINK: &str = "skyforge-link-v1.bin";
 const REPARSE_POINT: u32 = 0x400;
 const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 const MAX_BYTES: u64 = 12 + 8192 * (25 + 2 + 2);
@@ -64,6 +65,13 @@ fn bytes(path: &Path) -> Option<Vec<u8>> {
     buf.starts_with(b"SFGROUP2").then_some(buf)
 }
 
+/// Advisory only. A unit absent from the link baseline might need an
+/// alias. Keep a fresh temporary until anchors() can validate the real
+/// work product map. No hint selects a path or object for the linker.
+pub fn original_names(old: &Path, units: usize) -> Option<std::collections::BTreeSet<String>> {
+    crate::partitioning::groups::original_names(&bytes(&old.join(LINK))?, units)
+}
+
 pub(crate) fn lookup(products: &WorkProductMap) -> Option<Vec<u8>> {
     bytes(&slot(products, false)?)
 }
@@ -77,7 +85,6 @@ pub fn anchors(
     delta: bool,
 ) -> Option<std::collections::BTreeMap<String, String>> {
     use crate::partitioning::groups;
-    const LINK: &str = "skyforge-link-v1.bin";
     let b = bytes(&session.new_session_directory.join(NAMED))?;
     let mut current = groups::anchors(&b, products)?;
     if !delta {

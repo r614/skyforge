@@ -134,18 +134,33 @@ pub struct DigestInputs {
 
 /// One lookup per cached object when scheduling the copy batch. Workers
 /// then claim disjoint chunks as usual, without locking the receipt.
-pub fn private_copies<'a>(
+pub fn journal_inputs<'a>(
     outputs: &OutputFilenames,
     names: impl Iterator<Item = &'a str>,
-) -> BTreeSet<String> {
+    retain: bool,
+    old: &Path,
+    units: usize,
+) -> (BTreeSet<String>, Vec<bool>) {
+    let original = (retain && env::var_os("SKYFORGE_CGU_GROUPS").is_some())
+        .then(|| rustc_monomorphize::layout::original_names(old, units))
+        .flatten();
     let slot = JOURNAL.lock().unwrap();
     let Some(journal) = slot.as_ref() else {
-        return BTreeSet::new();
+        return Default::default();
     };
-    names
-        .filter(|name| journal.refresh(&outputs.temp_path_for_cgu(OutputType::Object, name)))
-        .map(String::from)
-        .collect()
+    let mut private = BTreeSet::new();
+    let mut bound = Vec::new();
+    for name in names {
+        let previous = journal.previous(&outputs.temp_path_for_cgu(OutputType::Object, name));
+        let alias = original.as_ref().is_some_and(|set| !set.contains(name));
+        if alias || previous == Some(true) {
+            private.insert(name.to_owned());
+        }
+        if retain {
+            bound.push(alias || previous.is_some());
+        }
+    }
+    (private, bound)
 }
 
 pub use rustc_incremental::graph::digest_reserved;
@@ -223,7 +238,9 @@ fn digest_inputs(
         OutFileName::Real(path) => path.metadata().and_then(|m| m.modified()).ok(),
         _ => None,
     };
-    let mut digested = names.retained;
+    // A retained input has its own immutable name. It never went
+    // through the journal's comparison or rename path.
+    let mut digested = if journal.is_some() { 0 } else { names.retained };
     let mut generated = 0;
     let stage = current().expect("missing digest reservation");
     let mut compared = 0;
@@ -304,9 +321,27 @@ fn digest_inputs(
             } else {
                 digest_name(path, &module.name)?.1
             };
-            let target = outputs.temp_path_ext_for_cgu(ext, &name);
+            let target = if journal.is_some() {
+                // The hash and the journal nonce together can push an
+                // otherwise valid MSVC object path past MAX_PATH. Bind
+                // both (including the full content hash and extension)
+                // into one fixed-size temporary leaf. The directory is
+                // still exclusively reserved. Never replace an occupant.
+                let full = outputs.temp_path_ext_for_cgu(ext, &name);
+                let leaf = full
+                    .file_name()
+                    .ok_or_else(|| io::Error::other("missing object name"))?;
+                let key = blake3::hash(leaf.as_encoded_bytes());
+                stage.join(format!("sf.--h.{}.o", key.to_hex()))
+            } else {
+                outputs.temp_path_ext_for_cgu(ext, &name)
+            };
             if !move_if_vacant(path, &target) {
-                return Err(io::Error::other("cannot reserve an immutable object name"));
+                return Err(io::Error::other(format!(
+                    "cannot reserve an immutable object name: {} -> {}",
+                    path.display(),
+                    target.display()
+                )));
             }
             *path = target;
             digested += 1;

@@ -102,6 +102,18 @@ pub(crate) fn anchors(bytes: &[u8], products: &WorkProductMap) -> Option<BTreeMa
     Some(result)
 }
 
+pub(crate) fn original_names(
+    bytes: &[u8],
+    units: usize,
+) -> Option<std::collections::BTreeSet<String>> {
+    let mut names = std::collections::BTreeSet::new();
+    parse(bytes, &[], true, units, |key, _| {
+        names.insert(key.to_owned());
+        Some(())
+    })?;
+    Some(names)
+}
+
 /// The original layout can only suggest temporary filenames. Its
 /// entire set of roots must agree with the verified current partition.
 /// Refuse aliases that would collide with a different current object.

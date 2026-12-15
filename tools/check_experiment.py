@@ -551,7 +551,7 @@ def object_test(root):
     exe = root / f"objects{extra}.exe"
 
     def compile(number, mode, *, reserve=None, functions=72, opt="-O", step=None, busy=False,
-                require_fresh=False, missing_lib=False, history=None):
+                require_fresh=False, missing_lib=False, history=None, output=root):
         # The expected answer comes from the test environment, so a stale
         # program with matching stale constants cannot pass.
         terms = "+".join(f"m{i}::f()" for i in range(functions))
@@ -576,7 +576,7 @@ def object_test(root):
         if reserve:
             child.update(SKYFORGE_OBJECT_STAGE=reserve, SKYFORGE_MSVC_INCREMENTAL="force")
         cmd = [compiler, src, "--test", "--edition=2021", opt, "-C", f"incremental={inc}",
-               "-C", f"extra-filename={extra}", "--out-dir", root]
+               "-C", f"extra-filename={extra}", "--out-dir", output]
         result = subprocess.run(cmd, cwd=root, env=child, capture_output=True, text=True)
         if (mode == "retain") != (measurement(result.stderr, "early_graph") == {"early_graph": 1}):
             raise RuntimeError(f"unexpected graph lifetime at edit {number}: {result.stderr[-1000:]}")
@@ -616,7 +616,7 @@ def object_test(root):
             if not counters or counters["hir_prefetched"] < functions:
                 raise RuntimeError(f"missing HIR owners: {counters}")
         expected = str(number + sum(range(functions)))
-        subprocess.run([exe], cwd=root, env=dict(env, EXPECTED=expected), check=True,
+        subprocess.run([output / exe.name], cwd=root, env=dict(env, EXPECTED=expected), check=True,
                        stdout=subprocess.PIPE)
         batch = object_counters(result.stderr)
         if mode == "scratch":
@@ -882,14 +882,26 @@ def object_test(root):
         abandoned.unlink()
         # A single object with a coarse timestamp must not disable
         # journal use, poison the watermark or invalidate other names.
-        coarse = next(iter(products().values()))
-        replacement = root / "private-object"
-        shutil.copyfile(coarse, replacement)
-        stamp = int(coarse.stat().st_mtime)
-        os.utime(replacement, (stamp, stamp))
-        replacement.replace(coarse)
+        def coarse_timestamp():
+            coarse = next(iter(products().values()))
+            replacement = root / "private-object"
+            shutil.copyfile(coarse, replacement)
+            stamp = int(coarse.stat().st_mtime)
+            os.utime(replacement, (stamp, stamp))
+            replacement.replace(coarse)
+
+        coarse_timestamp()
         tracked(50, 1, "revert")
         tracked(50, 2, "revert")
+        # The long journal suffix plus an unabbreviated digest used to
+        # exceed MAX_PATH here, although ordinary CGU names still fit.
+        deep = root / ("d" * max(1, 150 - len(str(root))))
+        deep.mkdir()
+        compile(50, "overlap", reserve="journal", step=0, history="new", output=deep)
+        coarse_timestamp()
+        compile(50, "overlap", reserve="journal", step=1, history="revert", output=deep)
+        if list(deep.glob("*.--*")) or (deep / ".sf-temporaries").exists():
+            raise RuntimeError("abandoned a long journal path after reversion")
         compile(48, "overlap", reserve="tag", step=0)
     print("Verified link history, reversion, failed links, busy sessions, restored EXE/ILK and immutable inputs")
     if list(root.glob("*.--*")) or marker.exists():
@@ -1109,7 +1121,7 @@ def group_test(root):
     def compile(value, *, second=1, heavy=False, renamed=False, mode="keep", reused=False, fail=False,
                 helper=None, extra=0, delta=(0, 0, 0), drop_first=False, direct=0, colocated=0,
                 shared=0, published=0, bad_link=False, anchors=None, stage="group", missing_lib=False,
-                step=None):
+                step=None, retain=False):
         names = [f"m{i}" for i in range(count + extra)]
         if drop_first:
             names.pop(0)
@@ -1149,7 +1161,8 @@ def group_test(root):
         env = dict(base, SKYFORGE_CGU_GROUPS=mode, VALUE=str(expected))
         units = 32 if stage == "journal" else 8
         if step is not None:
-            env.update(SKYFORGE_GRAPH_WRITES="checkpoint", SKYFORGE_BATCH_CGU="overlap")
+            env.update(SKYFORGE_GRAPH_WRITES="checkpoint",
+                       SKYFORGE_BATCH_CGU="retain" if retain else "overlap")
         cmd = ["rustc" if mode == "stock" else driver, src, "--test", "--edition=2021", "-O",
                "-C", f"codegen-units={units}", "-C", f"incremental={inc}", "--out-dir", root]
         suffix = ""
@@ -1178,7 +1191,13 @@ def group_test(root):
         subprocess.run([root / f"groups{suffix}.exe"], cwd=root, env=env, check=True, stdout=subprocess.PIPE)
         if step is not None:
             history = input_history(result.stderr)
-            if (not history or history["compared"] < units
+            kept = 0
+            if retain:
+                batch = object_counters(result.stderr)
+                if not batch or batch.get("retained_objects", 0) < 8:
+                    raise RuntimeError(f"missing retained journal inputs at {value}: {batch}")
+                kept = batch["retained_objects"]
+            if (not history or history["compared"] + kept < units
                     or measurement(result.stderr, "checkpoint_step") != dict(checkpoint_step=step)):
                 raise RuntimeError(f"missing group history at {value}: {result.stderr[-1200:]}")
         if anchors is not None:
@@ -1456,6 +1475,22 @@ def group_test(root):
         compile(89, **journal, **addition, step=0)
         compile(90, **journal, anchors=0, step=1, reused=True, delta=(0, 1, 0))
     print("Verified private link aliases across deferred additions and removals")
+    # Start a fresh namespace with a warm checkpoint, then change a
+    # codegen unit whose original object may still be held by the pool.
+    with hold_receipt(root, base):
+        keep = dict(journal, retain=True, reused=True)
+        baseline, _ = compile(91, **keep, anchors=0, step=0, delta=(0, 1, 0))
+        change = dict(extra=1, anchors=1, delta=(1, 0, 0))
+        added, _ = compile(92, **keep, **change, step=1)
+        restored, _ = compile(91, **keep, anchors=0, step=2)
+        if baseline != added or baseline != restored:
+            raise RuntimeError("retained inputs modified a checkpoint")
+        compile(93, **keep, **change, step=0)
+        compile(94, **keep, anchors=0, step=1, delta=(0, 1, 0))
+        compile(93, **keep, anchors=1, step=2, extra=1)
+    if list(root.glob("*.--j*.rcgu.o")) or (root / ".sf-temporaries").exists():
+        raise RuntimeError("journal reservation survived retained linking")
+    print("Verified journal names and retained objects across edits and reversions")
 
 
 if __name__ == "__main__":

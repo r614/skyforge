@@ -55,6 +55,7 @@ const CHUNK: usize = 8;
 
 enum Prepared {
     Temporary(PathBuf),
+    Journal(PathBuf),
     Kept(stage::kept::Input),
 }
 
@@ -70,6 +71,8 @@ struct Plan {
     error: OnceLock<io::Error>,
     fresh: std::collections::BTreeSet<String>,
     refreshed: std::collections::BTreeSet<String>,
+    journal: bool,
+    bound: Vec<bool>,
     direct: Option<Vec<OnceLock<Prepared>>>,
     pool: Option<stage::kept::Pool>,
     first: Option<usize>,
@@ -77,42 +80,50 @@ struct Plan {
 }
 
 impl Plan {
+    fn ordinary(&self, source: &Path, name: &str) -> io::Result<PathBuf> {
+        let dest = self.outputs.temp_path_for_cgu(OutputType::Object, name);
+        if self.refreshed.contains(name) {
+            // Only the native linker input is private. Never change
+            // the mtime of a hard link into the incremental session.
+            copy_private(source, &dest)?;
+        } else {
+            copy(source, &dest)?;
+        }
+        Ok(dest)
+    }
+
+    fn prepare(&self, index: usize, source: &Path, name: &str) -> io::Result<Prepared> {
+        // The symbol list and import library helpers need the first
+        // regular temporary. Preserve the spellings of journaled inputs
+        // even when they later come from an incremental checkpoint.
+        let candidate = self.pool.as_ref().filter(|_| self.first != Some(index));
+        if self.journal && (candidate.is_none() || self.bound[index]) {
+            return self.ordinary(source, name).map(Prepared::Journal);
+        }
+        let (mut guard, digest) = stage::digest_name(source, name)?;
+        if let Some(pin) = candidate.and_then(|pool| pool.pin(&guard, source, name, &digest)) {
+            return Ok(Prepared::Kept(pin));
+        }
+        if self.journal {
+            return self.ordinary(source, name).map(Prepared::Journal);
+        }
+        let dest = self.outputs.temp_path_for_cgu(OutputType::Object, &digest);
+        if self.scratch {
+            scratch_input(&mut guard, &dest)?;
+        } else {
+            copy(source, &dest)?;
+        }
+        Ok(Prepared::Temporary(dest))
+    }
+
     fn materialize(&self, index: usize, wp: &WorkProduct) -> io::Result<()> {
         let name = &wp.saved_files["o"];
         let source = self.old.join(name);
         if let Some(slots) = &self.direct {
-            let (mut guard, digest) = stage::digest_name(&source, &wp.cgu_name)?;
-            // Keep the first regular temporary available for the symbol
-            // and import library helpers that derive their paths from it.
-            let pin = self
-                .pool
-                .as_ref()
-                .filter(|_| self.first != Some(index))
-                .and_then(|pool| pool.pin(&guard, &source, &wp.cgu_name, &digest));
-            let ready = if let Some(pin) = pin {
-                Prepared::Kept(pin)
-            } else {
-                let dest = self.outputs.temp_path_for_cgu(OutputType::Object, &digest);
-                if self.scratch {
-                    scratch_input(&mut guard, &dest)?;
-                } else {
-                    copy(&source, &dest)?;
-                }
-                Prepared::Temporary(dest)
-            };
-            drop(guard);
+            let ready = self.prepare(index, &source, &wp.cgu_name)?;
             assert!(slots[index].set(ready).is_ok(), "duplicated copy job");
         } else {
-            let dest = self
-                .outputs
-                .temp_path_for_cgu(OutputType::Object, &wp.cgu_name);
-            if self.refreshed.contains(&wp.cgu_name) {
-                // Only the native linker input is private. Never change
-                // the mtime of a hard link into the incremental session.
-                copy_private(&source, &dest)?;
-            } else {
-                copy(&source, &dest)?;
-            }
+            self.ordinary(&source, &wp.cgu_name)?;
         }
         if let Some(store) = &self.store {
             copy(&source, &store.join(name))?;
@@ -294,6 +305,7 @@ pub(super) fn join(
                     .into_inner()
                     .expect("unfinished object copy");
                 match alias {
+                    Prepared::Journal(path) => Some(path),
                     Prepared::Temporary(path) => {
                         assert!(inputs
                             .copied
@@ -499,9 +511,11 @@ impl WriteBackendMethods for Batch {
             })
         {
             let digest = stage::digest_reserved();
-            let direct = digest && env::var("SKYFORGE_OBJECT_STAGE").as_deref() == Ok("digest");
+            let stage = env::var("SKYFORGE_OBJECT_STAGE");
+            let direct = digest && stage.as_deref() == Ok("digest");
+            let journal = digest && stage.as_deref() == Ok("journal");
             let mode = env::var("SKYFORGE_BATCH_CGU");
-            let pool = (direct && mode.as_deref() == Ok("retain"))
+            let pool = ((direct || journal) && mode.as_deref() == Ok("retain"))
                 .then(|| stage::kept::Pool::open(crate::views::local_ntfs))
                 .flatten();
             let first = pool.as_ref().and_then(|_| {
@@ -511,19 +525,24 @@ impl WriteBackendMethods for Batch {
                     .min_by_key(|(_, wp)| &wp.cgu_name)
                     .map(|(i, _)| i)
             });
+            let (refreshed, bound) = if journal {
+                stage::journal_inputs(
+                    &c.output_filenames,
+                    copies.iter().map(|wp| wp.cgu_name.as_str()),
+                    pool.is_some(),
+                    c.old_incr_comp_session_dir.as_deref().unwrap(),
+                    copies.len() + todo.len(),
+                )
+            } else {
+                Default::default()
+            };
             let p = Arc::new(Plan {
-                refreshed: if digest
-                    && env::var("SKYFORGE_OBJECT_STAGE").as_deref() == Ok("journal")
-                {
-                    stage::private_copies(
-                        &c.output_filenames,
-                        copies.iter().map(|wp| wp.cgu_name.as_str()),
-                    )
-                } else {
-                    Default::default()
-                },
-                direct: (direct && matches!(mode.as_deref(), Ok("fused" | "scratch" | "retain")))
-                    .then(|| (0..copies.len()).map(|_| OnceLock::new()).collect()),
+                refreshed,
+                bound,
+                journal,
+                direct: (pool.is_some()
+                    || direct && matches!(mode.as_deref(), Ok("fused" | "scratch" | "retain")))
+                .then(|| (0..copies.len()).map(|_| OnceLock::new()).collect()),
                 pool,
                 first,
                 scratch: direct && mode.as_deref() == Ok("scratch"),

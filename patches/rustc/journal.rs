@@ -129,10 +129,10 @@ impl Journal {
         !self.inputs.is_empty()
     }
 
-    /// Only the temporary LINK copy needs new storage. The actual work
-    /// product retained in the incremental directory stays hard-linked.
-    pub fn refresh(&self, path: &Path) -> bool {
-        key(path).is_some_and(|k| self.inputs.get(&k) == Some(&None))
+    /// Preserve any name already sent to LINK in this namespace. Only
+    /// inputs that once changed at that name need a new private copy.
+    pub fn previous(&self, path: &Path) -> Option<bool> {
+        self.inputs.get(&key(path)?).map(Option::is_none)
     }
 
     // A changed path must be newer than both the previous output

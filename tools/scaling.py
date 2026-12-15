@@ -136,7 +136,9 @@ def experiment(args):
             raise ValueError(f"--stage-objects {args.stage_objects} needs a named --cgu-groups layout")
         options["SKYFORGE_OBJECT_STAGE"] = "1" if args.stage_objects == "directory" else args.stage_objects
     if args.object_batch:
-        if args.object_batch in ("fused", "scratch", "retain") and args.stage_objects != "digest":
+        if args.object_batch == "retain" and args.stage_objects not in ("digest", "journal"):
+            raise ValueError("--object-batch retain requires --stage-objects digest or journal")
+        if args.object_batch in ("fused", "scratch") and args.stage_objects != "digest":
             raise ValueError(f"--object-batch {args.object_batch} requires --stage-objects digest")
         options["SKYFORGE_BATCH_CGU"] = args.object_batch
     if args.isolate_cgu:

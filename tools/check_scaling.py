@@ -190,6 +190,14 @@ class Scaling(unittest.TestCase):
                                                         SKYFORGE_BATCH_CGU="overlap"))
         args.stage_objects = "journal"
         self.assertEqual(scaling.experiment(args)["SKYFORGE_OBJECT_STAGE"], "journal")
+        args.object_batch = "retain"
+        self.assertEqual(scaling.experiment(args)["SKYFORGE_BATCH_CGU"], "retain")
+        args.stage_objects = "tag"
+        args.graph_writes = None
+        with self.assertRaises(ValueError):
+            scaling.experiment(args)
+        args.graph_writes = "checkpoint"
+        args.stage_objects = "journal"
         args.object_batch = "fused"
         with self.assertRaises(ValueError):
             scaling.experiment(args)
