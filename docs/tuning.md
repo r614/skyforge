@@ -1979,6 +1979,76 @@ python @inputs @retain --count 10 --first-edit 8721 --spread-checkpoints
 python @inputs @retain --count 10 --first-edit 8728
 ```
 
+### Saving every edit without recreating unchanged files
+
+For this Windows experiment `--checkpoint-interval 1` requires a complete
+publication on every successful eligible edit. It never uses a deferral
+counter. Each row combines **eight** such waves at ten worktrees under the
+same experimental compiler and incremental MSVC link settings. The
+controls surround the two changes in reverse order. Peak columns are
+medians of the measured per-wave peaks. Private working set over time
+is the median integral per wave. Wall and CPU totals include every
+edited wave and exclude opening, unchanged and verification requests.
+
+| Strategy | Median s | Total s | Job CPU s | Compiler CPU s | Peak private resident GiB | Peak private commit GiB | Private resident GiB·s | Host writes MiB total |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [Full saves](results/windows/tuning/saveall-base-a10.jsonl) and [repeat](results/windows/tuning/saveall-base-b10.jsonl) | 8.43 | 67.26 | 681.94 | 607.66 | 5.77 | 6.47 | 26.27 | 11,739 |
+| [Rotate inputs](results/windows/tuning/saveall-keep-a10.jsonl) and [repeat](results/windows/tuning/saveall-keep-b10.jsonl) | 7.40 | 59.29 | 588.53 | 512.38 | 5.83 | 6.51 | 23.47 | 11,515 |
+| [Rotate and update pages](results/windows/tuning/saveall-write-a10.jsonl) and [repeat](results/windows/tuning/saveall-write-b10.jsonl) | 7.20 | 57.46 | 588.59 | 511.63 | 5.87 | 6.55 | 22.89 | 1,406 |
+
+Rotation saved 93.4 Job CPU seconds and reduced median native input
+preparation from 889 to 154 ms. Job kernel CPU fell from 254 to 173
+seconds. Median peak private resident memory rose by about 56 MiB.
+Updating graph pages reduced writes considerably, with similar CPU
+and another 37 MiB increase in the median peak. Drive activity includes
+all processes and delayed writes that fall in the sampling interval.
+The graph writer itself submitted 5,771,968 bytes for 8,508,259,080 bytes
+of new graphs over 80 saves. All 80 used the scratch graph.
+
+The separate [single](results/windows/tuning/saveall-verify1.jsonl)
+and [three-worktree](results/windows/tuning/saveall-verify3.jsonl)
+checks verified all twelve edited graphs byte for byte. They wrote a
+second reference stream. During the second three-way edit a drive sample
+showed 177 outstanding requests, and the largest interval mean write
+latency was 1.70 s. The whole Job used only 0.22 CPU seconds between
+6.40 and 14.51 seconds. The counters cannot attribute the stall.
+
+#### Storage left by the experiment
+
+[After this sequence](results/windows/tuning/saved-checkpoints10.jsonl)
+the ten retired input directories held 5,120 names for 224.0 MiB of
+file content. Of 233.79 MiB allocated, just **760 KiB** was held
+exclusively by those names. Other hard links still referenced the rest.
+The ten separate spare graphs held **1,014.29 MiB** exclusively.
+These results depend on the edits. More divergence can leave more
+exclusive files. Turning off the experiment does not delete retired
+files. A normal clean of the private target removes them.
+
+Run the [storage measurement](../tools/checkpoint_storage.py) on idle
+targets. Windows reports [allocation and link counts](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_standard_info)
+on the same open file. The report groups names by device and file ID.
+Only files with no links outside the measured group count toward
+exclusive bytes. Directory and filesystem metadata are excluded.
+
+Use `$bench` and `$extra` from the earlier trials, with the same
+`--frontend` build as the module trace. Both studies ran on a store
+used for earlier graph experiments. A fresh store first needs an old
+graph or input set to retire.
+
+```powershell
+$complete = $bench -replace '^6$', '1'
+$drive = '--sysroot-view','read','--disk-profile'
+python @complete @extra @drive --count 1 --rounds 3 --first-edit 9219 --recycle-inputs --graph-delta verify
+python @complete @extra @drive --count 3 --rounds 3 --first-edit 9223 --recycle-inputs --graph-delta verify
+python @complete @extra @drive --count 10 --rounds 4 --first-edit 9199
+python @complete @extra @drive --count 10 --rounds 4 --first-edit 9204 --recycle-inputs
+python @complete @extra @drive --count 10 --rounds 4 --first-edit 9227 --recycle-inputs --graph-delta window
+python @complete @extra @drive --count 10 --rounds 4 --first-edit 9232 --recycle-inputs --graph-delta window
+python @complete @extra @drive --count 10 --rounds 4 --first-edit 9209 --recycle-inputs
+python @complete @extra @drive --count 10 --rounds 4 --first-edit 9214
+python tools/scaling.py storage --root target/sf-scale --modes session --count 10 --checkpoints
+```
+
 ### Can the compiler avoid rewriting unchanged graph bytes?
 
 After seven edited waves, a [block comparison](results/windows/tuning/state-compare.jsonl)

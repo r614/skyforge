@@ -252,8 +252,12 @@ def storage(args):
             raise ValueError(f"missing targets for {mode}")
         cache = {"cargo": [], "sccache": [args.root / "cache"],
                  "session": [args.root / "home/skyforge"]}[mode]
+        detail = {}
+        if args.checkpoints:
+            import checkpoint_storage
+            detail["retired"] = checkpoint_storage.measure(outputs)
         oss.emit(project=info["project"], agents=args.count, mode=mode,
-                 targets=oss.disk_bytes(outputs), cache=oss.disk_bytes(cache))
+                 targets=oss.disk_bytes(outputs), cache=oss.disk_bytes(cache), **detail)
 
 
 def wave(trees, invoke, meter):
@@ -1704,6 +1708,8 @@ def main():
     sizes.add_argument("--modes", nargs="+", choices=TARGETS, default=list(TARGETS))
     sizes.add_argument("--root", type=Path, required=True)
     sizes.add_argument("--count", type=int, default=10)
+    sizes.add_argument("--checkpoints", action="store_true",
+                       help="count allocated and exclusively held retired files in idle targets")
     measure = commands.add_parser("run")
     measure.add_argument("--root", type=Path, required=True)
     measure.add_argument("--modes", nargs="+", choices=TARGETS, default=list(TARGETS))

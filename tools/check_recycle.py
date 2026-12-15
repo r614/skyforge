@@ -239,7 +239,16 @@ def recycle_test(root):
         raise RuntimeError("aliased retired graph changed during rotation")
     alias.unlink()
     build(115, 20, digest=True, delta=True)
-    build(116, 21, expect="stock")
+    committed = finalized(tree)
+    saved = snapshot(committed)
+    with prevent_rename(spare):
+        build(116, 21, expect="discard", digest=True, delta=True)
+    unchanged(committed, saved)
+    if finalized(tree) != committed or claim.exists():
+        raise RuntimeError("delta output escaped an incomplete rotation")
+    build(117, 22, digest=True, delta=False)
+    build(118, 23, digest=True, delta=True)
+    build(119, 24, expect="stock")
     unchanged(outside, original)
     if claim.exists():
         raise RuntimeError("leaked scratch reservation")

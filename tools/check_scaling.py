@@ -742,6 +742,32 @@ class Scaling(unittest.TestCase):
         with self.assertRaises(ValueError):
             scaling.check_compiler_observations(sample, 1)
 
+    def test_retired_allocations_exclude_live_hard_links(self):
+        import checkpoint_storage as store
+        with tempfile.TemporaryDirectory() as tmp:
+            parent = Path(tmp)
+            folder = parent / store.INPUTS
+            folder.mkdir()
+            graph = parent / store.GRAPH
+            graph.write_bytes(bytes(36011))
+            original = parent / "live.o"
+            original.write_bytes(b"a" * 8192)
+            os.link(original, folder / "old.o")
+            os.link(original, folder / "also.o")
+            measured = store.measure([parent])
+            self.assertEqual(measured["graph"]["unique_bytes"], 36011)
+            self.assertEqual(measured["graph"]["exclusive_bytes"], measured["graph"]["allocated_bytes"])
+            self.assertEqual(measured["inputs"]["names"], 2)
+            self.assertEqual(measured["inputs"]["logical_bytes"], 16384)
+            self.assertEqual(measured["inputs"]["unique_bytes"], 8192)
+            self.assertEqual(measured["inputs"]["exclusive_bytes"], 0)
+            original.unlink()
+            after = store.measure([parent])["inputs"]
+            self.assertEqual(after["exclusive_bytes"], measured["inputs"]["allocated_bytes"])
+            (folder / "unexpected").mkdir()
+            with self.assertRaisesRegex(ValueError, "unexpected checkpoint entry"):
+                store.measure([parent])
+
     def test_storage(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
