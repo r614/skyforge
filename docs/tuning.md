@@ -1059,6 +1059,49 @@ python @bench @wide --first-edit 9017 --capacity large
 python @bench @wide --first-edit 9024 --capacity measure
 ```
 
+#### Optimizing the experimental compiler itself
+
+Build the staged driver and its local compiler crates with
+[rustc profile feedback](https://doc.rust-lang.org/rustc/profile-guided-optimization.html).
+This leaves the installed toolchain, project options and test code alone.
+Train on [four edits in a single checkout](results/windows/tuning/host-pgo-train1.jsonl).
+Use a new empty directory, trusted training inputs and the matching
+`llvm-profdata` from Rust 1.100.1's `llvm-tools-preview`. The local
+19,109,040-byte merged profile contained 52,534 functions. It is a
+build input and is not shipped.
+
+| Driver | Median edit s | Total wall s | Job CPU s | Compiler CPU s | Peak private resident GiB | Peak private commit GiB |
+|---|---:|---:|---:|---:|---:|---:|
+| [Standard](results/windows/tuning/host-base10.jsonl) and [repeat](results/windows/tuning/host-close10.jsonl) | 6.56 | 81.68 | 797.06 | 690.84 | 5.30 | 7.00 |
+| [Trained](results/windows/tuning/host-use10.jsonl) and [repeat](results/windows/tuning/host-repeat10.jsonl) | 6.30 | 79.17 | 760.13 | 655.72 | 5.49 | 7.19 |
+
+Both rows pool twelve edits across ten simultaneous checkouts. Peaks
+are medians of sampled per-wave sums. Median compiler CPU for the
+interval after root parsing through expansion fell from 25.35 to 23.32 s,
+and analysis fell from 14.38 to 13.64 s. The 5.1% compiler CPU reduction
+came with about 200 MiB more peak private resident memory. Keep profile
+feedback experimental. Training and compiler rebuilds are excluded from
+the comparison and the training and test workloads use the same project.
+
+Use `$bench` and `$wide` from above. Replace `$profdata` if the matching
+tool is extracted outside the toolchain. Exit any previous session
+before replacing the experimental driver.
+
+```powershell
+$build = 'tools/build_experiment.py','--bitcode','--frontend'
+$profdata = Join-Path (rustc +1.100.1 --print sysroot) 'lib/rustlib/x86_64-pc-windows-msvc/bin/llvm-profdata.exe'
+python @build --host-generate target/host-llvm/raw
+python @bench --count 1 --rounds 4 --first-edit 8960 --batch-driver
+& $profdata merge -o target/host-llvm/host.profdata target/host-llvm/raw
+python @build
+python @bench @wide --first-edit 8965
+python @build --host-profile target/host-llvm/host.profdata
+python @bench @wide --first-edit 8972
+python @bench @wide --first-edit 8979
+python @build
+python @bench @wide --first-edit 8986
+```
+
 ### Opening a baseline in a different checkout
 
 The normal sharing wrapper creates a private history before invoking

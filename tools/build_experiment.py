@@ -161,9 +161,37 @@ def check_target(stage, cargo, env):
         raise RuntimeError("update Cargo with python tools/rustc.py --stable session-setup")
 
 
+def compiler_flags(generate, profile, native, units):
+    # These arguments build the experimental compiler. They must never
+    # enter RUSTFLAGS, the session launcher or a project rustc invocation.
+    flags = []
+    if native:
+        flags.append("-Ctarget-cpu=native")
+    if units is not None:
+        flags.append(f"-Ccodegen-units={units}")
+    if generate:
+        generate = generate.resolve()
+        if "%" in str(generate):
+            raise ValueError("do not use LLVM filename substitutions in the profile directory")
+        generate.mkdir(parents=True, exist_ok=True)
+        if any(generate.iterdir()):
+            raise ValueError("use a new empty profile directory")
+        flags.append(f"-Cprofile-generate={generate}")
+    elif profile:
+        profile = profile.resolve(strict=True)
+        if not profile.is_file() or not profile.stat().st_size:
+            raise ValueError("supply a merged llvm-profdata file")
+        flags.append(f"-Cprofile-use={profile}")
+    return flags
+
+
 def build(stage, *, bitcode=False, candidates=False, owners=False, expansion=False, parser=False,
-          frontend=False, lazy=False):
+          frontend=False, lazy=False, host_generate=None, host_profile=None, host_native=False, host_units=None):
     env = benchmark.environment(STABLE)
+    host_flags = compiler_flags(host_generate, host_profile, host_native, host_units)
+    if host_generate:
+        # Keep toolchain identity probes out of the training run.
+        env["LLVM_PROFILE_FILE"] = str(stage / "probe-%m.profraw")
     rustc = Path(benchmark.output(env, "rustup", "which", "--toolchain", STABLE, "rustc"))
     version = benchmark.output(env, rustc, "-vV")
     fields = dict(line.split(": ", 1) for line in version.splitlines()[1:] if ": " in line)
@@ -255,7 +283,8 @@ def build(stage, *, bitcode=False, candidates=False, owners=False, expansion=Fal
             # installed or used for a project, a dependency or a test.
             program = [host, "--sysroot", rustc.parent.parent, "--cfg", "skyforge_bitcode"]
             settings["PATH"] = str(rustc.parent) + os.pathsep + settings["PATH"]
-        subprocess.run([*program, "-Copt-level=3", *dynamic, "-Cdebuginfo=0",
+        flags = host_flags if name.startswith("sf_rustc_") or name == "skyforge_rustc" else ()
+        subprocess.run([*program, "-Copt-level=3", *flags, *dynamic, "-Cdebuginfo=0",
                         "-Cstrip=debuginfo", "--crate-name", name, "-L", f"dependency={stage}",
                         *args], cwd=stage, check=True, env=settings)
 
@@ -328,7 +357,16 @@ if __name__ == "__main__":
     parser.add_argument("--lazy-cursor", action="store_true", dest="lazy",
                         help="also compile deferred parser snapshots (includes --parser)")
     parser.add_argument("--frontend", action="store_true",
-                        help="include --parser plus proc macro server and metadata decoder experiments")
+                        help="include parser, proc macro, metadata and resolver allocation experiments")
+    profile = parser.add_mutually_exclusive_group()
+    profile.add_argument("--host-generate", type=Path, metavar="DIRECTORY",
+                         help="instrument the experimental compiler for a separate training run")
+    profile.add_argument("--host-profile", type=Path, metavar="PROFDATA",
+                         help="use a merged LLVM profile when building the same compiler")
+    parser.add_argument("--host-native", action="store_true",
+                        help="build the experimental compiler for this CPU only")
+    parser.add_argument("--host-units", type=int, choices=(1, 4, 16),
+                        help="set the codegen unit count for building the experimental compiler")
     options = parser.parse_args()
     with tempfile.TemporaryDirectory(dir=ROOT / "target", prefix="compiler-") as temp:
         build(Path(temp), **vars(options))
