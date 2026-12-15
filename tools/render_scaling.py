@@ -106,8 +106,12 @@ footer{line-height:1.6}#note{margin:15px 0 0;font-size:13px}label{font-size:13px
 .tracks{position:relative;background:#f3f6f7 repeating-linear-gradient(90deg,#d2dfe5 0 1px,transparent 1px 25%)}
 .tracks span{position:absolute;height:3px;min-width:1px;border-radius:1px}
 .ticks{display:flex;justify-content:space-between;margin:6px 0 0 63px;color:#455a68;font-size:12px}
+.budget{margin-top:20px;border-top:1px solid #d9e1e6;padding-top:18px}
+.budgetLine{display:grid;grid-template-columns:145px 1fr 90px;gap:8px;align-items:center;margin:9px 0}
+.budgetLine b{font-size:13px;color:var(--color)}.budgetLine .number{font-size:13px}
 @media(max-width:650px){main{padding:20px 12px}section{padding:15px}.row{grid-template-columns:95px 1fr 67px 58px;
-font-size:12px;gap:4px}button,select{padding:8px 7px;font-size:12px}#cases{gap:4px}}
+font-size:12px;gap:4px}button,select{padding:8px 7px;font-size:12px}#cases{gap:4px}
+.budgetLine{grid-template-columns:111px 1fr 65px;gap:5px}.budgetLine b{font-size:12px}}
 </style></head><body><main>
 <header><b>Skyforge / Build measurements</b><small id="host"></small></header>
 <h1>Concurrent warm builds</h1>
@@ -124,6 +128,12 @@ font-size:12px;gap:4px}button,select{padding:8px 7px;font-size:12px}#cases{gap:4
 <p>Each line shows one process from creation to exit. A compiler can wait for its linker. The lines include waiting time and overlap.</p>
 <div id="tracks"></div>
 <small>All three use the same scale in seconds. Process offsets start just before dispatch. Each mode ran separately.</small>
+<div class="budget" id="budget" aria-live="polite">
+<div class="heading"><h2>CPU budget for this wave</h2>
+<label>Target speedup over Cargo <select id="goal"><option value="2">2×</option><option value="5">5×</option><option value="10" selected>10×</option></select></label></div>
+<p id="deadline"></p><div id="costs"></div><p id="constraint"></p>
+<small>The budget assumes every logical CPU can work for the entire target time. Dependencies and serial work can make that impossible. Compiler CPU is included in job CPU.</small>
+</div>
 </section>
 <section><h2>Across all waves</h2><p>Latency percentiles cover individual commands. Wall totals count each concurrent wave once. CPU totals include all worktrees. All times are in seconds.</p>
 <div class="scroll"><table id="latency"><thead><tr><th>Worktrees</th><th>Mode</th><th>Commands</th>
@@ -170,11 +180,34 @@ for (const [id,title] of Object.entries(cases)){
  const button=document.createElement("button"); button.textContent=title;button.dataset.case=id;
  button.onclick=()=>{scenario=id;draw()};$("cases").append(button)
 }
+function drawBudget(runs,i){
+ const base=runs.find(r=>r.mode==="cargo").waves[i],sf=runs.find(r=>r.mode==="session").waves[i];
+ const goal=Number($("goal").value),seconds=base.wall_s/goal,ceiling=seconds*data.cores;
+ const compiler=sf.compiler_cpu_s,job=sf.cpu_s;
+ $("budget").hidden=!(ceiling>0&&compiler>0&&job>0);
+ if($("budget").hidden)return;
+ const time=v=>v.toFixed(2)+" s";
+ $("deadline").textContent="At "+goal+"×, the "+time(base.wall_s)+" Cargo wave would have to finish in "+time(seconds)+
+  ". Across "+data.cores+" logical CPUs that allows up to "+ceiling.toFixed(2)+" CPU seconds.";
+ const limit=Math.max(ceiling,compiler,job);
+ $("costs").replaceChildren();
+ for(const [name,value,color] of [["CPU budget",ceiling,"#9f591f"],["Skyforge rustc",compiler,"#007366"],["Skyforge job",job,"#38516c"]]){
+  const line=document.createElement("div");line.className="budgetLine";line.style.setProperty("--color",color);
+  line.innerHTML='<b></b><div class="bar"><div class="fill"></div></div><span class="number"></span>';
+  line.firstChild.textContent=name;line.querySelector(".fill").style.width=(100*value/limit)+"%";
+  line.lastChild.textContent=time(value);$("costs").append(line);
+ }
+ const factor=v=>(v/ceiling).toFixed(2)+"× the CPU budget.";
+ $("constraint").textContent=compiler>ceiling?"The compiler alone used "+factor(compiler):
+  job>ceiling?"The full Skyforge build used "+factor(job):
+  "The measured CPU work fits the budget. Its order and available parallelism still determine elapsed time.";
+}
 function drawProcesses(){
  const n=Number($("width").value),i=Number($("wave").value)-1;
  const runs=data.runs.filter(r=>r.linkage===$("linkage").value&&r.scenario==="edit"&&r.agents===n);
  $("processes").hidden=scenario!=="edit"||!runs.some(r=>r.processes.some(Boolean));
  if($("processes").hidden)return;
+ drawBudget(runs,i);
  const body=$("tracks");body.replaceChildren();
  if(!runs.every(r=>r.processes[i])){
   body.textContent="Incomplete process observations for this wave.";return
@@ -202,7 +235,7 @@ function drawProcesses(){
  for(let j=0;j<=4;++j){const x=document.createElement("span");x.textContent=(limit*j/4)+" s";ticks.append(x)}
  body.append(ticks);
 }
-$("width").onchange=drawProcesses;$("wave").onchange=drawProcesses;
+$("width").onchange=drawProcesses;$("wave").onchange=drawProcesses;$("goal").onchange=drawProcesses;
 function draw(){
  const kind=$("linkage").value;
  $("warning").hidden=kind!=="incremental";

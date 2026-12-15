@@ -265,6 +265,14 @@ The same runner also accepts `itoa`, `regex` and `ripgrep` during preparation. U
 
 The HTML report runs offline. Switch between first commands, edits and unchanged builds, then select a time, memory or I/O metric. Hover over a dot to see an individual wave. For edited waves with complete process observations, select a worktree count and wave number to inspect the compilers and linkers. The chart orders processes by start time within each group. Their positions do not identify specific worktrees. The renderer checks the input matrices, tool versions and test outcomes before combining them.
 
+Use the speedup selector under the process chart to check a target of
+2×, 5× or 10× against the selected Cargo wave. The chart divides the
+measured Cargo wall time by the target speedup, then multiplies by the
+number of logical CPUs. This is an upper bound on CPU time available
+within that deadline. Comparing it with measured compiler and job CPU
+shows when more parallelism alone cannot be enough. It does not predict
+the speed of a future compiler.
+
 ## What is timed
 
 1. Preparation fetches the pinned revision and lockfile dependencies once. Priming builds each target, then runs an oracle against that exact executable. These steps are outside the comparison.

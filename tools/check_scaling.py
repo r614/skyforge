@@ -165,6 +165,9 @@ class Scaling(unittest.TestCase):
         report = render_scaling.render([compact, incremental])
         for kind in ["compact", "incremental"]:
             self.assertIn(f'"linkage":"{kind}"', report)
+        self.assertIn('id="goal"', report)
+        self.assertIn("CPU budget for this wave", report)
+        self.assertIn("Compiler CPU is included in job CPU", report)
         with self.assertRaises(ValueError):
             render_scaling.render([compact, incremental, BASE / "warm-5.jsonl"])
         for case in ("mixed profile", "unexpected setting", "missing database", "empty database"):
