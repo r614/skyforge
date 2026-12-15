@@ -18,7 +18,7 @@ from session_bench import BIN
 HOST = "x86_64-pc-windows-msvc"
 REV = "20ddd01716a87c0fcf06ae4752d85a4abc15bcdf"
 LLVM_BACKEND = "db5a883cf038c30af18de09151c86e295bfca022434f0f9c8f87c2d7bd005646"
-CRATES = ("rustc_incremental", "rustc_interface", "rustc_driver_impl")
+CRATES = ("rustc_incremental", "rustc_monomorphize", "rustc_interface", "rustc_driver_impl")
 PATCHES = ROOT / "patches/rustc"
 DEST = ROOT / "target/experiment/release"
 
@@ -28,17 +28,18 @@ def patch(stage, env):
     (stage / "src").mkdir()
     shutil.copyfile(ROOT / "src/protocol.rs", stage / "src/protocol.rs")
     # The installed sources and the checkout may have different line endings.
-    # Apply both diffs to untracked temporary copies outside the Git index.
+    # Apply the diffs to untracked temporary copies outside the Git index.
     for path in stage.rglob("*.rs"):
         raw = path.read_bytes()
         if b"\r\n" in raw:
             path.write_bytes(raw.replace(b"\r\n", b"\n"))
     isolated = dict(env, GIT_CEILING_DIRECTORIES=str(stage.parent))
-    for name in ("compiler", "driver"):
+    for name in ("compiler", "partition", "driver"):
         data = (PATCHES / f"{name}.patch").read_bytes().replace(b"\r\n", b"\n")
         subprocess.run(["git", "-c", "core.autocrlf=false", "apply", "--no-index", "-"],
                        input=data, check=True, cwd=stage, env=isolated)
     shutil.copyfile(PATCHES / "graph.rs", stage / "rustc_incremental/src/graph.rs")
+    shutil.copyfile(PATCHES / "isolation.rs", stage / "rustc_monomorphize/src/isolation.rs")
     shutil.copyfile(PATCHES / "stage.rs", stage / "rustc_interface/src/stage.rs")
     for name in ("batch.rs", "lowering.rs"):
         shutil.copyfile(PATCHES / name, stage / "driver/src" / name)

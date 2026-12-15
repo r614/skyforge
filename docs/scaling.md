@@ -300,7 +300,12 @@ Later runs also record user and kernel CPU separately, the number of memory samp
 
 Where recorded, each `process_spans_us` entry contains the process label, creation and exit offsets from the resource timer, and the process's CPU time. Spans cover processes that began and ended during that window. A compiler waits for its linker, so adding their wall times would double count part of the build. The `observed_io_bytes` entries give each label's read and write transfer bytes.
 
-Use `--diagnose` in a separate run to trace compiler phases, query providers and native object identity. On the Cargo fixture this also compares object identity in the stock modes. The diagnostic holds temporary links to completed objects so file identifiers cannot be recycled. It counts a reused object only when the new session has the same file under the same name. A green query, an available session and an identical object describe different things. Diagnostic waves incur extra work and stay out of the speedup calculation.
+Use `--diagnose` in a separate run to trace compiler phases, query providers and native object identity. On the Cargo fixture this also compares object identity in the stock modes. The diagnostic holds temporary links to completed objects so file identifiers cannot be recycled. It requires exactly one newly finalized session per worktree. It counts a reused object only when the new session has the same file under the same name in the same incremental unit. This keeps unrelated profiles out of the count. It also counts stored bitcode files separately. A green query, an available session and an identical object describe different things. Diagnostic waves incur extra work and stay out of the speedup calculation.
+
+Later probes include `common_names`, the number of object filenames
+present both before and after compilation in the measured unit. Comparing
+that with `same_object` distinguishes renamed units from names whose
+objects were replaced. A filename alone gives no evidence of reuse.
 
 For a deeper local trace add `--self-profile`. This writes rustc profile data under each checkout's `target/skyforge-profile`. Inspect it with [measureme's summarize tool](https://github.com/rust-lang/measureme/tree/12.0.1/summarize). Profiles can include paths and compiler arguments. Keep them local.
 
@@ -313,6 +318,13 @@ For separate experiments, `--batch-validation 0` and `--batch-validation 1` cont
 On Windows x64, `--graph-writes control|compare|verify`, `--object-batch control|after|overlap` and `--stage-objects [directory|tag]` select the [isolated experimental compiler](tuning.md#rebuild-the-compiler-experiment) for the session. Direct object staging requires `--incremental-link`. The default staging experiment uses a directory. The [tag variant](tuning.md#changing-only-the-temporary-filename) keeps rustc's existing directory. Keep the same layout for priming and measurement unless measuring a switch. Use `control` to measure the same compiler without the corresponding hook.
 
 The optional `--host-opt-level`, `--codegen-units` and `--lto-off` settings change Cargo's release profile for **every** selected mode. Use matching arguments for `prime` and `run`. These settings can change build-script inputs, the generated machine code and the cost of cold builds. The default HTML comparison rejects these runs.
+
+To test [function isolation](tuning.md#isolating-one-function-in-a-full-partition)
+with the same experimental compiler in both arms, compare `--isolate-cgu
+control` with `--isolate-cgu one`. Only the session uses this compiler.
+`isolated_compiles` counts invocations that made a placement and
+`retained_compiles` counts those that kept one from a previous session.
+The trace records a null placement if the compiler used its usual layout.
 
 For the [parallel lowering experiment](tuning.md#asking-rustc-to-lower-items-in-parallel),
 use `--prefetch-hir --frontend-jobs 4` on the session run. Compare with

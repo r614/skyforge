@@ -143,7 +143,7 @@ and 5.36 s with the [control](results/windows/tuning/graph-safe-control3.jsonl).
 
 To repeat the experiment on trusted, private x64 Windows MSVC targets,
 follow the [setup and priming instructions](scaling.md#reproduce).
-Use Python 3.11 or newer. The builder copies three crates from the
+Use Python 3.11 or newer. The builder copies four crates from the
 exact pinned `rustc-dev` sources, builds only the experiment with private
 compiler APIs and puts the result in `target/experiment/release`.
 It leaves the installed compiler and normal Skyforge binaries untouched.
@@ -282,6 +282,89 @@ rustc and runs 40 generated tests on each successful edit. Those tests
 exercise nested items, derives, const generics, traits, async bodies,
 included source and recovery after an intentional type error. Changed
 query order can affect diagnostics. This remains an opt-in experiment.
+
+## What changes with a different release profile?
+
+These are three edited waves of three Skyforge sessions with compact
+links and no pass timers. The first row is the usual incremental release
+profile. Each other row changes just one Cargo setting. This measures the
+cost of the profile within Skyforge. All the results in the
+[main comparison](scaling.md) use the original settings.
+
+| Setting | Wall, s | Job CPU, s | rustc CPU, s | Peak private, GiB |
+| --- | ---: | ---: | ---: | ---: |
+| [Default](results/windows/tuning/study-base3.jsonl) | 5.27 | 18.61 | 13.70 | 3.18 |
+| [Build dependencies at opt-level 2](results/windows/tuning/study-macro3.jsonl) | 4.93 | 17.45 | 13.11 | 3.25 |
+| [LTO off](results/windows/tuning/study-lto3.jsonl) | 4.98 | 15.94 | 11.77 | 3.18 |
+| [64 codegen units](results/windows/tuning/study-cgu64-3.jsonl) | 11.23 | 73.66 | 69.59 | 3.25 |
+
+In separate traces with two edits, median macro expansion per compiler
+took [1,124 ms at the default](results/windows/tuning/study-base-probe3.jsonl)
+and [973 ms with optimized build dependencies](results/windows/tuning/study-macro-probe3.jsonl).
+Both retained 254 of 256 objects. Turning [LTO off](results/windows/tuning/study-lto-probe3.jsonl)
+retained 255 objects and left no bitcode files. The default left 256.
+Even with one replacement object, editing still required the frontend,
+code generation, persistence and a new executable.
+
+To repeat, pass the same flag to both `prime` and `run` in
+[the runner](scaling.md#reproduce). Use `--host-opt-level 2`,
+`--lto-off` or `--codegen-units 64` individually. We used
+`--modes session --count 3` with `--batch 2` for priming and
+`--cpu-profile --rounds 3` for timing. The first edit numbers were
+6200, 6230, 6220 and 6210 in table order. The first three traces used
+`--diagnose --rounds 2` at 6730, 6740 and 6750.
+[Cargo build overrides](https://doc.rust-lang.org/cargo/reference/profiles.html#build-dependencies)
+can affect code that runs during compilation. Both [LTO](https://doc.rust-lang.org/cargo/reference/profiles.html#lto)
+and [unit count](https://doc.rust-lang.org/rustc/codegen-options/index.html#codegen-units)
+can change the generated code. Skyforge leaves these choices to the project.
+
+## Isolating one function in a full partition
+
+The original [function experiment](driver.md#function-level-reuse-and-incremental-linking)
+needs a free codegen unit. This test already fills every available unit.
+The [new hook](../patches/rustc/isolation.rs) runs after
+[rustc's normal merger](https://github.com/rust-lang/rust/blob/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/compiler/rustc_monomorphize/src/partitioning.rs#L317-L461)
+and before rustc chooses which symbols to make private. It can move one
+local, nongeneric function with a changed optimized MIR result to its own
+unit. It merges the remaining items from the original group into the
+smallest other group, so the total count stays fixed. Both groups keep
+their required private inline copies. Rustc handles external references,
+inlining, dependency validation and reuse.
+
+A marker in the new unit name carries the definition's stable path hash.
+The next compilation uses it as a placement hint. There is no separate
+database, extra resident process or new interprocess lock. The first
+eligible function keeps its slot while eligible, including while another
+function changes. With no prior hint, ambiguous candidates leave the
+normal layout alone. Changing unit boundaries can change generated code.
+This is limited to the [isolated Windows compiler](#rebuild-the-compiler-experiment).
+
+### How much does changing the partition cost?
+
+The following traces used three worktrees. Each count is the number of
+old native objects retained by file identity **per compiler**, identical
+across each set of worktrees. ThinLTO is the median duration of the pass
+on the next six compiles over two waves. It can overlap other passes.
+
+| Unit cap | Placement | First build | Next edits | ThinLTO per edit |
+| ---: | --- | ---: | ---: | ---: |
+| 256 | [Control](results/windows/tuning/unit256-probe0.jsonl) | 254 | 254 | 338 ms |
+| 256 | [One function](results/windows/tuning/unit256-probe1.jsonl) | 245 | 255 | 289 ms |
+| 64 | [Control](results/windows/tuning/unit64-probe0.jsonl) | 37 | 37 | 6,570 ms |
+| 64 | [One function](results/windows/tuning/unit64-probe1.jsonl) | 25 | 63 | 148 ms |
+
+The first switch to isolation cost 8.75 s at 256 units and 15.69 s at
+64 units, including session startup. The two controls took 7.53 s and
+13.27 s. The smaller partition had much more to gain on the next edits.
+Both controls ran the local optimized MIR provider just once per build.
+The number of functions recomputed by that provider did not predict how
+many final objects LLVM would need to replace.
+
+Those early probes preceded added guards for explicit linkage, assembly
+and profiling. The [compiler checks](../tools/check_experiment.py) also
+cover failed edits, private inline copies, changes to an isolated
+function's signature, deletion, switching back to stock rustc and
+incremental MSVC links with staged object names.
 
 ## Keeping Cargo warm
 

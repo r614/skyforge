@@ -128,6 +128,8 @@ def experiment(args):
         options["SKYFORGE_OBJECT_STAGE"] = "tag" if args.stage_objects == "tag" else "1"
     if args.object_batch:
         options["SKYFORGE_BATCH_CGU"] = args.object_batch
+    if args.isolate_cgu:
+        options["SKYFORGE_CGU_ISOLATION"] = args.isolate_cgu
     if args.prefetch_hir:
         if args.frontend_jobs is None or args.frontend_jobs < 2:
             raise ValueError("--prefetch-hir requires at least two --frontend-jobs")
@@ -139,7 +141,7 @@ def experiment(args):
 
 def launcher(options):
     switches = {"SKYFORGE_GRAPH_WRITES", "SKYFORGE_OBJECT_STAGE", "SKYFORGE_BATCH_CGU",
-                "SKYFORGE_PREFETCH_HIR"}
+                "SKYFORGE_PREFETCH_HIR", "SKYFORGE_CGU_ISOLATION"}
     if switches.isdisjoint(options):
         return LAUNCHER
     from build_experiment import DEST
@@ -230,18 +232,45 @@ def wave(trees, invoke, meter):
     return usage, outputs
 
 
-def object_files(tree, env):
-    # Limit this diagnostic to a single incremental unit and completed sessions.
+def object_sessions(tree, env):
+    # Different release settings can leave several incremental unit keys.
+    # Use publication of a new finalized session, never directory timestamps.
     root = tree / env["CARGO_TARGET_DIR"]
     prefix = "skyforge-session*/*/" if root.name == TARGETS["session"] else ""
-    folders = [p for p in root.glob(prefix + "release/incremental/cargo-*/s-*")
-               if p.is_dir() and not p.name.endswith("-working")]
-    if len(folders) != 1:
-        raise RuntimeError(f"expected one finalized Cargo session in {root}, saw {len(folders)}")
-    paths = list(folders[0].glob("*.o"))
-    if not paths:
-        raise RuntimeError(f"missing incremental objects in {folders[0]}")
-    return paths
+    return {p for p in root.glob(prefix + "release/incremental/cargo-*/s-*")
+            if p.is_dir() and not p.name.endswith("-working")}
+
+
+def hold_objects(tree, env, temp):
+    """Keep old file IDs alive across rustc's garbage collection."""
+    prior = {}
+    for directory in sorted(object_sessions(tree, env)):
+        objects = {}
+        for path in directory.glob("*.o"):
+            # Short names keep this probe usable on Windows.
+            held = temp / f"{len(prior)}-{len(objects)}.o"
+            os.link(path, held)
+            objects[path.name] = held
+        prior[directory] = objects
+    if not prior:
+        raise RuntimeError(f"missing finalized Cargo sessions in {tree}")
+    return prior
+
+
+def reused_objects(tree, env, prior):
+    published = object_sessions(tree, env) - prior.keys()
+    if len(published) != 1:
+        raise RuntimeError(f"expected one new Cargo session in {tree}, saw {len(published)}")
+    directory, = published
+    current = list(directory.glob("*.o"))
+    previous = [files for path, files in prior.items() if path.parent == directory.parent and files]
+    if not current or not previous:
+        raise RuntimeError(f"missing warm objects for the measured profile in {directory.parent}")
+    reused = sum(any(p.name in files and p.samefile(files[p.name]) for files in previous)
+                 for p in current)
+    common = sum(any(p.name in files for files in previous) for p in current)
+    return dict(objects=len(current), same_object=reused, common_names=common,
+                bitcode_files=sum(1 for _ in directory.glob("*.bc")))
 
 
 def diagnostics(out, tree, env, held, *, compiler_trace):
@@ -264,11 +293,8 @@ def diagnostics(out, tree, env, held, *, compiler_trace):
         full = "performing full link" in message
         events.update(full_link=int(full), link_update=int(
             not full and "modules have changed" in message))
-    if held:
-        current = object_files(tree, env)
-        # Holding a link to each old object prevents file identifier reuse.
-        events.update(objects=len(current), same_object=sum(
-            (held / p.name).is_file() and p.samefile(held / p.name) for p in current))
+    if held is not None:
+        events.update(reused_objects(tree, env, held))
     return dict(counters=events, pass_seconds=passes)
 
 
@@ -338,10 +364,9 @@ def worker(cfg):
                 held = {}
                 if cfg["diagnose"] and case != "unchanged" and cfg["project"] == "cargo":
                     for tree in trees:
-                        held[tree] = Path(links.enter_context(tempfile.TemporaryDirectory(
+                        temp = Path(links.enter_context(tempfile.TemporaryDirectory(
                             dir=tree / "target", prefix="sf-observe-")))
-                        for path in object_files(tree, env):
-                            os.link(path, held[tree] / path.name)
+                        held[tree] = hold_objects(tree, env, temp)
                 usage, outputs = wave(trees, invoke, meter)
                 if held or (trace and case != "unchanged"):
                     usage["diagnostics"] = [
@@ -383,6 +408,9 @@ def worker(cfg):
                     usage["graph_writes"] = [graph_counters(out) for out in outputs]
                 if "SKYFORGE_BATCH_CGU" in cfg["options"] and case != "unchanged":
                     usage["object_batches"] = [object_counters(out) for out in outputs]
+                if "SKYFORGE_CGU_ISOLATION" in cfg["options"] and case != "unchanged":
+                    usage["isolations"] = [measurement(out, "isolated_cgu", "retained_cgu", "inline_copies")
+                                           for out in outputs]
                 if "SKYFORGE_PREFETCH_HIR" in cfg["options"] and case != "unchanged":
                     usage["hir_prefetch"] = [measurement(out, "hir_prefetched", "index_us", "prefetch_us")
                                              for out in outputs]
@@ -626,6 +654,14 @@ def summaries(path):
         if row["mode"] == "session" and (len(row.get("session", [])) != count or (
                 row["trial"] and not all(s["graph_hit"] for s in row["session"]))):
             raise ValueError(f"missing session or graph hit in {path}: {key}")
+        if edited and row["mode"] == "session" and "SKYFORGE_CGU_ISOLATION" in info.get("session_options", {}):
+            isolation = info["session_options"]["SKYFORGE_CGU_ISOLATION"]
+            choices = row.get("isolations", [])
+            if (len(choices) != count or isolation not in ("one", "control")
+                    or any(c is not None and (isolation == "control" or c.get("isolated_cgu") != 1
+                           or c.get("retained_cgu") not in (0, 1) or c.get("inline_copies", -1) < 0)
+                           for c in choices)):
+                raise ValueError(f"invalid placement counters in {path}: {key}")
         if row["full"]:
             if row["tests_passed"] < 2 or (info["project"] == "cargo" and row["tests_passed"] != 187):
                 raise ValueError("missing final checks")
@@ -657,6 +693,10 @@ def summaries(path):
                     stats["max_" + key] = max(m[key] for m in waves)
             if "session" in group[0]:
                 stats["prepare_s"] = median(s["prepare_us"] for r in group for s in r["session"]) / 1e6
+                if "isolations" in group[0]:
+                    choices = [c for r in group for c in r["isolations"] if c]
+                    stats["isolated_compiles"] = len(choices)
+                    stats["retained_compiles"] = sum(c["retained_cgu"] for c in choices)
                 probes = [compiler_cpu(r) for r in group]
                 if all(probes):
                     for start, end in zip(CPU_MARKS, CPU_MARKS[1:]):
@@ -713,6 +753,8 @@ def main():
                            help="reserve stable temporary names in the experimental MSVC driver")
         phase.add_argument("--object-batch", choices=("control", "after", "overlap"),
                            help="batch copies of post-ThinLTO objects in the experimental driver")
+        phase.add_argument("--isolate-cgu", choices=("control", "one"),
+                           help="give one changed function a private unit in a full partition")
         phase.add_argument("--incremental-link", action="store_true",
                            help="try MSVC development linking on Skyforge test targets")
         phase.add_argument("--host-opt-level", type=int, choices=range(4),

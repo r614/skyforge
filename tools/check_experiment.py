@@ -315,8 +315,139 @@ macro_rules! sample {
     print("Verified parallel lowering on macro output, traits, generics, nested owners and errors")
 
 
+def partition_test(root):
+    """Keep the CGU cap while isolating one concrete function and its inline helpers."""
+    driver = DEST / "skyforge-rustc.exe"
+    env = dict(benchmark.environment(STABLE), SKYFORGE_TRACE="1")
+    inc = root / "partition-cache"
+    src = root / "partition.rs"
+    count = 88
+    suffix = "-23456789abcdef01"
+
+    def compile(first, second=1, *, mode="one", limit=8, remove=False, fail=False,
+                edge=None, double=False, staged=False):
+        values = [first, second, *range(2, count)]
+        code = "#![feature(linkage)]\n" if edge == "internal" else ""
+        code += """
+#[inline(always)] fn passthrough<T: Copy + std::ops::Add<Output=T>>(x: T) -> T {
+    std::hint::black_box(OPERAND)
+}
+#[inline(never)] fn shared(x: u32) -> u32 { x + 1 }
+""".replace("OPERAND", "x + x" if double else "x")
+        terms = []
+        for i, value in enumerate(values):
+            if remove and i == 0:
+                terms.append(str(first + 1))
+                continue
+            before = args = body = actual = ""
+            if i == 0:
+                if edge == "internal":
+                    before = '#[linkage = "internal"] #[inline(never)] fn local() -> u32 { std::hint::black_box(0) }'
+                    body = "let offset = local();"
+                if edge == "assembly":
+                    body = 'unsafe { std::arch::asm!("nop") }'
+                if edge == "abi":
+                    args, actual = "offset: u32", "std::hint::black_box(0u32)"
+            extra = " + offset" if i == 0 and edge in ("abi", "internal") else ""
+            attr = "always" if i == 0 and edge == "inline" else "never"
+            code += f"""
+mod m{i} {{
+    {before}
+    #[inline({attr})] pub fn f({args}) -> u32 {{
+        {body}
+        let f = std::hint::black_box(super::passthrough::<u32> as fn(u32) -> u32);
+        super::shared(f(0x{value:04x}u32)){extra}
+    }}
+}}
+"""
+            terms.append(f"m{i}::f({actual})")
+        code += '#[test] fn result() { let sum = ' + '+'.join(terms) + ';'
+        code += 'assert_eq!(std::env::var("ORACLE").unwrap(), sum.to_string()); }'
+        if fail:
+            code += 'const WRONG: u32 = "broken";'
+        src.write_bytes(code.encode())
+        expected = (2 if double else 1) * sum(values) + count
+        child = dict(env, SKYFORGE_CGU_ISOLATION=mode, ORACLE=str(expected))
+        if edge == "internal":
+            child["RUSTC_BOOTSTRAP"] = "partition"  # Test the unstable linkage attribute.
+        if staged:
+            child.update(SKYFORGE_OBJECT_STAGE="tag", SKYFORGE_MSVC_INCREMENTAL="force")
+        compiler = "rustc" if mode == "stock" else driver
+        cmd = [compiler, src, "--crate-name", "partition", "--test", "--edition=2021",
+               "-O", "--out-dir", root, "-C", f"extra-filename={suffix}",
+               "-C", f"incremental={inc}", "-C", f"codegen-units={limit}"]
+        result = subprocess.run(cmd, env=child, cwd=root, capture_output=True, text=True)
+        if fail:
+            if result.returncode != 1 or "mismatched types" not in result.stderr:
+                raise RuntimeError(result.stderr[-1500:])
+            return
+        if result.returncode:
+            raise RuntimeError(result.stderr[-2400:])
+        if staged and "stage_reserved=1" not in result.stderr:
+            raise RuntimeError("expected a staged incremental link")
+        subprocess.run([root / f"partition{suffix}.exe"], cwd=root, env=child,
+                       check=True, stdout=subprocess.PIPE)
+        directory, = (p for p in inc.glob("*/s-*") if p.is_dir() and not p.name.endswith("-working"))
+        files = list(directory.glob("*.o"))
+        stats = measurement(result.stderr, "isolated_cgu", "retained_cgu", "inline_copies")
+        if len(files) != limit or len(list(directory.glob("sfi1*.o"))) != int(bool(stats)):
+            raise RuntimeError(f"unexpected partition: {len(files)} objects, {stats}")
+        return stats
+
+    compile(1, mode="stock")
+    compile(2, mode="control")
+    initial = compile(3)
+    if not initial or initial["retained_cgu"] or not initial["inline_copies"]:
+        raise RuntimeError(f"expected a new function unit with inline helpers: {initial}")
+    previous = root / "kept"
+    previous.mkdir()
+    for path in inc.glob("*/s-*/*.o"):
+        os.link(path, previous / path.name)
+    compile(4, fail=True)
+    stats = compile(4)
+    if not stats or not stats["retained_cgu"]:
+        raise RuntimeError(f"lost a prior placement: {stats}")
+    kept = [p.name for p in inc.glob("*/s-*/*.o")
+            if (previous / p.name).exists() and p.samefile(previous / p.name)]
+    if not kept or any(name.startswith("sfi1") for name in kept):
+        raise RuntimeError(f"unexpected native reuse on edited root: {kept}")
+    stats = compile(4, 8)
+    if not stats or not stats["retained_cgu"]:
+        raise RuntimeError("lost placement editing a different function")
+    if compile(5, 8, remove=True):
+        raise RuntimeError("retained a removed function")
+    compile(6, mode="control")
+    if compile(7, 9):
+        raise RuntimeError("expected ambiguous edits to retain stock placement")
+    compile(8, mode="stock")
+    if not compile(9):
+        raise RuntimeError("expected an isolated root before switching to stock")
+    compile(9, mode="stock")
+    if not compile(10):
+        raise RuntimeError("expected an isolated root before switching to control")
+    compile(10, mode="control")
+    if not compile(11) or not compile(11, edge="abi") or not compile(11, edge="abi", double=True):
+        raise RuntimeError("lost placement during ABI or inline helper change")
+    if compile(12, 9, edge="inline"):
+        raise RuntimeError("retained a function that became an inline copy")
+    compile(12, mode="control")
+    for edge in ("internal", "assembly"):
+        compile(13, mode="control", edge=edge)
+        if compile(14, edge=edge):
+            raise RuntimeError(f"isolated a function across {edge}")
+    compile(15, mode="control", staged=True)
+    if not compile(16, staged=True) or not compile(17, staged=True):
+        raise RuntimeError("lost placement with staged object files")
+    compile(17, mode="stock")
+    compile(15, limit=1)
+    if compile(16, limit=1):
+        raise RuntimeError("unexpected isolation with a single unit")
+    print("Verified full partitions, shared inline copies, failed edits, removal and stock interchange")
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(dir=ROOT / "target", prefix="compiler-test-") as tmp:
         check(Path(tmp))
         object_test(Path(tmp))
         lowering_test(Path(tmp))
+        partition_test(Path(tmp))

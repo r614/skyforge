@@ -248,14 +248,16 @@ With `SKYFORGE_TRACE=1`, `compact_test=1` records the test bypass. `isolated` an
 ## Isolated compiler experiments
 
 The [experimental build](tuning.md#rebuild-the-compiler-experiment) has
-additional hooks for HIR lowering, graph writes, post-ThinLTO copies and stable
-temporary object paths. It requires the exact pinned x64 MSVC compiler
+additional hooks for HIR lowering, graph writes, post-ThinLTO copies,
+[function isolation at the unit limit](tuning.md#isolating-one-function-in-a-full-partition)
+and stable temporary object paths. It requires the exact pinned x64 MSVC compiler
 and trusted private targets. The copy adapter depends on the concrete
 LLVM backend constructor, which the builder checks by source hash before
 compiling. It delegates the reuse decision to LLVM. Run
 `python tools/check_experiment.py` to check the graph encoding, concurrent
 invalidation, object identities and bytes, nested and generated Rust
-items, diagnostics and occupied directory fallback.
+items, diagnostics, symbol linkage, function removal, changes of signature,
+switches to stock rustc and occupied directory fallback.
 These hooks are excluded from the standard driver and bundle.
 
 ## Reusable Windows test runtime

@@ -31,7 +31,7 @@ class Scaling(unittest.TestCase):
 
     def test_experimental_compiler_options(self):
         args = SimpleNamespace(stage_objects="directory", incremental_link=False, prefetch_hir=False,
-                               graph_writes=None, object_batch="overlap", modes=["session"])
+                               graph_writes=None, object_batch="overlap", isolate_cgu=None, modes=["session"])
         with self.assertRaises(ValueError):
             scaling.experiment(args)
         args.incremental_link = True
@@ -45,6 +45,8 @@ class Scaling(unittest.TestCase):
             scaling.experiment(args)
         args.frontend_jobs = 2
         self.assertEqual(scaling.experiment(args)["SKYFORGE_PREFETCH_HIR"], "1")
+        args.isolate_cgu = "one"
+        self.assertEqual(scaling.experiment(args)["SKYFORGE_CGU_ISOLATION"], "one")
         args.modes = ["cargo"]
         with self.assertRaises(ValueError):
             scaling.experiment(args)
@@ -99,6 +101,38 @@ class Scaling(unittest.TestCase):
             os.link(original, root / "again.o")
             (root / "copy.o").write_bytes(b"object")
             self.assertEqual(scaling.oss.disk_bytes([root]), dict(logical_bytes=18, unique_bytes=12))
+
+    def test_reuse_across_profiles(self):
+        env = {"CARGO_TARGET_DIR": "target/c"}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inc = root / "target/c/skyforge-session-split/key/release/incremental"
+            other = inc / "cargo-unrelated/s-earlier"
+            old = inc / "cargo-measured/s-before"
+            for directory in (old, other, inc / "cargo-measured/s-unpublished-working"):
+                directory.mkdir(parents=True)
+                for name in ("kept.o", "same-bytes.o", "from-other.o"):
+                    (directory / name).write_bytes(b"same contents")
+            prior = scaling.hold_objects(root, env, root)
+            self.assertEqual(set(prior), {old, other})
+            with self.assertRaises(RuntimeError):
+                scaling.reused_objects(root, env, prior)
+            current = inc / "cargo-measured/s-after"
+            current.mkdir()
+            os.link(old / "kept.o", current / "kept.o")
+            os.link(other / "from-other.o", current / "from-other.o")
+            (current / "same-bytes.o").write_bytes(b"same contents")
+            (current / "input.bc").write_bytes(b"code")
+            for path in old.iterdir():
+                path.unlink()
+            old.rmdir()
+            self.assertEqual(scaling.reused_objects(root, env, prior),
+                             dict(objects=3, same_object=1, common_names=3, bitcode_files=1))
+            with self.assertRaisesRegex(RuntimeError, "missing warm objects"):
+                scaling.reused_objects(root, env, {other: prior[other]})
+            (inc / "cargo-unrelated/s-extra").mkdir()
+            with self.assertRaisesRegex(RuntimeError, "saw 2"):
+                scaling.reused_objects(root, env, prior)
 
     def test_link_evidence(self):
         def decision(line):
