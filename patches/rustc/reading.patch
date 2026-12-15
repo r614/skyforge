@@ -32,8 +32,8 @@ diff --git a/rustc_incremental/src/persist/file_format.rs b/rustc_incremental/sr
 +    check_header(sess, path, mmap)
 +}
 +
-+// Use exactly the same header checks for either dep-graph mapping.
-+// Query results and work products always take the original path.
++// Use exactly the same header checks for either mapping. Work products
++// and unselected query results always take the original path.
 +pub(super) fn check_header<M: AsRef<[u8]>>(
 +    sess: &Session,
 +    path: &Path,

@@ -1,0 +1,124 @@
+--- a/rustc_incremental/src/persist/load.rs
++++ b/rustc_incremental/src/persist/load.rs
+@@ -130,37 +130,32 @@
+     }
+ }
+ 
+-/// Attempts to load the query result cache from disk
+-///
+-/// If we are not in incremental compilation mode, returns `None`.
+-/// Otherwise, tries to load the query result cache from disk,
+-/// creating an empty cache if it could not be loaded.
++/// A missing or rejected query index must invalidate the matching graph.
++/// Otherwise a promoted green query can refer to an unavailable value.
+ pub fn load_query_result_cache(
+     sess: &Session,
+     incr_comp_session: Option<&IncrCompSession>,
+ ) -> Option<OnDiskCache> {
+-    if sess.opts.incremental.is_none() {
++    #[cfg(skyforge_query_view)]
++    let mut reader = super::reading::Reader::queries(sess);
++    let path = old_query_cache_path(incr_comp_session?)?;
++    let _prof_timer = sess.prof.generic_activity("incr_comp_load_query_result_cache");
++    #[cfg(skyforge_query_view)]
++    let OpenFile { mmap, start_pos } = reader.open_queries(sess, &path).ok()?;
++    #[cfg(not(skyforge_query_view))]
++    let OpenFile { mmap, start_pos } = file_format::open_incremental_file(sess, &path).ok()?;
++    if !super::reading::query_frame(&mmap, start_pos) {
++        sess.dcx().emit_warn(diagnostics::CorruptFile { path: &path });
+         return None;
+     }
+-    let incr_comp_session = incr_comp_session.unwrap();
+-
+-    let _prof_timer = sess.prof.generic_activity("incr_comp_load_query_result_cache");
+-
+-    let Some(path) = old_query_cache_path(incr_comp_session) else {
+-        return Some(OnDiskCache::new_empty());
+-    };
+-    match file_format::open_incremental_file(sess, &path) {
+-        Ok(OpenFile { mmap, start_pos }) => {
+-            let cache = OnDiskCache::new(sess, mmap, start_pos).unwrap_or_else(|()| {
+-                sess.dcx().emit_warn(diagnostics::CorruptFile { path: &path });
+-                OnDiskCache::new_empty()
+-            });
+-            Some(cache)
+-        }
+-        Err(OpenFileError::NotFoundOrHeaderMismatch | OpenFileError::IoError { .. }) => {
+-            Some(OnDiskCache::new_empty())
+-        }
+-    }
++    let decode = || OnDiskCache::new(sess, mmap, start_pos);
++    #[cfg(skyforge_query_view)]
++    let cache = reader.load_queries(decode);
++    #[cfg(not(skyforge_query_view))]
++    let cache = decode();
++    cache
++        .map_err(|()| sess.dcx().emit_warn(diagnostics::CorruptFile { path: &path }))
++        .ok()
+ }
+ 
+ /// Emits a fatal error if the assertion in `-Zassert-incr-state` doesn't match
+@@ -198,16 +193,26 @@
+     sess: &Session,
+     crate_name: Symbol,
+     stable_crate_id: StableCrateId,
+-) -> (DepGraph, Option<IncrCompSession>) {
++) -> (DepGraph, Option<IncrCompSession>, Option<OnDiskCache>) {
+     if sess.opts.incremental.is_none() {
+-        return (DepGraph::new_disabled(), None);
++        return (DepGraph::new_disabled(), None, None);
+     }
+ 
+     // `load_dep_graph` can only be called after `prepare_session_directory`.
+     let mut incr_comp_session = prepare_session_directory(sess, crate_name, stable_crate_id);
+     // Try to load the previous session's dep graph and work products.
+     let load_result = load_dep_graph(sess, &incr_comp_session);
+-    crate::seed::report(&incr_comp_session, matches!(&load_result, LoadResult::Ok { .. }));
++    let graph_ok = matches!(&load_result, LoadResult::Ok { .. });
++    let cache = load_query_result_cache(sess, graph_ok.then_some(&incr_comp_session));
++    crate::seed::report(&incr_comp_session, graph_ok && cache.is_some());
++    let load_result = if graph_ok && cache.is_none() {
++        // Discard only our reference. The original may be a shared donor or
++        // busy in a different process. Normal locked GC owns its lifetime.
++        incr_comp_session.old_session_directory = None;
++        LoadResult::DataOutOfDate
++    } else {
++        load_result
++    };
+ 
+     sess.time("incr_comp_garbage_collect_session_directories", || {
+         if let Err(e) = garbage_collect_session_directories(sess, &incr_comp_session) {
+@@ -249,5 +254,9 @@
+     // First encode the commandline arguments hash
+     sess.opts.dep_tracking_hash(false).encode(&mut encoder);
+ 
+-    (DepGraph::new(sess, prev_graph, prev_work_products, encoder), Some(incr_comp_session))
+-}
++    (
++        DepGraph::new(sess, prev_graph, prev_work_products, encoder),
++        Some(incr_comp_session),
++        Some(cache.unwrap_or_else(OnDiskCache::new_empty)),
++    )
++}
+--- a/rustc_interface/src/passes.rs
++++ b/rustc_interface/src/passes.rs
+@@ -953,7 +953,8 @@
+ 
+     let outputs = util::build_output_filenames(&pre_configured_attrs, sess);
+ 
+-    let (dep_graph, incr_comp_session) = setup_dep_graph(sess, crate_name, stable_crate_id);
++    let (dep_graph, incr_comp_session, query_result_on_disk_cache) =
++        setup_dep_graph(sess, crate_name, stable_crate_id);
+ 
+     let cstore =
+         FreezeLock::new(Box::new(CStore::new(compiler.codegen_backend.metadata_loader())) as _);
+@@ -972,9 +973,6 @@
+     // read, since we haven't even constructed the *input* to
+     // incr. comp. yet.
+     dep_graph.assert_ignored();
+-
+-    let query_result_on_disk_cache =
+-        rustc_incremental::load_query_result_cache(sess, incr_comp_session.as_ref());
+ 
+     let codegen_backend = &compiler.codegen_backend;
+     let mut providers = *DEFAULT_QUERY_PROVIDERS;

@@ -56,7 +56,6 @@ FRONTEND_INPUTS = {
     "compiler/rustc_metadata/src/rmeta/mod.rs": "289f8afef96f4d8e48cfaa820107eacdcbf6201cecf0b6a71dd8ada98c393aed",
 }
 PARSER_INPUTS = {
-    "rustc_interface/src/passes.rs": "db2febfd53feed6a42a1302f2409ac3b1017d2d527e55f77e347931bd662e2aa",
     "rustc_parse/src/lib.rs": "1e1848276eba07a026b315fab2dc9b5a8b350ace34bec562a014bd94b0f69c3d",
     "rustc_parse/src/parser/mod.rs": "79e702b029623adb523f7fd6886c946388efff9b236c46f24c6594c08d39dc77",
     "rustc_parse/src/parser/attr.rs": "aa15ab56d200c0f261122aeda250877a84cf0f3c5a18609e9ce8b2438b64e894",
@@ -81,6 +80,8 @@ EXPANSION_INPUTS = {
 }
 GRAPH_INPUTS = {
     **BITCODE_INPUTS,
+    "rustc_interface/src/passes.rs": "db2febfd53feed6a42a1302f2409ac3b1017d2d527e55f77e347931bd662e2aa",
+    "rustc_middle/src/query/on_disk_cache.rs": "b9f2f81129e7bea487fef32fe41710896cede68c878e9bafd640f21e46c6285c",
     "rustc_incremental/src/lib.rs": "55f5fd90cbf3d24edc795584bd406d3d16a09ffe5887240d0aec35e2cfb2f6c9",
     "rustc_incremental/src/persist/save.rs": "95a5588156719d1dc53057387d9709fdbb9aa64fc19cec21f832b0b7ac07cc69",
     "rustc_incremental/src/persist/work_product.rs": "9d180f2bbaaa3e1b990ad6818db7f85c5e5694c6f64bd534e2cc1a3ddf449604",
@@ -109,10 +110,11 @@ def patch(stage, env, *, owners=False, candidates=False, expansion=False, parser
             path.write_bytes(raw.replace(b"\r\n", b"\n"))
     isolated = dict(env, GIT_CEILING_DIRECTORIES=str(stage.parent))
     patches = ["compiler", "partition", "driver", "phases", "views", "gate", "kept", "release", "resolver",
-               "reading", "seed", "seed_driver"]
+               "reading", "seed", "seed_driver", "query_view"]
     for name in ("graph.rs", "spare.rs", "seed.rs", "window.rs", "causes.rs"):
         (stage / "rustc_incremental/src" / name).write_bytes((PATCHES / name).read_bytes().replace(b"\r\n", b"\n"))
     shutil.copyfile(PATCHES / "reading.rs", stage / "rustc_incremental/src/persist/reading.rs")
+    shutil.copyfile(ROOT / "src/share/borrow/frame.rs", stage / "rustc_incremental/src/persist/frame.rs")
     if expansion:
         patches.extend(["expansion", "expansion_metadata"])
         shutil.copyfile(PATCHES / "expansion.rs", stage / "rustc_expand/src/expansion.rs")
@@ -186,7 +188,8 @@ def compiler_flags(generate, profile, native, units):
 
 
 def build(stage, *, bitcode=False, candidates=False, owners=False, expansion=False, parser=False,
-          frontend=False, lazy=False, host_generate=None, host_profile=None, host_native=False, host_units=None):
+          frontend=False, lazy=False, host_generate=None, host_profile=None, host_native=False, host_units=None,
+          query_view=False):
     env = benchmark.environment(STABLE)
     host_flags = compiler_flags(host_generate, host_profile, host_native, host_units)
     if host_generate:
@@ -203,6 +206,14 @@ def build(stage, *, bitcode=False, candidates=False, owners=False, expansion=Fal
     tools = [BIN / (name + ".exe") for name in ("skyforge", "skyforge-cargo", "cargo-skyforge")]
     if not compiler.is_dir() or not all(p.exists() for p in [*tools, library, runtime / "manifest"]):
         raise RuntimeError("install rustc-dev and run python tools/rustc.py --stable session-setup")
+    if query_view:
+        # The pinned Windows mmap implementation retains its deny-write
+        # file handle until after unmapping. Do not assume this of upgrades.
+        lock = tomllib.loads((compiler.parent / "Cargo.lock").read_text("utf-8"))
+        expected = ("0.2.3", "723e3ebdcdc5c023db1df315364573789f8857c11b631a2fdfad7c00f5c046b4")
+        maps = [(p["version"], p.get("checksum")) for p in lock["package"] if p["name"] == "memmap2"]
+        if maps != [expected]:
+            raise RuntimeError("unexpected memory mapping implementation")
     # The concrete backend constructor is an invariant of batch::start.
     backend = compiler / "rustc_codegen_llvm/src/back/llvm_backend.rs"
     if hashlib.sha256(backend.read_text("utf-8").encode()).hexdigest() != LLVM_BACKEND:
@@ -270,6 +281,7 @@ def build(stage, *, bitcode=False, candidates=False, owners=False, expansion=Fal
                    CFG_VIRTUAL_RUSTC_DEV_SOURCE_BASE_DIR="/rustc/" + REV)
 
     host = stage / "skyforge-bitcode-host.exe"
+    view_host = stage / "skyforge-view-host.exe"
 
     def compile_crate(name, *args):
         print("Building", name, flush=True)
@@ -278,6 +290,11 @@ def build(stage, *, bitcode=False, candidates=False, owners=False, expansion=Fal
         dynamic = [] if name == "skyforge" else ["-Cprefer-dynamic"]
         program = [rustc]
         settings = dict(cfg, RUSTC_BOOTSTRAP=name)
+        if query_view and name == "sf_view_adapter":
+            # Compile one type-checked constructor. The host checks both the
+            # source bytes and the exact compiler types and constructor MIR.
+            program = [view_host, "--sysroot", rustc.parent.parent, "--cfg", "skyforge_query_view"]
+            settings["PATH"] = str(rustc.parent) + os.pathsep + settings["PATH"]
         if bitcode and name == "skyforge_rustc":
             # This host only compiles the experiment driver. It is never
             # installed or used for a project, a dependency or a test.
@@ -289,6 +306,13 @@ def build(stage, *, bitcode=False, candidates=False, owners=False, expansion=Fal
                         *args], cwd=stage, check=True, env=settings)
 
     variants = {}
+    if query_view:
+        adapter = stage / "view_adapter.rs"
+        shutil.copyfile(PATCHES / adapter.name, adapter)
+        compile_crate("skyforge_view_host", "--edition=2024", PATCHES / "view_host.rs", "-o", view_host)
+        variants["sf_view_adapter"] = stage / "libsf_view_adapter.rlib"
+        compile_crate("sf_view_adapter", "--edition=2024", "--crate-type=rlib", adapter,
+                      "-o", variants["sf_view_adapter"])
     if expansion:
         # The sysroot contains two builds of each crate. Select the
         # compiler-side ones reported by -Zls=root on the pinned rustc.
@@ -306,6 +330,9 @@ def build(stage, *, bitcode=False, candidates=False, owners=False, expansion=Fal
         if crate in ("rustc_interface", "rustc_incremental"):
             deps.append("windows")
         args = []
+        if query_view and crate == "rustc_incremental":
+            deps.append("sf_view_adapter")
+            args += ["--cfg", "skyforge_query_view"]
         for dep in deps:
             args.extend(["--extern", f"{dep}={variants[dep]}" if dep in variants else dep])
         name = "sf_" + crate
@@ -358,6 +385,8 @@ if __name__ == "__main__":
                         help="also compile deferred parser snapshots (includes --parser)")
     parser.add_argument("--frontend", action="store_true",
                         help="include parser, proc macro, metadata and resolver allocation experiments")
+    parser.add_argument("--query-view", action="store_true",
+                        help="build the isolated, guarded Windows query-cache reader")
     profile = parser.add_mutually_exclusive_group()
     profile.add_argument("--host-generate", type=Path, metavar="DIRECTORY",
                          help="instrument the experimental compiler for a separate training run")

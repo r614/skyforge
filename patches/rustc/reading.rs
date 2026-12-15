@@ -1,6 +1,8 @@
-//! Only the previous dep-graph is decoded from this transient view. The
-//! graph decoder returns owned data. No views survive a load or a retry.
+//! Graph decoding returns owned data. The optional query adapter instead
+//! passes its guarded mapping to rustc for the lifetime of OnDiskCache.
 extern crate memmap2;
+#[cfg(skyforge_query_view)]
+extern crate sf_view_adapter;
 extern crate windows;
 
 use self::windows::Win32::{
@@ -28,6 +30,14 @@ use std::{
     path::Path,
     time::Instant,
 };
+
+mod frame {
+    include!("frame.rs");
+}
+
+pub(super) fn query_frame(data: &[u8], start_pos: usize) -> bool {
+    frame::valid(std::io::Cursor::new(data), start_pos as u64, true).unwrap_or(false)
+}
 
 pub(super) enum Mapping {
     Stock(Mmap),
@@ -59,14 +69,14 @@ fn resolved<'a>(file: &File, buf: &'a mut [u16]) -> Option<&'a [u16]> {
     (len != 0 && len < buf.len()).then(|| &buf[..len])
 }
 
-fn local_graph(directory: &File, file: &File) -> Option<()> {
+fn local_file(directory: &File, file: &File, leaf: &str) -> Option<()> {
     // Inspect the handles already open. Even if another path component
     // moves, the decoder and verifier never open this filename again.
     let mut dir = [0; 1024];
     let mut path = [0; 1024];
     let parent = resolved(directory, &mut dir)?;
     let name = resolved(file, &mut path)?.strip_prefix(parent)?;
-    if !name.iter().copied().eq(r"\dep-graph.bin".encode_utf16()) {
+    if !name.iter().copied().eq(leaf.encode_utf16()) {
         return None;
     }
     const PREFIX: &str = r"\Device\HarddiskVolume";
@@ -105,7 +115,10 @@ fn local_graph(directory: &File, file: &File) -> Option<()> {
         .then_some(())
 }
 
-fn guarded(path: &Path, verify: bool) -> Option<Mapping> {
+fn guarded(path: &Path, verify: bool, leaf: &str, share: u32) -> Option<View> {
+    if share & FILE_SHARE_WRITE.0 != 0 {
+        return None;
+    }
     // rustc holds a shared session lock. Also pin the final directory
     // against rename and reject redirections at the directory and file.
     let directory = File::options()
@@ -120,7 +133,7 @@ fn guarded(path: &Path, verify: bool) -> Option<Mapping> {
     }
     let file = File::options()
         .read(true)
-        .share_mode(FILE_SHARE_READ.0)
+        .share_mode(share)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
         .open(path)
         .ok()?;
@@ -131,21 +144,21 @@ fn guarded(path: &Path, verify: bool) -> Option<Mapping> {
     {
         return None;
     }
-    local_graph(&directory, &file)?;
-    // SAFETY: a successful read-only open on local NTFS denies writers,
-    // writable mappings and deletion through any name until the guard
-    // drops. Both mappings use this same file object.
+    local_file(&directory, &file, leaf)?;
+    // SAFETY: on local NTFS, exclude writers and writable mappings through
+    // every name. Both mappings use the same open file. A permitted unlink
+    // cannot change the bytes in an existing mapping of that file object.
     let data = unsafe { memmap2::MmapOptions::new().map(&file) }.ok()?;
     if verify {
         // SAFETY: the original guarded handle outlives the stock view.
         let stock = unsafe { Mmap::map(file.try_clone().ok()?) }.ok()?;
-        assert!(&data[..] == &stock[..], "dep-graph mapping mismatch");
+        assert!(&data[..] == &stock[..], "incremental mapping mismatch");
     }
-    Some(Mapping::Guarded(View {
+    Some(View {
         data,
         _file: file,
         _directory: directory,
-    }))
+    })
 }
 
 // The graph view is gone before normal phase samples. Capture private
@@ -167,6 +180,10 @@ fn private() -> usize {
 
 #[derive(Default)]
 pub(super) struct Reader {
+    #[cfg(skyforge_query_view)]
+    query: bool,
+    #[cfg(skyforge_query_view)]
+    accepted: bool,
     read: bool,
     verify: bool,
     trace: bool,
@@ -180,13 +197,17 @@ pub(super) struct Reader {
 
 impl Reader {
     pub(super) fn new(sess: &Session) -> Self {
+        Self::configured(sess, "SKYFORGE_GRAPH_READ")
+    }
+
+    fn configured(sess: &Session, flag: &str) -> Self {
         if !sess.opts.test
             || !sess.target.is_like_msvc
             || sess.opts.target_triple.to_string() != "x86_64-pc-windows-msvc"
         {
             return Self::default();
         }
-        let (read, verify) = match env::var("SKYFORGE_GRAPH_READ").as_deref() {
+        let (read, verify) = match env::var(flag).as_deref() {
             Ok("control") => (false, false),
             Ok("read") => (true, false),
             Ok("verify") => (true, true),
@@ -211,9 +232,9 @@ impl Reader {
             self.before = private();
         }
         let opened = if self.read
-            && let Some(view) = guarded(path, self.verify)
+            && let Some(view) = guarded(path, self.verify, r"\dep-graph.bin", FILE_SHARE_READ.0)
         {
-            let opened = file_format::check_header(sess, path, view)?;
+            let opened = file_format::check_header(sess, path, Mapping::Guarded(view))?;
             self.direct = true;
             opened
         } else {
@@ -245,9 +266,82 @@ impl Reader {
     }
 }
 
+#[cfg(skyforge_query_view)]
+impl Reader {
+    pub(super) fn queries(sess: &Session) -> Self {
+        let mut reader = Self::configured(sess, "SKYFORGE_QUERY_VIEW");
+        reader.query = true;
+        reader
+    }
+
+    pub(super) fn open_queries(
+        &mut self,
+        sess: &Session,
+        path: &Path,
+    ) -> Result<OpenFile, OpenFileError> {
+        use self::windows::Win32::Storage::FileSystem::FILE_SHARE_DELETE;
+        if self.trace {
+            self.before = private();
+        }
+        // Allow cleanup to retire an old name. The pinned memmap2 0.2.3
+        // Windows mapping owns a duplicate of the same deny-write handle.
+        // That guard travels with the map, including on failure or unwind.
+        let share = FILE_SHARE_READ.0 | FILE_SHARE_DELETE.0;
+        let opened = if self.read
+            && let Some(view) = guarded(path, self.verify, r"\query-cache.bin", share)
+        {
+            let identity = (view.data.as_ptr(), view.data.len());
+            let map = sf_view_adapter::into_mmap(view.data);
+            assert_eq!(identity, (map.as_ptr(), map.len()));
+            let opened = file_format::check_header(sess, path, map)?;
+            self.direct = true;
+            opened
+        } else if self.read {
+            // A racing writer could have prevented the reservation. Do
+            // not open those same bytes again without a guard. Fall back
+            // to an empty graph and query index as a pair.
+            self.fallback = true;
+            return Err(OpenFileError::NotFoundOrHeaderMismatch);
+        } else {
+            file_format::open_incremental_file(sess, path)?
+        };
+        if self.trace {
+            self.mapped = private();
+            self.bytes = opened.mmap.len();
+        }
+        Ok(opened)
+    }
+
+    pub(super) fn load_queries<T>(
+        &mut self,
+        decode: impl FnOnce() -> Result<T, ()>,
+    ) -> Result<T, ()> {
+        let start = self.trace.then(Instant::now);
+        let result = decode();
+        self.decode_us = start.map(|t| t.elapsed().as_micros());
+        self.accepted = result.is_ok();
+        result
+    }
+}
+
 impl Drop for Reader {
     fn drop(&mut self) {
         if self.trace {
+            #[cfg(skyforge_query_view)]
+            if self.query {
+                eprintln!(
+                    "skyforge: measurements query_view_bytes={} query_view_read={} query_view_verified={} query_view_fallback={} query_cache_loaded={} query_index_us={} query_before_private={} query_mapped_private={}",
+                    self.bytes,
+                    u8::from(self.direct),
+                    u8::from(self.verify && self.direct),
+                    u8::from(self.fallback),
+                    u8::from(self.accepted),
+                    self.decode_us.unwrap_or_default(),
+                    self.before,
+                    self.mapped,
+                );
+                return;
+            }
             eprintln!(
                 "skyforge: measurements graph_read_bytes={} graph_read_only={} graph_read_verified={} graph_read_fallback={} graph_decoded={} graph_decode_us={} graph_before_private={} graph_mapped_private={}",
                 self.bytes,

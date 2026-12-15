@@ -1694,6 +1694,63 @@ python @inputs @retain --count 10 --first-edit 8627 --graph-read read
 python @inputs @retain --count 10 --first-edit 8634 --graph-read control
 ```
 
+### Keeping the query cache read-only through compilation
+
+The previous dependency graph is decoded immediately. The
+[query index](https://github.com/rust-lang/rust/blob/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/compiler/rustc_middle/src/query/on_disk_cache.rs#L154-L202)
+keeps its mapping for later lookups. The experimental Windows driver
+can open that file read-only, allowing other readers and unlinking
+while denying writers. The pinned implementation of
+[memmap2](https://github.com/RazrFalcon/memmap2-rs/blob/v0.2.3/src/windows.rs)
+keeps a duplicate of the file handle through unmapping. An isolated
+[build host](../patches/rustc/view_host.rs) checks the single-field
+rustc wrapper and compiles its own fixed adapter with the original
+constructor. The host never processes project code. The ordinary
+wrapper does not use the adapter.
+
+The isolated driver now treats the graph and the query index as a
+pair. A missing file, incompatible header, rejected guard or unreadable
+index discards that pair for the current build. It cannot make an
+internally corrupt disk cache safe. The stock compiler probe above
+exited 101 on a bad header and the patched driver passed. A
+[single checkout](results/windows/tuning/queries256-verify1.jsonl)
+and [three concurrent checkouts](results/windows/tuning/queries256-multi3.jsonl)
+compared mapped bytes with the original reader. All five edited indexes
+loaded and matched.
+
+Ten worktrees ran six localized edits twice for each setting. Each row
+pools twelve waves with all pauses included. The 35.15 MiB files loaded
+in all 240 edited processes. The read-only arm had zero fallbacks.
+Loading the index does not count how many individual queries were reused.
+
+| Query reader | Private commit increase at open, MiB | Index ms | Median edit s | Total wall s | Job CPU s | Compiler CPU s | Peak private commit GiB | Peak private resident GiB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| [Control](results/windows/tuning/queries256-base10.jsonl) and [repeat](results/windows/tuning/queries256-close10.jsonl) | 35.23 | 11.18 | 6.33 | 78.41 | 765.25 | 665.45 | 7.16 | 5.45 |
+| [Read](results/windows/tuning/queries256-read10.jsonl) and [repeat](results/windows/tuning/queries256-repeat10.jsonl) | 0.07 | 10.74 | 6.24 | 80.68 | 749.08 | 651.75 | 6.81 | 5.45 |
+
+Open and index measurements are per-compiler medians. The last two
+columns are median sampled peaks across dirty waves. Private commit
+is a reservation. The measured private working set barely moved.
+The full Job commit high including setup was 7.49–7.55 GiB for
+controls and 7.44–7.47 GiB for reads. The first edit of the second
+read arm took 9.19 s, including a gap before the first external
+linker started at 7.71 s. The total time rose despite the lower
+median. The additional footer checks above were added after timing.
+
+Use `$bench` and `$wide` from the front-end experiments. These timings
+used the isolated bitcode build without `--frontend`.
+
+```powershell
+python tools/build_experiment.py --bitcode --query-view
+python tools/check_experiment.py --bitcode --query-view
+python @bench --batch-driver --input-waits --count 1 --rounds 2 --first-edit 9032 --graph-read verify --query-view verify
+python @bench --batch-driver --input-waits --count 3 --rounds 1 --first-edit 9035 --query-view verify
+python @bench @wide --first-edit 9037 --query-view control
+python @bench @wide --first-edit 9044 --query-view read
+python @bench @wide --first-edit 9051 --query-view read
+python @bench @wide --first-edit 9058 --query-view control
+```
+
 ### Updating only the changed portions of a checkpoint
 
 On a complete checkpoint the Windows experiment can claim one retired

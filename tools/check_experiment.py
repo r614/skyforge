@@ -235,7 +235,170 @@ def graph_read_test(root):
         raise RuntimeError("accepted incompatible graph header")
     if not build(12, "verify", "1")["graph_decoded"]:
         raise RuntimeError("invalid graph did not recover")
+    # A rejected query index must also invalidate an otherwise loadable
+    # graph, even when compiling without the optional query adapter.
+    with graph().with_name("query-cache.bin").open("r+b") as file:
+        file.write(b"corrupt")
+    build(13, "off", "1")
+    if not build(14, "verify", "1")["graph_decoded"]:
+        raise RuntimeError("graph did not recover after rejecting the query index")
     print("Verified read-only graph bytes, guard fallback and invalidation")
+
+
+def query_view_test(root):
+    """Exercise rustc's actual OnDiskCache lifetime through expansion, failure and publication."""
+    import _winapi
+    from scaling import QUERY_VIEW_FIELDS, check_mapping
+
+    env = dict(benchmark.environment(STABLE), SKYFORGE_TRACE="1")
+    work = root / "query-views"
+    peer = root / "query-peer"
+    work.mkdir()
+    peer.mkdir()
+    gate = root / "view_gate.dll"
+    (work / "gate.rs").write_text("""
+extern crate proc_macro;
+#[proc_macro_attribute]
+pub fn wait(_: proc_macro::TokenStream, item: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    if std::env::var_os("HOLD_QUERY").is_some() {
+        std::fs::write("ready", b"").unwrap();
+        let start = std::time::Instant::now();
+        while !std::path::Path::new("release").exists() {
+            assert!(start.elapsed().as_secs() < 60);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    item
+}
+""", encoding="ascii")
+    subprocess.run(["rustc", "gate.rs", "--edition=2021", "--crate-type=proc-macro", "-o", gate],
+                   cwd=work, env=env, check=True)
+
+    def start(n, mode, tree=work, *, hold=False, invalid=False, opt=0):
+        expression = '"bad"' if invalid else str(n)
+        (tree / "read.rs").write_text(
+            f'#[view_gate::wait] fn value() -> u32 {{ {expression} }}\n'
+            '#[test] fn check() { assert_eq!(value().to_string(), std::env::var("EXPECTED").unwrap()); }',
+            encoding="utf-8")
+        child = dict(env, SKYFORGE_QUERY_VIEW=mode, EXPECTED=str(n))
+        if hold:
+            child["HOLD_QUERY"] = "1"
+        driver = "rustc" if mode == "stock" else DEST / "skyforge-rustc.exe"
+        proc = subprocess.Popen([driver, "read.rs", "--test", "--edition=2021", "-Cincremental=inc",
+                                 *(f"--remap-path-prefix={t}=/skyforge/src" for t in (work, peer)),
+                                 f"-Copt-level={opt}", "--extern", f"view_gate={gate}"], cwd=tree, env=child,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        return proc, tree, child, invalid
+
+    def finish(job):
+        proc, tree, child, invalid = job
+        _, output = proc.communicate(timeout=90)
+        if proc.returncode != int(invalid) or invalid and "E0308" not in output:
+            raise RuntimeError(output[-1800:])
+        if not invalid:
+            subprocess.run([tree / "read.exe"], cwd=tree, env=child, capture_output=True, check=True, timeout=30)
+        sample = measurement(output, *QUERY_VIEW_FIELDS)
+        mode = child["SKYFORGE_QUERY_VIEW"]
+        if mode in ("stock", "off"):
+            if sample is not None:
+                raise RuntimeError("unexpected query view")
+        else:
+            check_mapping([sample], 1, mode, QUERY_VIEW_FIELDS)
+        return sample
+
+    def cache():
+        path, = (work / "inc").glob("*/s-*/query-cache.bin")
+        return path
+
+    if finish(start(1, "read"))["query_view_bytes"]:
+        raise RuntimeError("cold build opened a query cache")
+    finish(start(2, "stock"))
+    finish(start(3, "off"))
+    for n, mode in enumerate(("control", "read", "verify"), 4):
+        size = cache().stat().st_size
+        result = finish(start(n, mode))
+        if (result["query_view_bytes"] != size or not result["query_cache_loaded"]
+                or bool(result["query_view_read"]) != (mode != "control")):
+            raise RuntimeError(f"query reader did not load {mode}: {result}")
+
+    # Both processes use distinct old sessions backed by the same guarded
+    # query bytes. The extra name allows an independent check after GC.
+    old = cache()
+    alias = root / "original-query.bin"
+    alias.hardlink_to(old)
+    shutil.copytree(work / "inc", peer / "inc",
+                    copy_function=lambda a, b: os.link(a, b) if Path(a) == old else shutil.copyfile(a, b))
+    jobs = []
+    try:
+        for tree in (work, peer):
+            jobs.append(start(7, "verify", tree, hold=True, invalid=tree == peer))
+        end = time.monotonic() + 45
+        for proc, tree, _, _ in jobs:
+            while not (tree / "ready").exists():
+                if proc.poll() is not None or time.monotonic() > end:
+                    raise RuntimeError("query reader did not reach expansion")
+                time.sleep(.01)
+        try:
+            writer = _winapi.CreateFile(str(alias), 0x40000000, 7, 0, 3, 0, 0)
+        except OSError as err:
+            if err.winerror != 32:
+                raise
+        else:
+            _winapi.CloseHandle(writer)
+            raise RuntimeError("live query cache admitted a writer")
+    finally:
+        for _, tree, _, _ in jobs:
+            (tree / "release").touch()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            observed = list(pool.map(finish, jobs))
+    if not all(r["query_cache_loaded"] and r["query_view_verified"] for r in observed):
+        raise RuntimeError(f"incomplete simultaneous query loads: {observed}")
+    with alias.open("r+b"):
+        pass
+    alias.unlink()
+    finish(start(8, "stock", peer))
+    handle = _winapi.CreateFile(str(cache()), 0xC0000000, 7, 0, 3, 0, 0)
+    try:
+        busy = finish(start(9, "read"))
+    finally:
+        _winapi.CloseHandle(handle)
+    if not busy["query_view_fallback"] or busy["query_cache_loaded"] or busy["query_view_bytes"]:
+        raise RuntimeError(f"writer did not disqualify the old session: {busy}")
+    if not finish(start(10, "verify"))["query_view_verified"]:
+        raise RuntimeError("query mapping did not recover")
+    with cache().open("r+b") as bad:
+        bad.write(b"corrupt")
+    if finish(start(11, "verify"))["query_cache_loaded"]:
+        raise RuntimeError("invalid query header accepted")
+    if not finish(start(12, "verify"))["query_cache_loaded"]:
+        raise RuntimeError("invalid query header did not recover")
+    if finish(start(13, "read", opt=1))["query_cache_loaded"]:
+        raise RuntimeError("accepted a cache after incompatible compiler options")
+    finish(start(14, "stock", opt=1))
+    cache().unlink()
+    if finish(start(15, "read", opt=1))["query_cache_loaded"]:
+        raise RuntimeError("accepted a missing query index")
+    if not finish(start(16, "verify", opt=1))["query_cache_loaded"]:
+        raise RuntimeError("missing query index did not recover")
+    with cache().open("r+b") as bad:
+        bad.seek(-1, 2)
+        bad.truncate()
+    if finish(start(17, "verify", opt=1))["query_cache_loaded"]:
+        raise RuntimeError("accepted a truncated query index")
+    if not finish(start(18, "read", opt=1))["query_cache_loaded"]:
+        raise RuntimeError("truncated query index did not recover")
+    finish(start(19, "stock", opt=1))
+    for n in (20, 22):
+        with cache().open("r+b") as bad:
+            bad.seek(-21, 2)
+            if n == 22:
+                bad.seek(int.from_bytes(bad.read(8), "little"))
+            bad.write(b"\xff" * 8)
+        if finish(start(n, "read", opt=1))["query_cache_loaded"]:
+            raise RuntimeError("accepted an invalid query footer")
+        if not finish(start(n + 1, "verify", opt=1))["query_cache_loaded"]:
+            raise RuntimeError("invalid query footer did not recover")
+    print("Verified query views, reader lifetime, writer fallback, invalidation, recovery and stock interchange")
 
 
 def metadata_test(root):
@@ -2250,6 +2413,7 @@ def group_test(root):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bitcode", action="store_true", help="verify a driver built with --bitcode")
+    parser.add_argument("--query-view", action="store_true", help="verify the guarded query cache adapter")
     parser.add_argument("--candidates", action="store_true", help="verify the late-resolution experiment")
     parser.add_argument("--owners", action="store_true", help="verify the owner hashing experiment")
     parser.add_argument("--expansion", action="store_true", help="verify the macro expansion experiment")
@@ -2262,6 +2426,8 @@ if __name__ == "__main__":
         cleanup_test(Path(tmp))
         metadata_test(Path(tmp))
         graph_read_test(Path(tmp))
+        if args.query_view:
+            query_view_test(Path(tmp))
         from check_seed import seed_test
         seed_test(Path(tmp))
         phase_test(Path(tmp))

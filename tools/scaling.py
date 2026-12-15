@@ -187,7 +187,8 @@ def launcher(options):
                 "SKYFORGE_PHASE_PROFILE", "SKYFORGE_METADATA_VIEW", "SKYFORGE_PHASE_LIMIT",
                 "SKYFORGE_RELEASE_GRAPH", "SKYFORGE_COMPACT_RESOLVER", "SKYFORGE_TRAIT_CANDIDATES",
                 "SKYFORGE_OWNER_HASH", "SKYFORGE_EXPANSION", "SKYFORGE_PARSER",
-                "SKYFORGE_BRIDGE", "SKYFORGE_DECODED", "SKYFORGE_CAPACITY"}
+                "SKYFORGE_BRIDGE", "SKYFORGE_DECODED", "SKYFORGE_CAPACITY",
+                "SKYFORGE_GRAPH_READ", "SKYFORGE_QUERY_VIEW"}
     if switches.isdisjoint(options):
         return LAUNCHER
     from build_experiment import DEST
@@ -542,9 +543,10 @@ def worker(cfg):
                 if "SKYFORGE_METADATA_VIEW" in cfg["options"] and case != "unchanged":
                     usage["metadata_views"] = [metadata_counters(out) for out in outputs]
                     check_views(usage["metadata_views"], len(trees), cfg["options"]["SKYFORGE_METADATA_VIEW"])
-                if "SKYFORGE_GRAPH_READ" in cfg["options"] and case != "unchanged":
-                    usage["graph_reads"] = [measurement(out, *GRAPH_READ_FIELDS) for out in outputs]
-                    check_graph_reads(usage["graph_reads"], len(trees), cfg["options"]["SKYFORGE_GRAPH_READ"])
+                for option, (key, fields) in MAPPINGS.items():
+                    if option in cfg["options"] and case != "unchanged":
+                        usage[key] = [measurement(out, *fields) for out in outputs]
+                        check_mapping(usage[key], len(trees), cfg["options"][option], fields)
                 if "SKYFORGE_RELEASE_GRAPH" in cfg["options"] and case != "unchanged":
                     usage["early_graphs"] = sum(measurement(out, "early_graph") == {"early_graph": 1}
                                                 for out in outputs)
@@ -612,25 +614,37 @@ METADATA_MODES = ("read", "verify", "reuse", "check-reuse")
 GRAPH_READ_FIELDS = ("graph_read_bytes", "graph_read_only", "graph_read_verified", "graph_read_fallback",
                      "graph_decoded", "graph_decode_us", "graph_before_private", "graph_mapped_private")
 GRAPH_READ_MODES = ("control", "read", "verify")
+QUERY_VIEW_FIELDS = ("query_view_bytes", "query_view_read", "query_view_verified", "query_view_fallback",
+                     "query_cache_loaded", "query_index_us", "query_before_private", "query_mapped_private")
+MAPPINGS = {"SKYFORGE_GRAPH_READ": ("graph_reads", GRAPH_READ_FIELDS),
+            "SKYFORGE_QUERY_VIEW": ("query_views", QUERY_VIEW_FIELDS)}
 LIMIT_FIELDS = ("limited_phase", "phase_wait_us", "phase_hold_us")
 PHASE_LIMITS = {"expansion": 1, "analysis": 2, "backend": 3}
 
 
 def check_graph_reads(samples, count, mode):
+    check_mapping(samples, count, mode, GRAPH_READ_FIELDS)
+
+
+def check_mapping(samples, count, mode, fields):
+    query = fields == QUERY_VIEW_FIELDS
+    label = "query cache" if query else "graph"
     if mode not in GRAPH_READ_MODES or not isinstance(samples, list) or len(samples) != count:
-        raise ValueError("missing graph read measurements")
+        raise ValueError(f"missing {label} read measurements")
     for sample in samples:
-        if (not isinstance(sample, dict) or sample.keys() != set(GRAPH_READ_FIELDS)
+        if (not isinstance(sample, dict) or sample.keys() != set(fields)
                 or any(type(v) is not int or v < 0 for v in sample.values())):
-            raise ValueError("missing graph read measurements, update the experimental driver")
-        size, direct, checked, fallback, decoded, micros, before, mapped = (
-            sample[k] for k in GRAPH_READ_FIELDS)
+            raise ValueError(f"missing {label} read measurements, update the experimental driver")
+        size, direct, checked, fallback, decoded, micros, before, mapped = (sample[k] for k in fields)
+        # The query index can be rejected after opening a valid header.
+        # Only successful graph decodes have a timing in the graph trace.
         if (direct + fallback > 1 or decoded > 1 or checked != int(mode == "verify" and direct)
                 or mode == "control" and (direct or fallback)
                 or mode != "control" and size and not (direct or fallback)
                 or not size and (direct or decoded or mapped)
-                or micros and not decoded):
-            raise ValueError("inconsistent graph read measurements")
+                or query and fallback and size
+                or micros and not (decoded or query and size)):
+            raise ValueError(f"inconsistent {label} read measurements")
 
 
 def check_limits(observations, durations, phase):
@@ -1028,6 +1042,8 @@ def run(args):
         options["SKYFORGE_METADATA_VIEW"] = args.metadata_view
     if getattr(args, "graph_read", None):
         options["SKYFORGE_GRAPH_READ"] = args.graph_read
+    if getattr(args, "query_view", None):
+        options["SKYFORGE_QUERY_VIEW"] = args.query_view
     if args.phase_limit:
         options["SKYFORGE_PHASE_LIMIT"] = args.phase_limit
     if options and "session" not in args.modes:
@@ -1462,12 +1478,13 @@ def summaries(path):
             raise ValueError(f"unexpected metadata view data in {path}: {key}")
         if views:
             check_views(row["metadata_views"], count, view_mode)
-        graph_mode = info.get("session_options", {}).get("SKYFORGE_GRAPH_READ")
-        reads = edited and row["mode"] == "session" and graph_mode is not None
-        if reads != ("graph_reads" in row):
-            raise ValueError(f"unexpected graph reading data in {path}: {key}")
-        if reads:
-            check_graph_reads(row["graph_reads"], count, graph_mode)
+        for option, (field, fields) in MAPPINGS.items():
+            mapping = info.get("session_options", {}).get(option)
+            reads = edited and row["mode"] == "session" and mapping is not None
+            if reads != (field in row):
+                raise ValueError(f"unexpected {field} in {path}: {key}")
+            if reads:
+                check_mapping(row[field], count, mapping, fields)
         limit = info.get("session_options", {}).get("SKYFORGE_PHASE_LIMIT")
         limited = edited and row["mode"] == "session" and limit is not None
         if limited != ("phase_limits" in row):
@@ -1668,6 +1685,8 @@ def main():
                          help="keep name resolution data only in AST slots that own syntax")
     measure.add_argument("--graph-read", choices=GRAPH_READ_MODES,
                          help="profile stock or guarded read-only dependency graph mapping")
+    measure.add_argument("--query-view", choices=GRAPH_READ_MODES,
+                         help="profile the isolated compiler's guarded query cache mapping")
     measure.add_argument("--metadata-view", choices=METADATA_MODES,
                          help="map guarded NTFS rlibs read-only, optionally comparing every slice with rustc")
     measure.add_argument("--phase-limit", choices=PHASE_LIMITS,

@@ -306,6 +306,21 @@ class Scaling(unittest.TestCase):
             with self.assertRaises(ValueError):
                 scaling.check_deltas(samples, steps, mode)
 
+    def test_query_cache_header_and_index_are_distinct(self):
+        fields = scaling.QUERY_VIEW_FIELDS
+        empty = dict.fromkeys(fields, 0)
+        opened = dict(empty, query_view_bytes=32768, query_view_read=1, query_index_us=11,
+                      query_before_private=20, query_mapped_private=28)
+        loaded = dict(opened, query_cache_loaded=1)
+        retry = dict(empty, query_view_fallback=1)
+        scaling.check_mapping([empty, opened, loaded, retry], 4, "read", fields)
+        scaling.check_mapping([dict(loaded, query_view_verified=1), retry], 2, "verify", fields)
+        for sample, mode in ((opened, "verify"), (opened, "control"), (dict(loaded, query_view_read=0), "read"),
+                             (dict(loaded, query_view_fallback=1), "read"), (dict(empty, query_index_us=9), "read"),
+                             (dict(empty, query_cache_loaded=1), "read"), (dict(loaded, query_cache_loaded=True), "read")):
+            with self.assertRaises(ValueError):
+                scaling.check_mapping([sample], 1, mode, fields)
+
     def test_graph_reads(self):
         empty = dict.fromkeys(scaling.GRAPH_READ_FIELDS, 0)
         decoded = dict(empty, graph_read_bytes=9001, graph_decoded=1, graph_decode_us=52,
