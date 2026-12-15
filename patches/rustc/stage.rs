@@ -1,6 +1,6 @@
-//! Exclusive temporary object directory for the experimental MSVC driver.
-//! The driver runs one compiler at a time. A crashed or simultaneous writer
-//! leaves the path occupied, so the next compiler uses stock temporary names.
+//! Exclusive temporary object names for the experimental MSVC driver.
+//! A crashed or simultaneous writer leaves the reservation occupied, so
+//! the next compiler uses stock temporary names. Only use trusted targets.
 use crate::interface::Config;
 use rustc_session::{Session, config::OutputType};
 use std::{
@@ -10,12 +10,41 @@ use std::{
     time::SystemTime,
 };
 
-static OWNED: Mutex<Option<PathBuf>> = Mutex::new(None);
+enum Reservation {
+    Directory(PathBuf),
+    Tag(PathBuf),
+}
+
+static OWNED: Mutex<Option<Reservation>> = Mutex::new(None);
+
+// The pinned compiler only generates alphanumeric invocation tags. Two
+// hyphens cannot collide with it. Check *all* directory entries, including
+// aliases and non-UTF-8 names. Punctuation needs no case folding on NTFS.
+fn reserve_tag(out: &Path) -> Option<Reservation> {
+    let marker = out.join(".sf-temporaries");
+    fs::create_dir(&marker).ok()?;
+    let vacant = fs::read_dir(out).is_ok_and(|mut entries| {
+        entries.all(|entry| {
+            entry.is_ok_and(|entry| {
+                !entry
+                    .file_name()
+                    .as_encoded_bytes()
+                    .windows(3)
+                    .any(|w| w == b".--")
+            })
+        })
+    });
+    if vacant {
+        Some(Reservation::Tag(marker))
+    } else {
+        let _ = fs::remove_dir(marker);
+        None
+    }
+}
 
 /// Called only after all normal incremental-link eligibility checks.
 pub fn reserve(config: &Config) {
-    if env::var("SKYFORGE_OBJECT_STAGE").as_deref() != Ok("1")
-        || !config.opts.test
+    if !config.opts.test
         || config.output_file.is_some()
         || config.opts.unstable_opts.temps_dir.is_some()
         || !config
@@ -35,15 +64,41 @@ pub fn reserve(config: &Config) {
     if id.len() != 16 || !id.as_bytes().iter().all(u8::is_ascii_hexdigit) {
         return;
     }
-    let dir = out.join(format!(".sf-{id}"));
-    if fs::create_dir(&dir).is_ok() {
-        *OWNED.lock().unwrap() = Some(dir);
+    *OWNED.lock().unwrap() = match env::var("SKYFORGE_OBJECT_STAGE").as_deref() {
+        Ok("1") => {
+            let dir = out.join(format!(".sf-{id}"));
+            fs::create_dir(&dir)
+                .ok()
+                .map(|_| Reservation::Directory(dir))
+        }
+        Ok("tag") => reserve_tag(out),
+        _ => None,
+    };
+}
+
+/// Expected parent of the compiler's temporary outputs.
+pub fn current() -> Option<PathBuf> {
+    match OWNED.lock().unwrap().as_ref()? {
+        Reservation::Directory(dir) => Some(dir.clone()),
+        Reservation::Tag(marker) => marker.parent().map(Path::to_owned),
     }
 }
 
-/// The path belongs to this compiler only after successful create_dir.
-pub fn current() -> Option<PathBuf> {
-    OWNED.lock().unwrap().clone()
+/// Only directory staging relocates objects away from the output folder.
+pub fn separate() -> bool {
+    matches!(
+        OWNED.lock().unwrap().as_ref(),
+        Some(Reservation::Directory(_))
+    )
+}
+
+/// Reflect the reserved spelling when finding the native symbol list.
+pub fn suffix() -> &'static str {
+    match OWNED.lock().unwrap().as_ref() {
+        Some(Reservation::Directory(_)) => ".sf.rcgu.o",
+        Some(Reservation::Tag(_)) => ".--.rcgu.o",
+        None => ".sf.o",
+    }
 }
 
 /// Keep normal invocation randomness on fallback. The compiler's output
@@ -52,8 +107,9 @@ pub(crate) fn names(
     temps: Option<PathBuf>,
     random: Option<String>,
 ) -> (Option<PathBuf>, Option<String>) {
-    match current() {
-        Some(dir) => (Some(dir), Some("sf".into())),
+    match OWNED.lock().unwrap().as_ref() {
+        Some(Reservation::Directory(dir)) => (Some(dir.clone()), Some("sf".into())),
+        Some(Reservation::Tag(_)) => (temps, Some("--".into())),
         None => (temps, random),
     }
 }
@@ -98,7 +154,9 @@ pub fn prepare(
 
 /// Remove only the empty directory we created. Never remove a peer's files.
 pub fn clear() {
-    if let Some(path) = OWNED.lock().unwrap().take() {
+    if let Some(Reservation::Directory(path) | Reservation::Tag(path)) =
+        OWNED.lock().unwrap().take()
+    {
         let _ = fs::remove_dir(path);
     }
 }

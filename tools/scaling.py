@@ -125,7 +125,7 @@ def experiment(args):
     if args.stage_objects:
         if not args.incremental_link:
             raise ValueError("--stage-objects needs --incremental-link")
-        options["SKYFORGE_OBJECT_STAGE"] = "1"
+        options["SKYFORGE_OBJECT_STAGE"] = "tag" if args.stage_objects == "tag" else "1"
     if args.object_batch:
         options["SKYFORGE_BATCH_CGU"] = args.object_batch
     if options and "session" not in args.modes:
@@ -330,7 +330,7 @@ def worker(cfg):
                 before = snapshot()
             with ExitStack() as links:
                 held = {}
-                if cfg["diagnose"] and case == "edit" and cfg["project"] == "cargo":
+                if cfg["diagnose"] and case != "unchanged" and cfg["project"] == "cargo":
                     for tree in trees:
                         held[tree] = Path(links.enter_context(tempfile.TemporaryDirectory(
                             dir=tree / "target", prefix="sf-observe-")))
@@ -391,24 +391,29 @@ def worker(cfg):
             oss.emit(mode=mode, **request, **usage)
 
 
-def object_counters(output):
-    rows = [oss.counters(line) for line in output.splitlines()
-            if line.startswith("skyforge: measurements batched_cgus=")]
+def measurement(output, *fields):
+    prefix = "skyforge: measurements "
+    rows = [line[len(prefix):] for line in output.splitlines()
+            if line.startswith(prefix + fields[0] + "=")]
     if not rows:
-        return None
-    row, = rows
-    if not row["batched_cgus"] or row["batch_cgu_us"] < 0:
+        return None  # The driver can legitimately take the ordinary path.
+    line, = rows
+    if not re.fullmatch(" ".join(name + "=[0-9]+" for name in fields), line):
+        raise ValueError(f"invalid compiler measurement: {line}")
+    return oss.counters(line)
+
+
+def object_counters(output):
+    row = measurement(output, "batched_cgus", "batch_cgu_us")
+    if row and row["batched_cgus"] == 0:
         raise ValueError("invalid batched object counts")
     return row
 
 
 def graph_counters(output):
-    rows = [oss.counters(line) for line in output.splitlines()
-            if line.startswith("skyforge: measurements graph_bytes=")]
-    if not rows:
-        return None  # The compiler can legitimately fall back to the stock writer.
-    row, = rows
-    if not (0 <= row["graph_written"] <= row["graph_bytes"] and row["graph_verified"] in (0, 1)):
+    row = measurement(output, "graph_bytes", "graph_written", "graph_verified")
+    if row and (not row["graph_bytes"] or row["graph_written"] > row["graph_bytes"]
+                or row["graph_verified"] not in (0, 1)):
         raise ValueError("invalid graph encoder counts")
     return row
 
@@ -562,6 +567,23 @@ def wave_metrics(row):
     return stats
 
 
+def check_compiler_observations(row, count):
+    # This applies to Cargo's single large library test target only.
+    # Windows may launch the compiler with a response file. Count the
+    # real compilation, excluding rustc probes and Cargo's dummy crate.
+    procs = row.get("observed_processes", {})
+    cpu = row.get("observed_cpu_us", {})
+    compilers = ("rustc/cargo", "rustc/@file")
+    linkers = ("link", "lld-link", "rust-lld")
+    # Some opening commands also link compiler probes.
+    links = sum(procs.get(k, 0) for k in linkers)
+    if (sum(procs.get(k, 0) for k in compilers) != count or links < count
+            or (links != count and row["scenario"] == "edit")
+            or sum(cpu.get(k, 0) for k in compilers) <= 0
+            or sum(cpu.get(k, 0) for k in linkers) <= 0):
+        raise ValueError(f"incomplete compiler or linker CPU attribution for {count} worktrees")
+
+
 def summaries(path):
     with path.open(encoding="utf-8-sig") as stream:
         info, *rows = map(json.loads, stream)
@@ -590,6 +612,8 @@ def summaries(path):
                 or row["full"] != (key[1:] == (info["rounds"], "unchanged"))):
             raise ValueError(f"unexpected record in {path}: {key}")
         expected.remove(key)
+        if info.get("cpu_profile") and info["project"] == "cargo" and edited:
+            check_compiler_observations(row, count)
         if row["mode"] == "session" and (len(row.get("session", [])) != count or (
                 row["trial"] and not all(s["graph_hit"] for s in row["session"]))):
             raise ValueError(f"missing session or graph hit in {path}: {key}")
@@ -673,7 +697,7 @@ def main():
     for phase in (warm, measure):
         phase.add_argument("--graph-writes", choices=("control", "compare", "verify"),
                            help="use the isolated Windows compiler from build_experiment.py")
-        phase.add_argument("--stage-objects", action="store_true",
+        phase.add_argument("--stage-objects", nargs="?", const="directory", choices=("directory", "tag"),
                            help="reserve stable temporary names in the experimental MSVC driver")
         phase.add_argument("--object-batch", choices=("control", "after", "overlap"),
                            help="batch copies of post-ThinLTO objects in the experimental driver")

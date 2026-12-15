@@ -56,20 +56,16 @@ diff --git a/driver/src/main.rs b/driver/src/main.rs
 diff --git a/driver/src/link.rs b/driver/src/link.rs
 --- a/driver/src/link.rs
 +++ b/driver/src/link.rs
-@@ -156,7 +156,11 @@
+@@ -156,7 +156,7 @@
      let stem = first
          .file_name()?
          .to_str()?
 -        .strip_suffix(".sf.o")?
-+        .strip_suffix(if rustc_interface::stage::current().is_some() {
-+            ".sf.rcgu.o"
-+        } else {
-+            ".sf.o"
-+        })?
++        .strip_suffix(rustc_interface::stage::suffix())?
          .rsplit_once('.')?
          .0;
      let path = first.with_file_name(format!("{stem}.sf.symbols.o"));
-@@ -303,6 +307,10 @@
+@@ -303,6 +303,10 @@
      }
      let start = trace.then(std::time::Instant::now);
      let mut linked = 0;
@@ -80,7 +76,7 @@ diff --git a/driver/src/link.rs b/driver/src/link.rs
      for module in modules
          .modules
          .iter_mut()
-@@ -311,7 +319,9 @@
+@@ -311,7 +315,9 @@
          let Some(path) = &mut module.object else {
              continue;
          };
@@ -99,7 +95,7 @@ diff --git a/driver/src/link_import.rs b/driver/src/link_import.rs
      }
      let out = modules.modules.first()?.object.as_ref()?.parent()?;
 +
-+    let out = if rustc_interface::stage::current().is_some() {
++    let out = if rustc_interface::stage::separate() {
 +        out.parent()?
 +    } else {
 +        out

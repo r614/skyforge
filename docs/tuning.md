@@ -392,6 +392,69 @@ The first session commands, excluded from these warm medians, took
 took 27.05 and 15.52 s respectively. All 200 edited programs passed
 the value check. All 40 final binaries passed the selected 187 tests.
 
+### Changing only the temporary filename
+
+The pinned [output filename type](https://github.com/rust-lang/rust/blob/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/compiler/rustc_session/src/config.rs#L1186-L1204)
+includes the temporary directory in the stable hash and excludes the
+random invocation tag. The second experiment leaves the directory alone.
+It reserves an unused tag with an exclusive marker directory, then checks
+the entire output directory for possible collisions. An occupied marker,
+leftover file or unreadable listing selects rustc's random names. Only the
+owner removes its empty marker. Like the other experiments this assumes
+a trusted, private target with no outside writers.
+
+We [started with normal naming](results/windows/tuning/tag-probe-control3.jsonl)
+and [switched to the tag](results/windows/tuning/tag-probe3.jsonl)
+without changing diagnostics. Each of the three compilers kept 254 out of
+256 objects **on the first change of layout**. LINK performed three full
+links on entry and six incremental updates on the next two edits. Median
+preparation time inside the link hook was 193 ms before and 13 ms after.
+The earlier directory scan is outside that interval and inside wave time.
+
+With diagnostics off, the first three-worktree commands entering and
+leaving tag mode took 6.75 and 6.94 s. Median edited times were
+[4.81 s before](results/windows/tuning/tag-control3.jsonl),
+[5.46 s with the tag](results/windows/tuning/tag-switch3.jsonl) and
+[4.84 s after](results/windows/tuning/tag-return3.jsonl). The tag trial
+included a 15.78 s stall. The first two trials used four edits each,
+the last used three. The compiler retained its history across the switch,
+but the small trial shows no reliable wall-time benefit.
+
+To check a switch, [build the isolated driver](#rebuild-the-compiler-experiment),
+prime a normal development link, and keep the same diagnostic flags on
+both commands. Changing the diagnostics themselves can invalidate
+compiler state. `--object-batch control` selects the same experimental
+compiler with its ordinary object handling.
+
+```powershell
+python tools/scaling.py prime --root target/sf-scale --count 3 --modes session --incremental-link --object-batch control
+python tools/scaling.py run --root target/sf-scale --count 3 --modes session --incremental-link --object-batch control --diagnose --cpu-profile --rounds 1 --first-edit 6560
+python tools/scaling.py run --root target/sf-scale --count 3 --modes session --incremental-link --stage-objects tag --diagnose --cpu-profile --rounds 2 --first-edit 6570
+```
+
+We restored [ordinary object naming](results/windows/tuning/tag-control10.jsonl)
+before switching all ten worktrees to tag mode. The first tagged session
+command took 16.53 s. The first Cargo command took 15.49 s. Each trial below
+ran five more edited waves with a fresh Cargo control. Use `--count 10
+--rounds 5 --modes cargo session --stage-objects tag --incremental-link
+--cpu-profile --timeline` without diagnostic flags, then repeat with
+`--jobs 5` and an unused edit range.
+
+| Trial | Mode | Wall, s | Job CPU, s | rustc CPU, s | Link CPU, s | Peak private, GiB | Wall total, s | CPU total, s |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [Default slots](results/windows/tuning/tag-paired10.jsonl) | Cargo | 15.41 | 116.06 | 81.17 | 21.28 | 11.06 | 78.23 | 577.81 |
+| | Session | 9.97 | 91.98 | 79.09 | 5.47 | 10.44 | 49.66 | 461.78 |
+| [Five slots](results/windows/tuning/tag-budget10.jsonl) | Cargo | 15.85 | 115.30 | 81.48 | 20.95 | 11.16 | 90.29 | 575.17 |
+| | Session | 12.29 | 73.81 | 61.73 | 5.19 | 5.56 | 61.23 | 367.77 |
+
+Skyforge finished first in all ten matched edits. The default-slot run
+saved 20% total job CPU but only 1.7% of compiler CPU. The five-slot
+run saved 36% of job CPU and 24% of compiler CPU. Its Cargo control
+included a 27.59 s stall. All 200 edit checks and all 40 final suites
+passed. Both experiments changed the linker configuration in addition
+to object handling. These differences cannot be attributed to the
+filename change alone.
+
 ### Trading concurrency for CPU and memory
 
 In [five alternating rounds](results/windows/tuning/move-limit10.jsonl)

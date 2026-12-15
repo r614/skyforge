@@ -139,7 +139,7 @@ def object_test(root):
     inc = root / "objects"
     exe = root / f"objects{extra}.exe"
 
-    def compile(number, mode, *, reserve=False, functions=72, opt="-O"):
+    def compile(number, mode, *, reserve=None, functions=72, opt="-O"):
         # The expected answer comes from the test environment, so a stale
         # program with matching stale constants cannot pass.
         terms = "+".join(f"m{i}::f()" for i in range(functions))
@@ -152,7 +152,7 @@ def object_test(root):
         compiler = "rustc" if mode == "stock" else driver
         child = dict(env, SKYFORGE_BATCH_CGU=mode)
         if reserve:
-            child.update(SKYFORGE_OBJECT_STAGE="1", SKYFORGE_MSVC_INCREMENTAL="force")
+            child.update(SKYFORGE_OBJECT_STAGE=reserve, SKYFORGE_MSVC_INCREMENTAL="force")
         cmd = [compiler, src, "--test", "--edition=2021", opt, "-C", f"incremental={inc}",
                "-C", f"extra-filename={extra}", "--out-dir", root]
         result = subprocess.run(cmd, cwd=root, env=child, capture_output=True, text=True)
@@ -204,16 +204,47 @@ def object_test(root):
     stage.mkdir()
     guard = stage / "owner"
     guard.write_bytes(b"occupied")
-    _, staged = compile(8, "overlap", reserve=True)
+    _, staged = compile(8, "overlap", reserve="1")
     if staged or guard.read_bytes() != b"occupied" or list(stage.iterdir()) != [guard]:
         raise RuntimeError("staging touched a directory it did not reserve")
     guard.unlink()
     stage.rmdir()
     for number in (9, 10, 11):
-        stats, staged = compile(number, "overlap", reserve=True)
+        stats, staged = compile(number, "overlap", reserve="1")
         if not staged or stage.exists() or (number > 9 and not stats):
             raise RuntimeError("missing batched objects or leaked staging directory")
-    print(f"Verified {len(old)} objects against stock rustc, batch fallback and staging conflicts")
+    # Start with the regular incremental linker. The first switch to tag
+    # mode must retain work, unlike switching to a different temporary dir.
+    marker = root / ".sf-temporaries"
+    compile(12, "overlap", reserve="0")
+    for number, setting in ((13, "tag"), (14, "0"), (15, "tag")):
+        stats, staged = compile(number, "overlap", reserve=setting)
+        if not stats or staged != (setting == "tag") or marker.exists():
+            raise RuntimeError("switching the tag lost incremental state or leaked the marker")
+        if any(".--." in p.name for p in root.iterdir()):
+            raise RuntimeError("temporary object left behind after successful link")
+    marker.mkdir()
+    guard = marker / "owner"
+    guard.write_bytes(b"alive")
+    stats, staged = compile(16, "overlap", reserve="tag")
+    if staged or not stats or guard.read_bytes() != b"alive" or list(marker.iterdir()) != [guard]:
+        raise RuntimeError("a competing or interrupted compiler lost its reservation")
+    guard.unlink()
+    marker.rmdir()
+    # Abandoned hardlinks must never be opened for writing. Force the
+    # collision path with a genuine work-product alias.
+    before = next(iter(products().values()))
+    alias = root / "unrelated-π.--.rcgu.o"
+    os.link(before, alias)
+    digest = hashlib.sha256(alias.read_bytes()).digest()
+    stats, staged = compile(17, "overlap", reserve="tag")
+    if staged or not stats or marker.exists() or hashlib.sha256(alias.read_bytes()).digest() != digest:
+        raise RuntimeError("tag staging failed to protect an abandoned object")
+    alias.unlink()
+    stats, staged = compile(18, "overlap", reserve="tag")
+    if not staged or not stats or marker.exists():
+        raise RuntimeError("tag reservation did not recover")
+    print(f"Verified {len(old)} objects against stock rustc, batch fallback, staging conflicts and warm tag changes")
 
 
 if __name__ == "__main__":

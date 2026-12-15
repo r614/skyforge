@@ -24,18 +24,21 @@ class Scaling(unittest.TestCase):
         line = "skyforge: measurements graph_bytes=125 graph_written=80 graph_verified=1"
         self.assertEqual(scaling.graph_counters(line),
                          dict(graph_bytes=125, graph_written=80, graph_verified=1))
-        for malformed in (line + "\n" + line, line.replace("80", "126"), line[:-1] + "2"):
+        for malformed in (line + "\n" + line, line.replace("80", "126"), line[:-1] + "2",
+                          line.replace("80", "-1"), line + "0e-1", line.split(" graph_written=")[0]):
             with self.assertRaises(ValueError):
                 scaling.graph_counters(malformed)
 
     def test_experimental_compiler_options(self):
-        args = SimpleNamespace(stage_objects=True, incremental_link=False,
+        args = SimpleNamespace(stage_objects="directory", incremental_link=False,
                                graph_writes=None, object_batch="overlap", modes=["session"])
         with self.assertRaises(ValueError):
             scaling.experiment(args)
         args.incremental_link = True
         self.assertEqual(scaling.experiment(args), dict(SKYFORGE_OBJECT_STAGE="1",
                                                         SKYFORGE_BATCH_CGU="overlap"))
+        args.stage_objects = "tag"
+        self.assertEqual(scaling.experiment(args)["SKYFORGE_OBJECT_STAGE"], "tag")
         args.modes = ["cargo"]
         with self.assertRaises(ValueError):
             scaling.experiment(args)
@@ -64,6 +67,23 @@ class Scaling(unittest.TestCase):
                 usage.return_value.free = 59
                 scaling.workspace_space([tree], ["cargo"], "cargo")
                 self.assertIn("incomplete rustc caches", log.getvalue())
+
+    def test_compiler_observations(self):
+        work = {"rustc/@file": 2, "rustc/cargo": 1, "rustc/probe": 6, "link": 3}
+        sample = dict(scenario="edit", observed_processes=work, observed_cpu_us=work.copy())
+        scaling.check_compiler_observations(sample, 3)
+        work["rustc/@file"] -= 1
+        with self.assertRaises(ValueError):
+            scaling.check_compiler_observations(sample, 3)
+        work["rustc/@file"] += 1
+        work["link"] += 1
+        with self.assertRaises(ValueError):
+            scaling.check_compiler_observations(sample, 3)
+        sample["scenario"] = "open"
+        scaling.check_compiler_observations(sample, 3)
+        sample["observed_cpu_us"].pop("link")
+        with self.assertRaises(ValueError):
+            scaling.check_compiler_observations(sample, 3)
 
     def test_storage(self):
         with tempfile.TemporaryDirectory() as tmp:

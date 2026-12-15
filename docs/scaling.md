@@ -282,6 +282,12 @@ On Windows a separate Job Object per mode measures aggregate user plus kernel CP
 
 With `--cpu-profile`, process handles retain exit counters for every observed PID and creation time. Attribution to rustc, Cargo and linkers is a breakdown of measured CPU. Processes wholly between observations can be absent. A long-running process contributes only its CPU delta. The Job total is authoritative. On other systems omit this flag. The harness omits metrics it cannot measure for live sessions.
 
+For this Cargo fixture the summary checks that every edited worktree has
+an observed compilation and link with CPU attribution. It allows extra
+links during opening probes. New Cargo diagnostic runs also hold the
+previous objects during the first command, so a layout change can be
+checked separately from steady-state edits.
+
 Later runs also record user and kernel CPU separately, the number of memory samples and the longest sampling gap. Host busy and idle time include all logical CPUs across the whole machine. These give context for noisy waves. Only the Job CPU is attributed to the benchmark.
 
 Where recorded, each `process_spans_us` entry contains the process label, creation and exit offsets from the resource timer, and the process's CPU time. Spans cover processes that began and ended during that window. A compiler waits for its linker, so adding their wall times would double count part of the build. The `observed_io_bytes` entries give each label's read and write transfer bytes.
@@ -296,6 +302,6 @@ Use `--jobs` and `--link-jobs` to vary Skyforge's admission budgets. The experim
 
 For separate experiments, `--batch-validation 0` and `--batch-validation 1` control simultaneous registry checks. `--incremental-link` requests development-only MSVC incremental linking. Use it together with `--diagnose` in a separate trace to see whether LINK reported an update. A larger file or an ILK database alone cannot confirm an update.
 
-On Windows x64, `--graph-writes control|compare|verify`, `--object-batch control|after|overlap` and `--stage-objects` select the [isolated experimental compiler](tuning.md#rebuild-the-compiler-experiment) for the session. Direct object staging requires `--incremental-link`. Keep the same temporary path layout for priming and measurement. Use `control` to measure the same compiler without the corresponding hook.
+On Windows x64, `--graph-writes control|compare|verify`, `--object-batch control|after|overlap` and `--stage-objects [directory|tag]` select the [isolated experimental compiler](tuning.md#rebuild-the-compiler-experiment) for the session. Direct object staging requires `--incremental-link`. The default staging experiment uses a directory. The [tag variant](tuning.md#changing-only-the-temporary-filename) keeps rustc's existing directory. Keep the same layout for priming and measurement unless measuring a switch. Use `control` to measure the same compiler without the corresponding hook.
 
 The optional `--host-opt-level`, `--codegen-units` and `--lto-off` settings change Cargo's release profile for **every** selected mode. Use matching arguments for `prime` and `run`. These settings can change build-script inputs, the generated machine code and the cost of cold builds. The default HTML comparison rejects these runs.
