@@ -16,6 +16,28 @@ def resource_points(row):
     return points if len(points) > 1 else None
 
 
+def low_cpu_intervals(points):
+    """Find sustained low use across a whole Job. Keep every sample in the totals."""
+    if not points:
+        return []
+    intervals = []
+    first = None
+    for a, b in zip(points, points[1:]):
+        # Samples are normally 250 ms apart. Never bridge a long sampling
+        # gap, or call a half-loaded machine quiet on a many-core host.
+        if 2 * (b[1] - a[1]) < b[0] - a[0] <= 750_000:
+            if first is None:
+                first = a
+        else:
+            if first is not None and a[0] - first[0] >= 2_000_000:
+                intervals.append([first[0], a[0], a[1] - first[1]])
+            first = None
+    end = points[-1]
+    if first is not None and end[0] - first[0] >= 2_000_000:
+        intervals.append([first[0], end[0], end[1] - first[1]])
+    return intervals
+
+
 def llvm_decisions(row, count):
     layouts = row.get("layouts", ())
     if len(layouts) != count or any(not item or "lto_copy" not in item for item in layouts):
@@ -93,6 +115,7 @@ def compact(path):
         if group["scenario"] == "edit":
             group["processes"] = [process_windows(r, info["agents"]) for r in selected]
             group["resources"] = [resource_points(r) for r in selected]
+            group["low_cpu"] = [low_cpu_intervals(points) for points in group["resources"]]
             if feedback and group["mode"] == "session":
                 group["llvm"] = [llvm_decisions(r, info["agents"]) for r in selected]
         group["passed"] = next(r["tests_passed"] for r in rows if r["full"])
@@ -180,6 +203,7 @@ footer{line-height:1.6}#note{margin:15px 0 0;font-size:13px}label{font-size:13px
 #xLabels{grid-column:2;margin:9px 0}#keys{display:flex;flex-wrap:wrap;gap:8px 20px;font-size:13px;margin:12px 0 6px}
 #keys span{font-weight:620}#sampleTime{font-variant-numeric:tabular-nums}
 #cursor{width:100%;margin:6px 0;grid-column:2;accent-color:#38516c}
+#pauses button{font-size:13px;margin:5px 6px 0 0}#pauses p,#pauseNote{font-size:13px}
 .budget{margin-top:20px;border-top:1px solid #d9e1e6;padding-top:18px}
 .budgetLine{display:grid;grid-template-columns:145px 1fr 90px;gap:8px;align-items:center;margin:9px 0}
 .budgetLine b{font-size:13px;color:var(--color)}.budgetLine .number{font-size:13px}
@@ -197,7 +221,7 @@ font-size:12px;gap:4px}button,select{padding:8px 7px;font-size:12px}#cases{gap:4
 <nav><div id="cases" role="group" aria-label="Build scenario"></div>
 <label>Measure <select id="metric"></select></label></nav>
 <section aria-live="polite"><div class="heading"><h2 id="title"></h2><small id="legend"></small></div>
-<div id="chart"></div><p id="note"></p></section>
+<div id="chart"></div><p id="note"></p><div id="pauses" hidden></div></section>
 <section id="cumulative">
 <div class="heading"><h2>Including the opening build</h2>
 <label>Subsequent edits <select id="repeats"></select></label></div>
@@ -225,7 +249,7 @@ font-size:12px;gap:4px}button,select{padding:8px 7px;font-size:12px}#cases{gap:4
 <svg id="plot" role="img" aria-label="Resource use by elapsed time" viewBox="0 0 800 180" preserveAspectRatio="none"></svg>
 <div class="ticks" id="xLabels"></div><input id="cursor" type="range" min="0" max="1000" value="250" aria-label="Inspect elapsed time"></div>
 <div id="keys" aria-live="polite"></div>
-<small id="sampleNote"></small>
+<small id="sampleNote"></small><p id="pauseNote" hidden></p>
 </div>
 <div class="budget" id="budget" aria-live="polite">
 <div class="heading"><h2>CPU budget for this wave</h2>
@@ -369,6 +393,20 @@ function drawUsage(runs,i){
   plot.append(line);return line;
  };
  plot.replaceChildren();$("xLabels").replaceChildren();$("yLabels").replaceChildren();
+ const intervals=[];
+ for(const r of runs){
+  const [name,color]=modes[r.mode];
+  for(const [start,end,used] of r.low_cpu[i]){
+   const band=document.createElementNS("http://www.w3.org/2000/svg","rect");
+   for(const [k,v] of Object.entries({x:x(start),width:x(end)-x(start),height:180,fill:color,opacity:0.11}))
+    band.setAttribute(k,v);
+   plot.append(band);
+   intervals.push(name+" used "+(used/1e6).toFixed(2)+" CPU seconds between "+(start/1e6).toFixed(2)+
+    " and "+(end/1e6).toFixed(2)+" seconds.");
+  }
+ }
+ $("pauseNote").hidden=!intervals.length;
+ $("pauseNote").textContent=intervals.join(" ");
  for(let j=0;j<=4;j++){
   const tag=(id,text)=>{const el=document.createElement("span");el.textContent=text;$(id).append(el)};
   tag("xLabels",maxTime/4e6*j+" s");tag("yLabels",maxValue/4*j);
@@ -433,6 +471,37 @@ function drawProcesses(){
  body.append(ticks);
 }
 for(const id of ["width","wave","goal","signal"])$(id).onchange=drawProcesses;
+function inspectWave(n,i){
+ $("width").value=n;$("wave").value=i+1;drawProcesses();
+ $("wave").focus({preventScroll:true});$("processes").scrollIntoView({block:"start"});
+}
+function showPauses(rows){
+ const box=$("pauses");box.replaceChildren();box.hidden=true;
+ for(const r of rows){
+  const matched=rows.filter(other=>other.agents===r.agents);
+  if(!matched.some(other=>other.processes.some(Boolean)))continue;
+  r.low_cpu.forEach((intervals,i)=>{
+   if(!intervals.length||!matched.every(other=>other.resources[i]))return;
+   if(box.hidden){
+    const p=document.createElement("p");
+    p.textContent="The shaded intervals used less than half of one CPU across the entire job for at least two seconds. These intervals count toward elapsed time. Select one to inspect the measurements.";
+    box.append(p);box.hidden=false;
+   }
+   const maxTime=Math.ceil(Math.max(...matched.map(other=>other.resources[i].at(-1)[0]))/1e6)*1e6;
+   for(const [start,end] of intervals){
+    const b=document.createElement("button");b.style.color=modes[r.mode][1];
+    b.textContent=modes[r.mode][0]+" · "+r.agents+" worktrees · Wave "+(i+1)+" · "+((end-start)/1e6).toFixed(2)+" s";
+    b.setAttribute("aria-controls","samples");
+    b.onclick=()=>{
+     $("cursor").value=Math.round((start+end)*500/maxTime);
+     $("signal").value="1";inspectWave(r.agents,i);
+     $("cursor").focus({preventScroll:true});$("samples").scrollIntoView({block:"start"});
+    };
+    box.append(b);
+   }
+  });
+ }
+}
 function totals(){
  const k=$("metric").value, [title,unit]=formats[k];
  $("cumulative").hidden=scenario!=="edit"||!(k.endsWith("_s")||k==="read_mib"||k==="write_mib");
@@ -485,10 +554,7 @@ function draw(){
     dot.title=name+" · "+n+" worktrees · Wave "+(i+1)+" · "+v.toFixed(3)+" "+unit;
     if(active){
      dot.setAttribute("aria-label",dot.title);dot.setAttribute("aria-controls","processes");
-     dot.onclick=()=>{
-      $("width").value=n;$("wave").value=i+1;drawProcesses();
-      $("wave").focus({preventScroll:true});$("processes").scrollIntoView({block:"start"});
-     };
+     dot.onclick=()=>inspectWave(n,i);
     }
     row.children[1].append(dot)
    });
@@ -499,7 +565,7 @@ function draw(){
   }
   $("chart").append(group)
  }
- totals();drawProcesses();
+ showPauses(interactive?rows:[]);totals();drawProcesses();
 }
 $("metric").onchange=draw;$("linkage").onchange=draw;$("repeats").onchange=totals;
 $("study").onchange=chooseStudy;chooseStudy();

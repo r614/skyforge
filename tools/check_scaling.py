@@ -409,16 +409,18 @@ class Scaling(unittest.TestCase):
                 steps = [call.args[0][3:] for call in run.call_args_list]
                 prime = [s for s in steps if s[0] == "prime"]
                 timed = [s for s in steps if s[0] == "run"]
-                self.assertEqual(len(prime), {"local": 1, "pool": 6}.get(study, 2))
+                self.assertEqual(len(prime), {"local": 1, "pool": 4}.get(study, 2))
                 if study == "pool":
-                    for width, start in (("3", 0), ("5", 3)):
-                        controls, donor, peers = prime[start:start + 3]
-                        self.assertEqual(controls[controls.index("--modes") + 1:][:2], ["cargo", "sccache"])
-                        self.assertEqual(donor[donor.index("--count") + 1], "1")
-                        self.assertEqual(donor[donor.index("--modes") + 1], "session")
-                        self.assertEqual(peers[peers.index("--count") + 1], width)
-                        self.assertEqual(peers[peers.index("--modes") + 1], "session")
-                        self.assertEqual(peers[peers.index("--start") + 1], "1")
+                    controls, donor, peers, again = prime
+                    self.assertEqual(controls[controls.index("--modes") + 1:][:2], ["cargo", "sccache"])
+                    self.assertEqual(donor[donor.index("--count") + 1], "1")
+                    self.assertEqual(donor[donor.index("--modes") + 1], "session")
+                    self.assertEqual(peers[peers.index("--count") + 1], "3")
+                    self.assertEqual(peers[peers.index("--modes") + 1], "session")
+                    self.assertEqual(peers[peers.index("--start") + 1], "1")
+                    self.assertEqual(again[again.index("--count") + 1], "5")
+                    self.assertNotIn("--modes", again)
+                    self.assertNotIn("--start", again)
                 self.assertEqual([s[s.index("--first-edit") + 1] for s in timed], ["100", "107"])
                 for s in prime + timed:
                     self.assertEqual("--codegen-units" in s, study in ("function64", "feedback64"))
@@ -432,6 +434,18 @@ class Scaling(unittest.TestCase):
                     if "--edit-pattern" in s:
                         self.assertEqual(s[s.index("--edit-pattern") + 1], "module" if study == "pool" else study)
                     self.assertEqual("--isolate-cgu" in s, s[0] == "run" and study == "function64")
+
+    def test_low_cpu_intervals(self):
+        find = render_scaling.low_cpu_intervals
+        self.assertEqual(find(None), [])
+        # Exactly half a CPU ends an interval. The next qualifying span
+        # runs through the last sample and must be counted as well.
+        points = [[i * 500_000, cpu] for i, cpu in enumerate(
+            (0, 100_000, 200_000, 300_000, 400_000, 650_000, 650_000, 650_000, 650_000, 650_000))]
+        self.assertEqual(find(points), [[0, 2_000_000, 400_000], [2_500_000, 4_500_000, 0]])
+        self.assertEqual(find(points[1:-1]), [])
+        self.assertEqual(find(points[:2] + points[3:7] + points[8:]), [])
+        self.assertEqual(find([[0, 0], [10_000_000, 0]]), [])
 
     def test_resource_timeline(self):
         point = dict(us=466, tree_cpu_us=0, private_bytes=80, ws_bytes=50)

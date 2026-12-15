@@ -1170,6 +1170,20 @@ python tools/compare.py cargo --profile incremental --agents 1 --cold 1 --rounds
 
 ## Long pauses
 
+In the [interactive report](scaling.md#reproduce), select a flagged wave
+to see the intervals shaded in the relevant mode's color. These markers
+require the whole Windows Job to use less than half of one logical CPU
+on average in each successive sampling interval for at least two
+seconds. Gaps over 750 ms break the sequence. Only edited waves recorded
+with `--timeline` can show markers. They identify low activity, with no
+adjustment to time or resource totals.
+
+Examples include the last [mixed Skyforge edit](scaling.md#one-module-change-in-ten-worktrees),
+the last [ten-way Cargo module edit](results/windows/tuning/module256-wide10.jsonl)
+and the second [ten-way sccache edit with 64 units](results/windows/tuning/unit64-wide10.jsonl).
+The observed intervals lasted 10.74, 3.13 and 2.89 s respectively. The
+data do not isolate one wrapper, scheduler or storage operation.
+
 A [ten-worktree trace](results/windows/tuning/ten-resources.jsonl) took
 15.30 s on the first edit and 27.60 s on the second. The slower wave used
 132.89 CPU seconds versus 140.98 on the faster wave. About 8 to 19 seconds

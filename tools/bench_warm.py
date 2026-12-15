@@ -71,9 +71,10 @@ def bench(args):
             # Start each width from warm ordinary rustc placement. An earlier
             # width can leave both a grouping hint and a different last edit.
             warm = ["--count", str(width), "--batch", str(args.batch)]
-            if args.study == "pool":
-                # Record one layout during ordinary warm-up. The remaining
-                # sessions start with no local hint. No extra build is needed.
+            if args.study == "pool" and not files:
+                # Record a single donor during the first warm-up. Prime
+                # later widths with ordinary placement everywhere, including
+                # the donor. They can still consult that initial publication.
                 step("prime", *warm, "--modes", "cargo", "sccache")
                 step("prime", "--count", "1", "--modes", "session", "--cgu-groups", "pool", *link)
                 if width > 1:

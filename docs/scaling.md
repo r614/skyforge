@@ -217,6 +217,34 @@ files across all three modes. We also compressed inactive Skyforge
 registry files and temporarily limited the private sccache to 512 MiB
 between warm-ups. Neither changed the edited crate's incremental files.
 
+### One module change in ten worktrees
+
+In the [mixed comparison](results/windows/tuning/mixed256-wide10.jsonl),
+one worktree extracted or restored a helper while the other nine changed
+conditions inside existing functions. The structural edit moved to
+another worktree after each pair of waves. The compiler, placement
+policy, links, settings and initial histories matched the ten-way
+module study. Each mode rebuilt and checked all ten programs each time.
+
+| Mode | Median wall, s | Job CPU, s | rustc CPU, s | Link CPU, s | Peak private, GiB | Individual p95, s | Wall total, s | CPU total, s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Cargo | 17.36 | 172.80 | 138.95 | 21.27 | 11.05 | 17.09 | 104.34 | 1,037.30 |
+| sccache | 17.12 | 177.95 | 142.32 | 21.30 | 11.08 | 17.10 | 102.35 | 1,064.33 |
+| Skyforge | 10.05 | 100.41 | 82.15 | 11.66 | 10.34 | 21.85 | 71.80 | 603.61 |
+
+The session finished first in five of six waves. Median wall speedup
+over Cargo was **1.73×**, falling to **1.45×** using all six durations
+and **1.25×** including the opening command. Total job CPU fell 42%.
+All 180 edits passed their checks and all 30 final binaries passed 187
+tests. LLVM selected 15,188 of 15,360 objects for copying in Skyforge.
+
+Tail latency got worse. The sixth Skyforge wave took 21.91 s. From 6.95
+to 17.69 s the entire job used 0.81 CPU seconds and recorded about 1 MiB
+of logical writes. The host recorded 241 idle CPU seconds and at least
+10.96 GiB of memory was available at the sampled points in that wave.
+The first linker started at 19.4 s. The wait happened during compilation.
+The counters cannot attribute it to a particular operation.
+
 ## Isolating a function with 64 codegen units
 
 All three modes used **64 units** for this comparison. This release
@@ -402,6 +430,7 @@ if ($LASTEXITCODE) { throw 'Experimental compiler build failed' }
 python tools/check_experiment.py
 if ($LASTEXITCODE) { throw 'Compiler checks failed' }
 python tools/bench_warm.py cargo --root target/sf-mod --worktrees-root C:\sf-mod --study module --batch 1 --timeline --first-edit 7200
+python tools/bench_warm.py cargo --root target/sf-mix --worktrees-root C:\sf-mix --study mixed --widths 10 --batch 1 --timeline --first-edit 7230
 python tools/bench_warm.py cargo --root target/sf-fn --worktrees-root C:\sf-fn --study function64 --batch 1 --timeline --first-edit 7103
 python tools/bench_warm.py cargo --root target/sf-fed --worktrees-root C:\sf-fed --study feedback64 --widths 3 --batch 1 --timeline --first-edit 7180
 ```
@@ -410,11 +439,16 @@ The `module` study uses the default codegen count. It alternates adding
 and removing a submodule and tries to keep its code with its caller.
 Use `mixed` to make that change in just one worktree per wave. Both
 studies use [the compiler feedback policy](tuning.md#deciding-when-to-separate-an-edited-module).
+The `pool` study repeats the module workload with a
+[shared layout](tuning.md#sharing-a-layout-across-warm-checkouts).
+The first Skyforge worktree records the layout during priming. Later
+widths start with ordinary private compiler histories in every worktree
+and can consult the same original publication.
 Use `feedback` or `feedback64` to test the same policy with ordinary
 local edits at the default or 64 units, respectively. In these studies
 the report also shows the observed LLVM decisions per edited wave.
 The `function64` study sets **all modes** to 64 codegen units and
-isolates one edited function in Skyforge. Both studies start each
+isolates one edited function in Skyforge. These studies start each
 width with ordinary warm placement. With `--prepared`, the first width
 uses the targets as supplied. Later widths re-prime the targets to
 reset their placement. `--batch` controls priming only.
