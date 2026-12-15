@@ -376,11 +376,11 @@ class Scaling(unittest.TestCase):
 
     def test_wave_counters(self):
         metrics = scaling.wave_metrics(dict(
-            wall_us=1_250_000, tree_cpu_us=5_000_000, sampled_peak_private_bytes=2**31,
+            wall_us=1_250_000, tree_cpu_us=5_000_000, sampled_peak_private_bytes=2**31, max_sample_gap_us=2_750,
             observed_cpu_us={"rustc/@file": 2_500_000, "rustc/probe": 100_000,
                              "link": 200_000, "rust-lld": 700_000,
                              "skyforge-cargo": 1_300_000, "other": 200_000}))
-        self.assertEqual(metrics, dict(wall_s=1.25, cpu_s=5, peak_private_gib=2,
+        self.assertEqual(metrics, dict(wall_s=1.25, cpu_s=5, peak_private_gib=2, sample_gap_ms=2.75,
                                        compiler_cpu_s=2.6, linker_cpu_s=0.9, cargo_cpu_s=1.3))
 
     def test_process_windows(self):
@@ -422,6 +422,17 @@ class Scaling(unittest.TestCase):
         self.assertIn("--no-run", render_scaling.render([path]))
         with self.assertRaises(ValueError):
             render_scaling.render([path, path])
+
+    def test_job_peak_and_observation_gaps(self):
+        path = BASE / "tuning/delta256-wide10.jsonl"
+        _, *rows = map(json.loads, path.read_text("utf-8").splitlines())
+        for stats in scaling.summaries(path):
+            arm = [r for r in rows if r["mode"] == stats["mode"]]
+            waves = [r for r in arm if r["scenario"] == stats["scenario"]]
+            self.assertEqual(stats["arm_peak_commit_gib"],
+                             round(max(r["job_peak_commit_bytes"] for r in arm) / 2**30, 4))
+            self.assertEqual(stats["max_sample_gap_ms"],
+                             round(max(r["max_sample_gap_us"] for r in waves) / 1000, 4))
 
     def test_experimental_reports(self):
         control = BASE / "warm-3.jsonl"

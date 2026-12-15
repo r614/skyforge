@@ -843,7 +843,30 @@ The JSONL header records the command, revision, lockfile hash, tool versions, bi
 
 New runs include `min_volume_free_bytes_before`, the least available space on any participating target volume just before dispatch. This does not capture the lowest free space during a build. For Cargo, the harness also warns before timing if a volume has less than twice the size of the previous graphs and query caches of the edited crates. A failed build can leave a damaged incremental directory. Re-prime affected targets and repeat the entire width with an unused range of edits. The summary rejects partial runs.
 
-On Windows a separate Job Object per mode measures aggregate user plus kernel CPU, including short-lived compilers, the metering worker and any active services it started. Read and write counts are logical transfer bytes, including cached and non-disk I/O. The job's cumulative memory high-water mark is **not** a per-wave peak. The harness samples summed private bytes and working sets of child processes at roughly 8 ms intervals. Shared mappings can appear in multiple working sets. Sampling can miss brief peaks. Retained private bytes are the live children immediately after the wave, before validation and idle shutdown.
+On Windows a separate Job Object per mode measures aggregate user plus kernel CPU, including short-lived compilers, the metering worker and any active services it started. Read and write counts are logical transfer bytes, including cached and non-disk I/O. The harness samples summed private bytes and working sets of child processes, waiting 8 ms between passes. Shared mappings can appear in multiple working sets. Retained private bytes are the live children immediately after the wave, before validation and idle shutdown.
+
+Scheduling delays and the time spent collecting process information can
+make the interval much longer. Each edited wave records its longest gap.
+Sampled peaks can miss spikes during these gaps. For a second check, the
+report includes the largest [Windows job memory reading](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-jobobject_extended_limit_information)
+through the last timed sample. Windows tracks the peak continuously.
+The value covers the opening build, edits, unchanged commands, the worker
+and any verification processes between timed waves. Read it as a
+whole-run commitment figure, separate from per-wave private memory or
+resident pages. Tests remain excluded from wall time and job CPU.
+
+| Ten worktrees | Mode | Longest edited sample gap, s | Whole job peak, GiB |
+|---|---|---:|---:|
+| [Single function](results/windows/tuning/fused256-wide10.jsonl) | Cargo | 0.13 | 11.16 |
+| | sccache | 0.13 | 11.28 |
+| | Skyforge | 0.07 | 10.64 |
+| [Module change](results/windows/tuning/delta256-wide10.jsonl) | Cargo | 6.25 | 11.98 |
+| | sccache | 9.75 | 11.74 |
+| | Skyforge | 0.34 | 10.69 |
+
+The interactive view breaks memory lines across intervals over 500 ms
+and marks waves with long observation gaps. Job CPU changes cover the
+full interval even if the sampling thread was delayed.
 
 With `--cpu-profile`, process handles retain exit counters for every observed PID and creation time. Attribution to rustc, Cargo and linkers is a breakdown of measured CPU. Processes wholly between observations can be absent. A long-running process contributes only its CPU delta. The Job total is authoritative. On other systems omit this flag. The harness omits metrics it cannot measure for live sessions.
 

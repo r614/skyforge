@@ -271,8 +271,10 @@ MSVC incremental links are for development. The 64-unit studies change code gene
 <small>All three use the same scale in seconds. Process offsets start just before dispatch. Each mode ran separately.</small>
 <div class="scroll"><table id="usage"><thead><tr><th>Mode</th><th>Wall, s</th><th>Job CPU, s</th>
 <th>Avg. CPUs</th><th>rustc CPU, s</th><th>Link CPU, s</th><th>Peak private, GiB</th>
-<th>Peak working set, GiB</th></tr></thead><tbody></tbody></table></div>
-<small>Average CPUs equals job CPU seconds divided by elapsed seconds. The compiler and linker columns are part of the job total.</small>
+<th>Peak working set, GiB</th><th>Longest gap, ms</th><th>Whole job peak, GiB</th></tr></thead><tbody></tbody></table></div>
+<small>Average CPUs equals job CPU seconds divided by elapsed seconds. Private memory and working set are sampled for this wave.
+Windows tracks job memory through the last timed sample, including opening, unchanged commands and intervening validation.</small>
+<p id="gapNote" hidden></p>
 <p id="llvm" hidden></p>
 <div class="budget" id="samples" hidden>
 <div class="heading"><h2>Resources during the wave</h2>
@@ -438,9 +440,15 @@ function drawUsage(runs,i){
  for(const r of runs){
   const w=r.waves[i],row=body.insertRow();
   row.insertCell().textContent=modes[r.mode][0];row.cells[0].style.color=modes[r.mode][1];
-  for(const v of [w.wall_s,w.cpu_s,w.cpu_s/w.wall_s,w.compiler_cpu_s,w.linker_cpu_s,w.peak_private_gib,w.peak_working_set_gib])
+  for(const v of [w.wall_s,w.cpu_s,w.cpu_s/w.wall_s,w.compiler_cpu_s,w.linker_cpu_s,w.peak_private_gib,w.peak_working_set_gib,
+                   w.sample_gap_ms,r.arm_peak_commit_gib])
    row.insertCell().textContent=Number.isFinite(v)?v.toFixed(2):"—";
  }
+ const gaps=runs.filter(r=>r.waves[i].sample_gap_ms>500).map(
+  r=>modes[r.mode][0]+" ("+(r.waves[i].sample_gap_ms/1000).toFixed(2)+" s)");
+ $("gapNote").hidden=!gaps.length;
+ $("gapNote").textContent="Sampling gaps exceeded half a second for "+gaps.join(", ")+
+  ". Wave peaks may miss short memory spikes. Job CPU includes these intervals.";
  const decisions=runs.find(r=>r.mode==="session").llvm?.[i];
  $("llvm").hidden=!decisions;
  if(decisions){
@@ -494,7 +502,8 @@ function drawUsage(runs,i){
   path("M0 "+y(maxValue/4*j)+"h800 M"+200*j+" 0v180","#dce4ea",1);
  }
  for(const s of series){
-  const d=s.points.map(([a,b,v],j)=>(j?"L":"M")+x(a)+" "+y(v)+(cpu?"H"+x(b):"")).join(" ");
+  const d=s.points.map(([a,b,v],j)=>(j&&(cpu||a-s.points[j-1][1]<=500000)?"L":"M")+
+    x(a)+" "+y(v)+(cpu?"H"+x(b):"")).join(" ");
   path(d,s.color,1.9);
  }
  const line=path("","#324454",1,"4 3");
@@ -509,14 +518,15 @@ function drawUsage(runs,i){
    const match=t<p[0][0]||t>p.at(-1)[1]?null:cpu?p.find(v=>t<=v[1]):
     p.reduce((a,b)=>Math.abs(a[0]-t)<=Math.abs(b[0]-t)?a:b);
    const label=document.createElement("span");label.style.color=s.color;
-   label.textContent=s.label+"  "+(match?match[2].toFixed(2)+(cpu?" CPUs":" GiB"):"—");
+   const observed=match&&(cpu||Math.abs(t-match[0])<=250000);
+   label.textContent=s.label+"  "+(observed?match[2].toFixed(2)+(cpu?" CPUs":" GiB"):"—");
    $("keys").append(label);
   }
  };
  $("cursor").oninput=inspect;inspect();
  $("sampleNote").textContent="Move the slider to compare the same elapsed time. A dash means no observation. "+
-  (cpu?"Each step uses the job CPU change over one sampling interval, about 250 ms. Windows rounds CPU counters.":
-  "Lines connect samples about 250 ms apart. The slider shows the nearest sample. Peak measurements above use a finer interval.");
+  (cpu?"Each step averages the job CPU change over the actual interval. The sampler targets 250 ms. Windows rounds CPU counters.":
+  "Lines break across gaps over 500 ms. The slider shows the nearest reading within 250 ms. Peaks above use the finer memory samples.");
 }
 function drawProcesses(){
  const opening=scenario==="open";
