@@ -100,6 +100,17 @@ class Scaling(unittest.TestCase):
                     (tree / rotating.SPAN).write_bytes(b"another edit")
             self.assertEqual(state(), {**contents, rotating.SPAN: b"another edit"})
 
+    def test_owner_counts(self):
+        valid = dict(owners_hashed=7, spans_direct=12, spans_fallback=2, hashes_verified=7)
+        scaling.check_owners([valid], 1, "verify")
+        scaling.check_owners([dict(valid, hashes_verified=0)], 1, "reuse")
+        for samples, mode in (([valid], "reuse"), ([valid], "other"), ([], "verify"), ([None], "reuse"),
+                              ([dict(valid, hashes_verified=6)], "verify"), ([dict(valid, extra=0)], "verify"),
+                              ([dict(valid, spans_direct=-1)], "verify"), ([dict(valid, spans_fallback=True)], "verify"),
+                              ([dict(valid, owners_hashed=0, hashes_verified=0)], "verify")):
+            with self.assertRaises(ValueError):
+                scaling.check_owners(samples, 1, mode)
+
     def test_trait_candidates(self):
         valid = dict(trait_queries=40, trait_hits=30, trait_nonempty=10, trait_checked=30,
                      trait_indexed=40, trait_symbols=220)

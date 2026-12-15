@@ -170,7 +170,8 @@ def launcher(options):
     switches = {"SKYFORGE_GRAPH_WRITES", "SKYFORGE_OBJECT_STAGE", "SKYFORGE_BATCH_CGU",
                 "SKYFORGE_PREFETCH_HIR", "SKYFORGE_CGU_ISOLATION", "SKYFORGE_CGU_GROUPS",
                 "SKYFORGE_PHASE_PROFILE", "SKYFORGE_METADATA_VIEW", "SKYFORGE_PHASE_LIMIT",
-                "SKYFORGE_RELEASE_GRAPH", "SKYFORGE_COMPACT_RESOLVER", "SKYFORGE_TRAIT_CANDIDATES"}
+                "SKYFORGE_RELEASE_GRAPH", "SKYFORGE_COMPACT_RESOLVER", "SKYFORGE_TRAIT_CANDIDATES",
+                "SKYFORGE_OWNER_HASH"}
     if switches.isdisjoint(options):
         return LAUNCHER
     from build_experiment import DEST
@@ -527,6 +528,9 @@ def worker(cfg):
                 if "SKYFORGE_TRAIT_CANDIDATES" in cfg["options"] and case != "unchanged":
                     usage["trait_candidates"] = [measurement(out, *TRAIT_FIELDS) for out in outputs]
                     check_candidates(usage["trait_candidates"], len(trees), cfg["options"]["SKYFORGE_TRAIT_CANDIDATES"])
+                if "SKYFORGE_OWNER_HASH" in cfg["options"] and case != "unchanged":
+                    usage["owner_hashes"] = [measurement(out, *OWNER_FIELDS) for out in outputs]
+                    check_owners(usage["owner_hashes"], len(trees), cfg["options"]["SKYFORGE_OWNER_HASH"])
                 if "SKYFORGE_PHASE_LIMIT" in cfg["options"] and case != "unchanged":
                     usage["phase_limits"] = [measurement(out, *LIMIT_FIELDS) for out in outputs]
                     check_limits(usage["phase_limits"], usage["durations_us"], cfg["options"]["SKYFORGE_PHASE_LIMIT"])
@@ -583,6 +587,19 @@ def check_resolvers(samples, count):
             or any(type(v) is not int for v in s.values())
             or not 0 <= s["detached_slots"] < s["indexed_slots"] for s in samples):
         raise ValueError("missing or inconsistent AST index measurements")
+
+
+OWNER_FIELDS = ("owners_hashed", "spans_direct", "spans_fallback", "hashes_verified")
+
+
+def check_owners(samples, count, mode):
+    if mode not in ("reuse", "verify") or len(samples) != count or any(
+            not isinstance(s, dict) or set(s) != set(OWNER_FIELDS)
+            or any(type(v) is not int or v < 0 for v in s.values())
+            or not s["owners_hashed"]
+            or s["hashes_verified"] != (s["owners_hashed"] if mode == "verify" else 0)
+            for s in samples):
+        raise ValueError("missing or inconsistent HIR owner measurements, build with --owners")
 
 
 TRAIT_FIELDS = ("trait_queries", "trait_hits", "trait_nonempty", "trait_checked", "trait_indexed", "trait_symbols")
@@ -786,6 +803,8 @@ def run(args):
         options["SKYFORGE_COMPACT_RESOLVER"] = "1"
     if args.trait_candidates:
         options["SKYFORGE_TRAIT_CANDIDATES"] = args.trait_candidates
+    if args.owner_hash:
+        options["SKYFORGE_OWNER_HASH"] = args.owner_hash
     if args.metadata_view:
         options["SKYFORGE_METADATA_VIEW"] = args.metadata_view
     if args.phase_limit:
@@ -1167,6 +1186,12 @@ def summaries(path):
             raise ValueError(f"unexpected trait candidate measurements in {path}: {key}")
         if candidates:
             check_candidates(row["trait_candidates"], count, candidate_mode)
+        owner_mode = info.get("session_options", {}).get("SKYFORGE_OWNER_HASH")
+        owners = edited and row["mode"] == "session" and owner_mode is not None
+        if owners != ("owner_hashes" in row):
+            raise ValueError(f"unexpected HIR owner measurements in {path}: {key}")
+        if owners:
+            check_owners(row["owner_hashes"], count, owner_mode)
         views = edited and row["mode"] == "session" and view_mode is not None
         if views != ("metadata_views" in row):
             raise ValueError(f"unexpected metadata view data in {path}: {key}")
@@ -1233,6 +1258,9 @@ def summaries(path):
                 if "trait_candidates" in group[0]:
                     for field in TRAIT_FIELDS:
                         stats[field] = sum(s[field] for r in group for s in r["trait_candidates"])
+                if "owner_hashes" in group[0]:
+                    for field in OWNER_FIELDS:
+                        stats[field] = sum(s[field] for r in group for s in r["owner_hashes"])
                 if "phase_limits" in group[0]:
                     limits = [sample for r in group for sample in r["phase_limits"]]
                     waits = [s["phase_wait_us"] for s in limits]
@@ -1322,6 +1350,8 @@ def main():
     measure.add_argument("--jobs", type=int, help="Skyforge compiler admission budget only")
     measure.add_argument("--trait-candidates", choices=TRAIT_MODES,
                          help="reuse trait candidates within a single late-resolution walk")
+    measure.add_argument("--owner-hash", choices=("reuse", "verify"),
+                         help="reuse the parent span and definition hash while fingerprinting a single HIR owner")
     measure.add_argument("--phase-profile", action="store_true",
                          help="record isolated compiler memory, CPU and wall clocks at phase boundaries")
     measure.add_argument("--release-graph", action="store_true",

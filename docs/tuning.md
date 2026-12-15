@@ -677,6 +677,55 @@ python @base @ten --first-edit 8239 --trait-candidates index
 python @base @ten --first-edit 8246 --trait-candidates reuse
 ```
 
+### Reusing the location of an item's definition
+
+While hashing HIR nodes, rustc often needs the source span and definition
+fingerprint of the item being hashed. The [experiment](../patches/rustc/owner.rs)
+looks up that pair once per owner. It uses the
+[pinned compiler's relative encoding](https://github.com/rust-lang/rust/blob/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/compiler/rustc_middle/src/ich.rs#L109-L132)
+only for non-dummy spans inside that exact parent. It retains hygiene and parent identity. All other spans use the
+ordinary implementation. No owner data survives the call.
+
+The [verification run](results/windows/tuning/owners256-check3.jsonl)
+compared both the body hash and the attribute hash with rustc for all
+142,866 owners in nine edited compilations. Each compiler handled
+1,115,183 spans directly and delegated 438,231. A separate test changes
+line offsets, included source and environment variables, triggers a
+type error and exchanges one incremental directory with stock rustc.
+
+We then repeated the timing comparison in reverse order. Each row covers
+six synchronized waves of ten worktrees. Analysis is the median interval
+in seconds between the expansion and analysis callbacks. Peak is the
+median sampled private working set in GiB. CPU columns total all six waves.
+
+| Hashing | Median s | Analysis s | Total s | Job CPU s | rustc CPU s | Peak |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| [Reuse](results/windows/tuning/owners256-reuse10.jsonl) | 6.57 | 1.451 | 41.98 | 398.59 | 340.55 | 5.34 |
+| [Control](results/windows/tuning/owners256-control10.jsonl) | 6.50 | 1.414 | 40.93 | 389.11 | 338.89 | 5.38 |
+| [Control](results/windows/tuning/owners256-repeat10.jsonl) | 6.40 | 1.401 | 39.88 | 390.03 | 338.16 | 5.45 |
+| [Reuse](results/windows/tuning/owners256-final10.jsonl) | 6.31 | 1.372 | 39.42 | 386.70 | 334.86 | 5.48 |
+
+The direction changed with run order. Across twelve waves, elapsed time
+was 81.40 s with reuse and 80.81 s without it. The standard experimental
+driver omits the patch. These commands use the same driver for all four
+timings and a [prepared root](scaling.md#reproduce).
+
+```powershell
+python tools/build_experiment.py --bitcode --owners
+python tools/check_experiment.py --bitcode --owners
+$base = 'tools/scaling.py','run','--root','target/sf-scale','--modes','session',
+        '--cpu-profile','--timeline','--phase-profile','--graph-writes','checkpoint',
+        '--incremental-link','--metadata-view','read','--compact-resolver','--release-graph',
+        '--stage-objects','digest','--borrow-bitcode','--checkpoint-interval','6',
+        '--object-batch','retain'
+python @base --count 3 --rounds 3 --first-edit 8311 --owner-hash verify
+$ten = '--count','10','--rounds','6'
+python @base @ten --first-edit 8315 --owner-hash reuse
+python @base @ten --first-edit 8322
+python @base @ten --first-edit 8329
+python @base @ten --first-edit 8336 --owner-hash reuse
+```
+
 ### Can the compiler avoid rewriting unchanged graph bytes?
 
 After seven edited waves, a [block comparison](results/windows/tuning/state-compare.jsonl)

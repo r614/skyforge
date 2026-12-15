@@ -1142,6 +1142,64 @@ fn actual() {
     print("Verified trait candidate order, scopes, glob imports, lints and failed resolution")
 
 
+def owner_test(root):
+    """Interleave stock and optimized hashing in one incremental lineage."""
+    from scaling import OWNER_FIELDS, check_owners
+    work = root / "fingerprints"
+    work.mkdir()
+    env = dict(benchmark.environment(STABLE), SKYFORGE_TRACE="1")
+    driver = DEST / "skyforge-rustc.exe"
+    flags = ["owners.rs", "--test", "--edition=2021", "-Cincremental=cache"]
+    code = """#![allow(dead_code)]
+macro_rules! make { ($x:expr) => { Entry($x * 2) } }
+mod inner {
+    #[derive(Debug, Clone, Eq, PartialEq)]
+    pub struct Entry(pub i32);
+    pub trait Value { fn get(&self) -> i32; }
+    impl Value for Entry {
+        fn get(&self) -> i32 {
+            fn local(x: i32) -> i32 { x + 3 }
+            local(self.0)
+        }
+    }
+    #[doc = env!("DOC")]
+    pub async fn read(x: Entry) -> i32 { async { x.get() }.await }
+    #[test]
+    fn embedded() {
+        let entry = make!(include!("generated.in"));
+        let value = (|| entry.get())();
+        let out = format!("{}:{}:{}:{}", file!(), line!(), value, env!("DOC"));
+        assert_eq!(out, std::env::var("ORACLE").unwrap());
+    }
+}
+"""
+    for i, (mode, value) in enumerate(((None, 3), ("verify", 4), ("reuse", 7), ("reuse", None),
+                                       ("verify", 3), ("reuse", 4), (None, 7))):
+        src = "\n" * (i % 4) + code
+        line = next(n for n, s in enumerate(src.splitlines(), 1) if "line!()" in s)
+        (work / "owners.rs").write_text(src, encoding="ascii")
+        (work / "generated.in").write_text(str(value) if value else '"wrong"', encoding="ascii")
+        child = dict(env, DOC=f"build {i}")
+        if mode:
+            child["SKYFORGE_OWNER_HASH"] = mode
+        result = subprocess.run([driver if mode else "rustc", *flags], cwd=work,
+                                env=child, capture_output=True, text=True)
+        if value is None:
+            if result.returncode != 1 or "cannot multiply" not in result.stderr:
+                raise RuntimeError(f"unexpected diagnostic: {result.stderr[-1200:]}")
+            continue
+        if result.returncode:
+            raise RuntimeError(result.stderr[-1800:])
+        if mode:
+            visits = measurement(result.stderr, *OWNER_FIELDS)
+            check_owners([visits], 1, mode)
+            if not visits["spans_direct"] or not visits["spans_fallback"]:
+                raise RuntimeError(f"missing span coverage: {visits}")
+        child["ORACLE"] = f'owners.rs:{line}:{value * 2 + 3}:{child["DOC"]}'
+        subprocess.run([work / "owners.exe"], cwd=work, env=child, check=True, stdout=subprocess.PIPE)
+    print("Verified HIR hashes across line shifts, macro expansion, attributes, errors and stock rustc")
+
+
 def lowering_test(root):
     """Exercise owner dependencies, new definitions and error recovery."""
     driver = DEST / "skyforge-rustc.exe"
@@ -1740,6 +1798,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bitcode", action="store_true", help="verify a driver built with --bitcode")
     parser.add_argument("--candidates", action="store_true", help="verify the late-resolution experiment")
+    parser.add_argument("--owners", action="store_true", help="verify the owner hashing experiment")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(dir=ROOT / "target", prefix="compiler-test-") as tmp:
         claim_test(Path(tmp))
@@ -1752,6 +1811,8 @@ if __name__ == "__main__":
             thin_input_test(Path(tmp))
         if args.candidates:
             candidate_test(Path(tmp))
+        if args.owners:
+            owner_test(Path(tmp))
         lowering_test(Path(tmp))
         partition_test(Path(tmp))
         group_test(Path(tmp))

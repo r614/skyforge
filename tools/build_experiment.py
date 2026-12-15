@@ -38,12 +38,19 @@ RESOLUTION_INPUTS = {
     "ident.rs": "9f8e9e2fe6d172a25746b48c60a220d2d90a0f97c510edeaa4073c18985ef40e",
     "check_unused.rs": "ba30b0c4947fa612bc9437c5cf785fa79eea5b6f28ca3832699d9a11d2393947",
 }
+OWNER_INPUTS = {
+    "rustc_middle/src/ich.rs": "c933f7ece7fe1bfcafa94a521177d8e8b9358cc1d49fa016b6f4c75b9b8f7423",
+    "rustc_middle/src/hir/mod.rs": "65f16fbda2ae9c76071a6d3d391be719a2671e62b9d01cabe2b66d21ceefb753",
+    "rustc_ast_lowering/src/lib.rs": "ba63d0c70eb617dbcb21eb9438106ddbda7042f30479d41b933a472b3ed307d6",
+    "rustc_data_structures/src/stable_hash.rs": "2f3dcaed121b363cfe0102b35aaf52a7579c2ed0408a4921f5c466a2f94676a1",
+    "rustc_middle/src/ty/context.rs": "7b484894e3e22aedd8a9152ec10eec544ff37be9a242c346cd37473c2edc2381",
+}
 CRATES = ("rustc_incremental", "rustc_monomorphize", "rustc_ast_lowering", "rustc_interface", "rustc_driver_impl")
 PATCHES = ROOT / "patches/rustc"
 DEST = ROOT / "target/experiment/release"
 
 
-def patch(stage, env):
+def patch(stage, env, *, owners=False):
     shutil.copytree(ROOT / "driver/src", stage / "driver/src")
     (stage / "src").mkdir()
     shutil.copyfile(ROOT / "src/protocol.rs", stage / "src/protocol.rs")
@@ -57,6 +64,9 @@ def patch(stage, env):
     patches = ["compiler", "partition", "driver", "phases", "views", "gate", "kept", "release", "resolver"]
     if (stage / "rustc_resolve").is_dir():
         patches.append("candidates")
+    if owners:
+        patches.append("owner")
+        shutil.copyfile(PATCHES / "owner.rs", stage / "rustc_ast_lowering/src/owner.rs")
     for name in patches:
         data = (PATCHES / f"{name}.patch").read_bytes().replace(b"\r\n", b"\n")
         subprocess.run(["git", "-c", "core.autocrlf=false", "apply", "--no-index", "-"],
@@ -71,7 +81,7 @@ def patch(stage, env):
         shutil.copyfile(PATCHES / name, stage / "driver/src" / name)
 
 
-def build(stage, *, bitcode=False, candidates=False):
+def build(stage, *, bitcode=False, candidates=False, owners=False):
     env = benchmark.environment(STABLE)
     rustc = Path(benchmark.output(env, "rustup", "which", "--toolchain", STABLE, "rustc"))
     version = benchmark.output(env, rustc, "-vV")
@@ -100,6 +110,10 @@ def build(stage, *, bitcode=False, candidates=False):
             if hashlib.sha256((compiler / name).read_text("utf-8").encode()).hexdigest() != expected:
                 raise RuntimeError(f"unexpected pre-LTO implementation in {name}")
     crates = list(CRATES)
+    if owners:
+        for name, expected in OWNER_INPUTS.items():
+            if hashlib.sha256((compiler / name).read_text("utf-8").encode()).hexdigest() != expected:
+                raise RuntimeError(f"unexpected HIR fingerprint implementation in {name}")
     if candidates:
         for name, expected in RESOLUTION_INPUTS.items():
             source = compiler / "rustc_resolve/src" / name
@@ -108,7 +122,7 @@ def build(stage, *, bitcode=False, candidates=False):
         crates.insert(crates.index("rustc_interface"), "rustc_resolve")
     for name in crates:
         shutil.copytree(compiler / name, stage / name)
-    patch(stage, env)
+    patch(stage, env, owners=owners)
     cfg = dict(env, CFG_RELEASE=STABLE, CFG_VERSION=version.splitlines()[0].removeprefix("rustc "),
                CFG_VER_DATE=fields["commit-date"], CFG_VER_HASH=REV, CFG_RELEASE_CHANNEL="stable",
                RUSTC_INSTALL_BINDIR="bin", CFG_DEFAULT_CODEGEN_BACKEND="llvm",
@@ -185,6 +199,7 @@ if __name__ == "__main__":
                         help="enable the build-time hook for deferred ThinLTO bitcode links")
     parser.add_argument("--candidates", action="store_true",
                         help="compile the isolated late-resolution experiment")
+    parser.add_argument("--owners", action="store_true", help="compile the HIR owner fingerprint experiment")
     options = parser.parse_args()
     with tempfile.TemporaryDirectory(dir=ROOT / "target", prefix="compiler-") as temp:
-        build(Path(temp), bitcode=options.bitcode, candidates=options.candidates)
+        build(Path(temp), bitcode=options.bitcode, candidates=options.candidates, owners=options.owners)
