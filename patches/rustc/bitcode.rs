@@ -124,12 +124,14 @@ pub(super) fn submit(from: &Path, to: &Path) -> bool {
             }
             // rustc holds the old directory lock through codegen. Also deny
             // writes and renames to this exact ordinary file until the join.
-            let file = File::options()
-                .read(true)
-                .share_mode(READ)
-                .custom_flags(OPEN_REPARSE_POINT)
-                .open(from)
-                .ok()?;
+            let file = phases::timed("bitcode_open", || {
+                File::options()
+                    .read(true)
+                    .share_mode(READ)
+                    .custom_flags(OPEN_REPARSE_POINT)
+                    .open(from)
+            })
+            .ok()?;
             let meta = file.metadata().ok()?;
             if !meta.is_file() || meta.file_attributes() & REPARSE_POINT != 0 {
                 return None;

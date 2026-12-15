@@ -30,6 +30,34 @@ static COPIED: AtomicU64 = AtomicU64::new(0);
 static COPY_BYTES: AtomicU64 = AtomicU64::new(0);
 static LINKS: AtomicU64 = AtomicU64::new(0);
 static ALIASES: AtomicU64 = AtomicU64::new(0);
+static TRACE_FILES: AtomicBool = AtomicBool::new(false);
+static SLOW_FILES: AtomicU64 = AtomicU64::new(0);
+
+/// Attribute long waits to the call in progress, including time spent
+/// off CPU. Scopes can nest. No file name or project content is logged.
+#[inline]
+pub fn timed<T>(kind: &'static str, op: impl FnOnce() -> T) -> T {
+    if !TRACE_FILES.load(Ordering::Relaxed) {
+        return op();
+    }
+    let clock = CLOCK.get().expect("file tracing after first phase");
+    let start = clock.elapsed().as_micros();
+    let result = op();
+    let end = clock.elapsed().as_micros();
+    if end.saturating_sub(start) >= 50_000 {
+        report_file(kind, start, end);
+    }
+    result
+}
+
+#[cold]
+#[allow(unsafe_code)]
+fn report_file(kind: &str, start: u128, end: u128) {
+    // SAFETY: GetCurrentThreadId has no preconditions.
+    let thread = unsafe { GetCurrentThreadId() };
+    SLOW_FILES.fetch_add(1, Ordering::Relaxed);
+    eprintln!("skyforge: file {kind} thread={thread} start={start} end={end}");
+}
 
 pub enum Object {
     Hash(u64),
@@ -61,7 +89,10 @@ pub fn object(op: Object) {
 pub fn begin(test: bool) {
     let active = test && std::env::var_os("SKYFORGE_PHASE_PROFILE").is_some();
     ACTIVE.store(active, Ordering::Relaxed);
-    let inputs = active && std::env::var_os("SKYFORGE_INPUT_IO").is_some();
+    let requested = active
+        .then(|| std::env::var_os("SKYFORGE_INPUT_IO"))
+        .flatten();
+    let inputs = requested.is_some();
     INPUTS.store(inputs, Ordering::Relaxed);
     if inputs {
         // Each worker runs a single command at a time. A failed command
@@ -69,8 +100,13 @@ pub fn begin(test: bool) {
         for counter in [&HASHED, &HASH_BYTES, &COPIED, &COPY_BYTES, &LINKS, &ALIASES] {
             counter.store(0, Ordering::Relaxed);
         }
+        SLOW_FILES.store(0, Ordering::Relaxed);
     }
     mark("parsed");
+    TRACE_FILES.store(
+        requested.as_deref() == Some("detail".as_ref()),
+        Ordering::Relaxed,
+    );
 }
 
 fn micros(t: FILETIME) -> u64 {
@@ -138,6 +174,12 @@ pub fn mark(phase: &str) {
     }
     let elapsed = CLOCK.get_or_init(Instant::now).elapsed().as_micros();
     if phase == "linked" && INPUTS.swap(false, Ordering::Relaxed) {
+        if TRACE_FILES.swap(false, Ordering::Relaxed) {
+            eprintln!(
+                "skyforge: measurements slow_files={}",
+                SLOW_FILES.load(Ordering::Relaxed)
+            );
+        }
         eprintln!(
             "skyforge: measurements hashed_objects={} hashed_bytes={} copied_objects={} copied_bytes={} object_links={} alias_links={}",
             HASHED.load(Ordering::Relaxed),

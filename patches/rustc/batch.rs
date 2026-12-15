@@ -186,7 +186,7 @@ impl Plan {
             }
             let slice = &self.jobs[start..self.jobs.len().min(start + CHUNK)];
             for (offset, wp) in slice.iter().enumerate() {
-                if let Err(e) = self.materialize(start + offset, wp) {
+                if let Err(e) = phases::timed("object", || self.materialize(start + offset, wp)) {
                     let _ = self.error.set(e);
                     return;
                 }
@@ -272,7 +272,7 @@ fn copy(src: &Path, dst: &Path) -> io::Result<()> {
 }
 
 fn copy_writable(src: &Path, dst: &Path) -> io::Result<()> {
-    if fs::hard_link(src, dst).is_ok() {
+    if phases::timed("object_link", || fs::hard_link(src, dst)).is_ok() {
         phases::object(phases::Object::Link);
         return Ok(());
     }

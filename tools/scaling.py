@@ -533,6 +533,9 @@ def worker(cfg):
                         import input_costs
                         usage["input_costs"] = [measurement(out, *input_costs.FIELDS) for out in outputs]
                         input_costs.check(usage, len(trees))
+                        if cfg["options"]["SKYFORGE_INPUT_IO"] == "detail":
+                            usage["input_waits"] = [input_costs.waits(out) for out in outputs]
+                            input_costs.check_waits(usage, len(trees))
                 if "SKYFORGE_METADATA_VIEW" in cfg["options"] and case != "unchanged":
                     usage["metadata_views"] = [metadata_counters(out) for out in outputs]
                     check_views(usage["metadata_views"], len(trees), cfg["options"]["SKYFORGE_METADATA_VIEW"])
@@ -986,10 +989,10 @@ def run(args):
     options.update(experiment(args))
     if args.phase_profile:
         options["SKYFORGE_PHASE_PROFILE"] = "1"
-    if args.input_io:
+    if args.input_io or args.input_waits:
         if not args.phase_profile or args.object_batch in (None, "control"):
             raise ValueError("--input-io requires --phase-profile and active --object-batch")
-        options["SKYFORGE_INPUT_IO"] = "1"
+        options["SKYFORGE_INPUT_IO"] = "detail" if args.input_waits else "1"
     if args.release_graph:
         options["SKYFORGE_RELEASE_GRAPH"] = "early"
     if args.compact_resolver:
@@ -1428,13 +1431,16 @@ def summaries(path):
             if required:
                 check_tables(feature, row[feature], count, setting)
         inputs = edited and row["mode"] == "session" and "SKYFORGE_INPUT_IO" in info.get("session_options", {})
-        if inputs != ("input_costs" in row):
+        detailed = inputs and info["session_options"]["SKYFORGE_INPUT_IO"] == "detail"
+        if inputs != ("input_costs" in row) or detailed != ("input_waits" in row):
             raise ValueError(f"unexpected object I/O measurements in {path}: {key}")
         if inputs:
             import input_costs
             if "compiler_phases" not in row or "object_batches" not in row:
                 raise ValueError(f"object I/O requires batch and phase measurements in {path}: {key}")
             input_costs.check(row, count)
+            if detailed:
+                input_costs.check_waits(row, count)
         views = edited and row["mode"] == "session" and view_mode is not None
         if views != ("metadata_views" in row):
             raise ValueError(f"unexpected metadata view data in {path}: {key}")
@@ -1636,6 +1642,8 @@ def main():
                          help="record isolated compiler memory, CPU and wall clocks at phase boundaries")
     measure.add_argument("--input-io", action="store_true",
                          help="count native object hashes, copies and hardlinks during batched staging")
+    measure.add_argument("--input-waits", action="store_true",
+                         help="also record native object and bitcode operations lasting 50 ms or more")
     measure.add_argument("--release-graph", action="store_true",
                          help="drop the incremental dependency graph when leaving the compiler context")
     measure.add_argument("--compact-resolver", action="store_true",

@@ -297,6 +297,31 @@ python @inputs --stage-objects digest --object-batch retain --count 3 --first-ed
 python @inputs @slots --count 3 --first-edit 8556
 ```
 
+#### Locating long pauses inside a file operation
+
+Add `--input-waits` to the `--phase-profile --input-io` experiment to
+time individual native object staging operations and pre-LTO bitcode
+opens. The diagnostic records only spans of at least 50 ms. A span
+includes time off CPU. An outer `object` can enclose an open, a hash
+or a link, so durations must not be summed. Ordinary compilation leaves
+this tracing off. Run `python tools/input_costs.py FILE.jsonl` to see
+the compiler number, operation, elapsed microseconds, thread ID and
+start and end on that compiler's phase clock. The trace records no
+object paths.
+
+This probe covers calls made by the staged adapter. File operations
+inside LLVM, uninstrumented cleanup, process launch and external LINK
+are outside this boundary. A gap without a recorded file span remains
+unexplained.
+
+In [six ten-way edits](results/windows/tuning/handles256-base10.jsonl)
+one hardlink operation took 63 ms during the full checkpoint. Its
+enclosing object operation took 65 ms. No other instrumented operation
+crossed 50 ms during the edits. Median latency was 6.43 s. Build the
+isolated `--bitcode` driver, then use the `$bench` arguments from
+[the parser experiment](#removing-copies-inside-rustcs-front-end) with
+`--count 10 --rounds 6 --first-edit 8930 --input-waits`.
+
 ### Keeping linker inputs across commands
 
 Creating and removing thousands of hard links took appreciable kernel

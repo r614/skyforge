@@ -214,12 +214,14 @@ pub fn digest_name(path: &Path, name: &str) -> io::Result<(fs::File, String)> {
 fn native_hash(path: &Path, name: &str, ext: &str) -> io::Result<(fs::File, blake3::Hash)> {
     const FILE_SHARE_READ: u32 = 1;
     const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-    let mut input = fs::File::options()
-        .read(true)
-        .share_mode(FILE_SHARE_READ)
-        .custom_flags(OPEN_REPARSE_POINT)
-        .open(path)?;
-    let meta = input.metadata()?;
+    let mut input = crate::phases::timed("source_open", || {
+        fs::File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(OPEN_REPARSE_POINT)
+            .open(path)
+    })?;
+    let meta = crate::phases::timed("source_metadata", || input.metadata())?;
     if !meta.is_file() || meta.file_attributes() & 0x400 != 0 {
         return Err(io::Error::other("expected a regular object"));
     }
@@ -233,7 +235,7 @@ fn hash_bytes(input: &mut fs::File, size: u64, name: &str, ext: &str) -> io::Res
     if ext != "o" {
         hash.update(ext.as_bytes()).update(&[0]);
     }
-    if io::copy(input, &mut hash)? != size {
+    if crate::phases::timed("hash", || io::copy(input, &mut hash))? != size {
         return Err(io::Error::other("incomplete native object"));
     }
     crate::phases::object(crate::phases::Object::Hash(size));

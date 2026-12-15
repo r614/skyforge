@@ -177,12 +177,12 @@ impl Pool {
             let size = original.metadata().ok()?.len();
             self.reserve(size)?;
             // Never open an existing destination for writing or unlink it.
-            fs::hard_link(source, &path).ok()?;
+            phases::timed("alias_link", || fs::hard_link(source, &path)).ok()?;
             phases::object(phases::Object::Alias);
         }
         // While rustc collects old session names, allow unlink but exclude
         // writers. Keep this handle alive so file IDs cannot be recycled.
-        let mut file = open(&path, READ | DELETE).ok()?;
+        let mut file = phases::timed("alias_open", || open(&path, READ | DELETE)).ok()?;
         if file.metadata().ok()?.permissions().readonly() {
             return None;
         }
@@ -383,7 +383,7 @@ impl Inputs {
                 if m.object.is_some() || m.global_asm_object.is_some() {
                     return None;
                 }
-                guards.push(pin.check()?);
+                guards.push(phases::timed("link_check", || pin.check())?);
                 rustc_session::output::check_file_is_writeable(&pin.path, sess);
                 push(&pin.path)?;
             } else {

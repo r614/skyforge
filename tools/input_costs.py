@@ -6,9 +6,43 @@ operation sizes. A hard link contributes no bytes to the copy counter.
 import argparse
 import json
 from pathlib import Path
+import re
 
 
 FIELDS = ("hashed_objects", "hashed_bytes", "copied_objects", "copied_bytes", "object_links", "alias_links")
+OPERATIONS = {"object", "object_link", "source_open", "source_metadata", "hash",
+              "alias_open", "alias_link", "link_check", "bitcode_open"}
+SPAN = re.compile(r"skyforge: file ([a-z_]+) thread=([0-9]+) start=([0-9]+) end=([0-9]+)")
+
+
+def waits(output):
+    entries = []
+    for line in output.splitlines():
+        if line.startswith("skyforge: file "):
+            match = SPAN.fullmatch(line)
+            if not match:
+                raise ValueError("invalid input span")
+            entries.append(dict(op=match[1], thread=int(match[2]), start=int(match[3]), end=int(match[4])))
+    if re.findall(r"^skyforge: measurements slow_files=([0-9]+)\r?$", output, re.M) != [str(len(entries))]:
+        raise ValueError("missing or incomplete file trace")
+    return entries
+
+
+def check_waits(row, count):
+    groups = row.get("input_waits")
+    phases = row.get("compiler_phases")
+    if any(not isinstance(series, list) or len(series) != count for series in (groups, phases)):
+        raise ValueError("missing per-compiler file traces")
+    for events, phase in zip(groups, phases):
+        if not isinstance(events, list):
+            raise ValueError("expected a file trace")
+        for s in events:
+            if (not isinstance(s, dict) or set(s) != {"op", "thread", "start", "end"}
+                    or not isinstance(s["op"], str) or s["op"] not in OPERATIONS
+                    or any(type(s[key]) is not int for key in ("thread", "start", "end"))
+                    or s["thread"] <= 0 or s["end"] - s["start"] < 50_000
+                    or not phase["parsed"]["us"] <= s["start"] <= s["end"] <= phase["linked"]["us"]):
+                raise ValueError("file span outside the compiler trace")
 
 
 def check(row, count):
@@ -64,6 +98,12 @@ def report(path):
         for totals in wave(row, info["agents"]):
             yield dict(source=str(path), worktrees=info["agents"], scenario=row["scenario"],
                        trial=row["trial"], edit=row["edit"], **totals)
+        # A single object can include opening, hashing and linking. Emit
+        # overlapping spans separately, never sum them as elapsed time.
+        for i, events in enumerate(row.get("input_waits", [])):
+            for span in events:
+                yield dict(source=str(path), trial=row["trial"], edit=row["edit"], compiler=i,
+                           duration_us=span["end"] - span["start"], **span)
 
 
 if __name__ == "__main__":
