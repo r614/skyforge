@@ -502,7 +502,7 @@ def group_test(root):
 
     def compile(value, *, second=1, heavy=False, renamed=False, mode="keep", reused=False, fail=False,
                 helper=None, extra=0, delta=(0, 0, 0), drop_first=False, direct=0, colocated=0,
-                shared=0, published=0, bad_link=False):
+                shared=0, published=0, bad_link=False, anchors=None):
         names = [f"m{i}" for i in range(count + extra)]
         if drop_first:
             names.pop(0)
@@ -540,6 +540,11 @@ def group_test(root):
         env = dict(base, SKYFORGE_CGU_GROUPS=mode, VALUE=str(expected))
         cmd = ["rustc" if mode == "stock" else driver, src, "--test", "--edition=2021", "-O",
                "-C", "codegen-units=8", "-C", f"incremental={inc}", "--out-dir", root]
+        suffix = ""
+        if anchors is not None:
+            suffix = "-fedcba9876543210"
+            env.update(SKYFORGE_OBJECT_STAGE="group", SKYFORGE_MSVC_INCREMENTAL="force")
+            cmd.extend(["-C", f"extra-filename={suffix}"])
         if bad_link:
             cmd.extend(["-C", f"linker={root / 'missing-linker.exe'}"])
         result = subprocess.run(cmd, env=env, cwd=root, capture_output=True, text=True)
@@ -553,7 +558,11 @@ def group_test(root):
             return
         if result.returncode:
             raise RuntimeError(result.stderr[-1800:])
-        subprocess.run([root / "groups.exe"], cwd=root, env=env, check=True, stdout=subprocess.PIPE)
+        subprocess.run([root / f"groups{suffix}.exe"], cwd=root, env=env, check=True, stdout=subprocess.PIPE)
+        if anchors is not None:
+            observed = measurement(result.stderr, "anchors")
+            if observed != (dict(anchors=8) if anchors else None):
+                raise RuntimeError(f"unexpected link input renames at {value}: {observed}")
         folder, = (p for p in inc.glob("*/s-*") if p.is_dir() and not p.name.endswith("-working"))
         objects = {p.name: hashlib.sha256(p.read_bytes()).digest() for p in folder.glob("*.o")}
         named = mode in ("adapt", "focus", "caller", "feedback", "pool")
@@ -774,6 +783,24 @@ def group_test(root):
             or sum(r.get("layout_published", 0) for r in reports) != 1):
         raise RuntimeError("duplicate, incomplete or inconsistent concurrent publication")
     print("Verified concurrent publications from four independent compilers")
+
+    inc = root / "anchored"
+    before, _ = compile(72, mode="adapt", anchors=True)
+    added, _ = compile(73, mode="adapt", anchors=True, extra=1, reused=True, delta=(1, 0, 0))
+    compile(74, mode="adapt", anchors=True, fail=True)
+    after, _ = compile(74, mode="adapt", anchors=True, reused=True, delta=(0, 1, 0))
+    if before.keys() != after.keys() or len(before.keys() & added.keys()) != 7:
+        raise RuntimeError("temporary names changed the underlying cached object names")
+    blocked = root / "groups-fedcba9876543210.-gconflict.--.rcgu.o"
+    blocked.write_bytes(b"reserved")
+    compile(75, mode="adapt", anchors=False, reused=True)
+    if blocked.read_bytes() != b"reserved":
+        raise RuntimeError("the linker touched an occupied alias")
+    blocked.unlink()
+    compile(76, mode="adapt", anchors=True, reused=True)
+    if list(root.glob("*.--.rcgu.o")) or (root / ".sf-temporaries").exists():
+        raise RuntimeError("a staged object or reservation survived linking")
+    print("Verified temporary group names, compiler recovery, collision fallback and object cleanup")
 
 
 if __name__ == "__main__":

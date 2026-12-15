@@ -64,7 +64,13 @@ diff --git a/rustc_incremental/src/persist/load.rs b/rustc_incremental/src/persi
 diff --git a/rustc_interface/src/lib.rs b/rustc_interface/src/lib.rs
 --- a/rustc_interface/src/lib.rs
 +++ b/rustc_interface/src/lib.rs
-@@ -8,6 +8,7 @@
+@@ -3,4 +3,5 @@
+ #![feature(file_buffered)]
+ #![feature(iter_intersperse)]
+ #![feature(try_blocks)]
++#![feature(windows_by_handle)]
+ // tidy-alphabetical-end
+@@ -8,6 +9,7 @@
  mod callbacks;
  pub mod diagnostics;
  pub mod interface;

@@ -22,7 +22,7 @@ diff --git a/rustc_monomorphize/src/partitioning.rs b/rustc_monomorphize/src/par
 +#[path = "isolation.rs"]
 +mod isolation;
 +#[path = "groups.rs"]
-+mod groups;
++pub(crate) mod groups;
  
  use std::cmp;
  use std::collections::hash_map::Entry;

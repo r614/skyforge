@@ -625,6 +625,13 @@ On Windows a separate Job Object per mode measures aggregate user plus kernel CP
 
 With `--cpu-profile`, process handles retain exit counters for every observed PID and creation time. Attribution to rustc, Cargo and linkers is a breakdown of measured CPU. Processes wholly between observations can be absent. A long-running process contributes only its CPU delta. The Job total is authoritative. On other systems omit this flag. The harness omits metrics it cannot measure for live sessions.
 
+MSVC LINK can launch another LINK process during a full link. The
+profiler records `link/child` only when the parent PID and process
+lifetimes match. A child contributes to linker CPU. The count of
+top-level compilations with a link uses the parent alone. The
+[module experiment](tuning.md#keeping-link-incremental-after-a-module-change)
+cross-checks these counts against LINK's diagnostic output.
+
 For this Cargo fixture the summary checks that every edited worktree has
 an observed compilation and link with CPU attribution. It allows extra
 links during opening probes. New Cargo diagnostic runs also hold the

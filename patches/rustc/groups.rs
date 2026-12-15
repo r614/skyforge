@@ -2,7 +2,8 @@
 //! Never substitutes a previous item, query result, or native object.
 use super::*;
 use crate::layout::{self, NAMED};
-use rustc_middle::dep_graph::{DepNode, WorkProductId};
+use rustc_middle::dep_graph::{DepNode, WorkProductId, WorkProductMap};
+use std::collections::BTreeMap;
 use std::env;
 use std::fs::File;
 use std::io::{Read, Write};
@@ -80,18 +81,48 @@ fn read<'tcx>(
         }
         Err(_) => return None,
     };
+    let symbols: Vec<_> = units.iter().map(|unit| unit.name()).collect();
+    let current: Vec<_> = symbols.iter().map(|s| s.as_str()).collect();
+    let (mut layout, previous) = decode(&bytes, &current, named, products, |_, _| {})?;
+    let mut changes = Changes::default();
+    if named && previous != current {
+        changes = align(&mut layout, units, &previous, &current, callers)?;
+    }
+    changes.shared = shared;
+    Some((layout, changes))
+}
+
+/// Recover the first constituent of each current group. Its name can
+/// remain stable even when rustc's hash of all group members changes.
+pub(crate) fn anchors(bytes: &[u8], products: &WorkProductMap) -> Option<BTreeMap<String, String>> {
+    let mut result = BTreeMap::new();
+    decode(bytes, &[], true, products, |key, first| {
+        result.insert(key.to_owned(), first.to_owned());
+    })?;
+    Some(result)
+}
+
+fn decode<'a>(
+    bytes: &'a [u8],
+    current: &[&'a str],
+    named: bool,
+    products: &WorkProductMap,
+    mut visit: impl FnMut(&str, &str),
+) -> Option<(Vec<Vec<u16>>, Vec<&'a str>)> {
+    let cap = products.len();
+    if bytes.len() < 12 || cap < 2 {
+        return None;
+    }
     let inputs = u16::from_le_bytes([bytes[8], bytes[9]]) as usize;
     if !bytes.starts_with(if named { MAGIC_NAMED } else { MAGIC })
         || inputs <= cap
         || inputs > MAX_INPUTS
-        || (!named && inputs != units.len())
+        || (!named && inputs != current.len())
         || u16::from_le_bytes([bytes[10], bytes[11]]) as usize != cap
         || bytes.len() != byte_len(inputs, cap, named)
     {
         return None;
     }
-    let symbols: Vec<_> = units.iter().map(|unit| unit.name()).collect();
-    let current: Vec<_> = symbols.iter().map(|s| s.as_str()).collect();
     let mut rest = &bytes[12..];
     let previous = if named {
         let (table, tail) = rest.split_at(inputs * NAME);
@@ -105,7 +136,7 @@ fn read<'tcx>(
         }
         names
     } else {
-        current.clone()
+        current.to_vec()
     };
     let mut words = rest
         .chunks_exact(2)
@@ -133,26 +164,22 @@ fn read<'tcx>(
             group.push(id);
             names.push(previous[i]);
         }
-        let valid = if names.len() == 1 {
-            known(names[0])
+        let first = names[0];
+        if names.len() == 1 {
+            known(first).then_some(())?;
+            visit(first, first);
         } else {
             names.sort_unstable();
-            known(&CodegenUnit::mangle_name(&names.join("--")))
-        };
-        if !valid {
-            return None;
+            let key = CodegenUnit::mangle_name(&names.join("--"));
+            known(&key).then_some(())?;
+            visit(&key, first);
         }
         layout.push(group);
     }
     if words.len() != 0 || seen.contains(&false) {
         return None;
     }
-    let mut changes = Changes::default();
-    if named && previous != current {
-        changes = align(&mut layout, units, &previous, &current, callers)?;
-    }
-    changes.shared = shared;
-    Some((layout, changes))
+    Some((layout, previous))
 }
 
 fn valid_name(name: &str) -> bool {

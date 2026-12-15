@@ -2,9 +2,16 @@
 //! A crashed or simultaneous writer leaves the reservation occupied, so
 //! the next compiler uses stock temporary names. Only use trusted targets.
 use crate::interface::Config;
-use rustc_session::{Session, config::OutputType};
+use rustc_codegen_ssa::{CompiledModules, CrateInfo};
+use rustc_middle::dep_graph::WorkProductMap;
+use rustc_session::{
+    IncrCompSession, Session,
+    config::{OutFileName, OutputFilenames, OutputType},
+};
+use rustc_structures::CrateType;
 use std::{
     env, fs,
+    os::windows::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::Mutex,
     time::SystemTime,
@@ -71,7 +78,7 @@ pub fn reserve(config: &Config) {
                 .ok()
                 .map(|_| Reservation::Directory(dir))
         }
-        Ok("tag") => reserve_tag(out),
+        Ok("tag" | "group") => reserve_tag(out),
         _ => None,
     };
 }
@@ -111,6 +118,105 @@ pub(crate) fn names(
         Some(Reservation::Directory(dir)) => (Some(dir.clone()), Some("sf".into())),
         Some(Reservation::Tag(_)) => (temps, Some("--".into())),
         None => (temps, random),
+    }
+}
+
+fn regular(path: &Path) -> Option<fs::Metadata> {
+    const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    let meta = fs::File::options()
+        .read(true)
+        .custom_flags(OPEN_REPARSE_POINT)
+        .open(path)
+        .ok()?
+        .metadata()
+        .ok()?;
+    (meta.is_file() && meta.file_attributes() & 0x400 == 0).then_some(meta)
+}
+
+/// A renamed input must be newer than the previous image or a hard
+/// link to our own old work product. Never rely on size or mtime alone
+/// to identify an old object. prepare() also checks clock precision.
+fn identifiable(path: &Path, name: &str, incr: &IncrCompSession, prior: SystemTime) -> Option<()> {
+    let file = regular(path)?;
+    if file.modified().ok()? > prior {
+        return Some(());
+    }
+    let old = regular(
+        &incr
+            .old_session_directory
+            .as_ref()?
+            .join(format!("{name}.o")),
+    )?;
+    (file.volume_serial_number()? == old.volume_serial_number()?
+        && file.file_index()? == old.file_index()?)
+    .then_some(())
+}
+
+/// Change only the temporary object path, after the backend has saved
+/// all work products. The actual CGU name, object contents, timestamps,
+/// ordering and rustc's cache paths must survive unmodified.
+pub fn anchor(
+    sess: &Session,
+    incr: Option<&IncrCompSession>,
+    outputs: &OutputFilenames,
+    info: &CrateInfo,
+    modules: &mut CompiledModules,
+    products: &WorkProductMap,
+    move_if_vacant: fn(&Path, &Path) -> bool,
+) {
+    if env::var("SKYFORGE_OBJECT_STAGE").as_deref() != Ok("group") || suffix() != ".--.rcgu.o" {
+        return;
+    }
+    let (Some(incr), Some(stage)) = (incr, current()) else {
+        return;
+    };
+    let Some(mut names) = rustc_monomorphize::layout::anchors(incr, products) else {
+        return;
+    };
+    let OutFileName::Real(exe) = rustc_session::output::out_filename(
+        sess,
+        CrateType::Executable,
+        outputs,
+        info.local_crate_name,
+    ) else {
+        return;
+    };
+    let prior = match exe.metadata().and_then(|m| m.modified()) {
+        Ok(time) => Some(time),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return,
+    };
+    if modules.modules.len() != names.len() {
+        return;
+    }
+    let mut moves = Vec::with_capacity(names.len());
+    for module in &mut modules.modules {
+        let Some(first) = names.remove(&module.name) else {
+            return;
+        };
+        let Some(path) = module.object.as_mut() else {
+            return;
+        };
+        if path.parent() != Some(stage.as_path())
+            || *path != outputs.temp_path_for_cgu(OutputType::Object, &module.name)
+            || prior.is_some_and(|time| identifiable(path, &module.name, incr, time).is_none())
+        {
+            return;
+        }
+        // Separate namespace from every rustc-generated object. Decoding
+        // validates the 25-character names and their unique membership.
+        let alias = outputs.temp_path_for_cgu(OutputType::Object, &format!("-g{first}"));
+        moves.push((path, alias));
+    }
+    let mut changed = 0;
+    for (path, alias) in moves {
+        if move_if_vacant(path, &alias) {
+            *path = alias;
+            changed += 1;
+        }
+    }
+    if env::var_os("SKYFORGE_TRACE").is_some() {
+        eprintln!("skyforge: measurements anchors={changed}");
     }
 }
 

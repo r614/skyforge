@@ -68,6 +68,16 @@ pub(crate) fn lookup(products: &WorkProductMap) -> Option<Vec<u8>> {
     bytes(&slot(products, false)?)
 }
 
+/// Validate the working session's own grouping against the products just
+/// produced by the backend. Never consult a previous or shared hint here.
+pub fn anchors(
+    session: &IncrCompSession,
+    products: &WorkProductMap,
+) -> Option<std::collections::BTreeMap<String, String>> {
+    let b = bytes(&session.new_session_directory.join(NAMED))?;
+    crate::partitioning::groups::anchors(&b, products)
+}
+
 /// A copy of an advisory grouping, held from codegen completion until
 /// linking succeeds. No handle into the working session survives capture.
 pub struct Pending {

@@ -129,7 +129,9 @@ def experiment(args):
     if args.stage_objects:
         if not args.incremental_link:
             raise ValueError("--stage-objects needs --incremental-link")
-        options["SKYFORGE_OBJECT_STAGE"] = "tag" if args.stage_objects == "tag" else "1"
+        if args.stage_objects == "group" and args.cgu_groups not in NAMED_LAYOUTS:
+            raise ValueError("--stage-objects group needs a named --cgu-groups layout")
+        options["SKYFORGE_OBJECT_STAGE"] = "1" if args.stage_objects == "directory" else args.stage_objects
     if args.object_batch:
         options["SKYFORGE_BATCH_CGU"] = args.object_batch
     if args.isolate_cgu:
@@ -897,7 +899,7 @@ def main():
     for phase in (warm, measure):
         phase.add_argument("--graph-writes", choices=("control", "compare", "verify"),
                            help="use the isolated Windows compiler from build_experiment.py")
-        phase.add_argument("--stage-objects", nargs="?", const="directory", choices=("directory", "tag"),
+        phase.add_argument("--stage-objects", nargs="?", const="directory", choices=("directory", "tag", "group"),
                            help="reserve stable temporary names in the experimental MSVC driver")
         phase.add_argument("--object-batch", choices=("control", "after", "overlap"),
                            help="batch copies of post-ThinLTO objects in the experimental driver")

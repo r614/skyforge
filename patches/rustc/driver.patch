@@ -48,20 +48,25 @@ diff --git a/driver/src/main.rs b/driver/src/main.rs
          registry::attest(tcx);
          if self.trace {
              cpu::report("submitted");
-@@ -366,7 +376,11 @@
+@@ -366,7 +376,16 @@
          info: &CrateInfo,
      ) -> (CompiledModules, WorkProductMap) {
          let start = Instant::now();
 -        let result = self.inner.join_codegen(work, sess, incr, outputs, info);
-+        let result = if batch::handles(&*work) {
++        let mut result = if batch::handles(&*work) {
 +            batch::join(work, sess, incr, outputs, info)
 +        } else {
 +            self.inner.join_codegen(work, sess, incr, outputs, info)
 +        };
++        if self.incremental_link {
++            rustc_interface::stage::anchor(
++                sess, incr, outputs, info, &mut result.0, &result.1, link::move_if_vacant,
++            );
++        }
          if self.trace {
              cpu::report("joined");
              eprintln!(
-@@ -505,6 +519,7 @@
+@@ -505,6 +524,7 @@
              }
          }
      }
@@ -81,6 +86,15 @@ diff --git a/driver/src/link.rs b/driver/src/link.rs
          .rsplit_once('.')?
          .0;
      let path = first.with_file_name(format!("{stem}.sf.symbols.o"));
+@@ -192,7 +192,7 @@
+ // old and new session directories. They must keep their original identity.
+ #[cfg(all(windows, target_env = "msvc"))]
+ #[allow(unsafe_code)]
+-fn move_if_vacant(from: &Path, to: &Path) -> bool {
++pub(super) fn move_if_vacant(from: &Path, to: &Path) -> bool {
+     extern crate windows;
+     use std::os::windows::ffi::OsStrExt;
+     use windows::{
 @@ -303,6 +303,10 @@
      }
      let start = trace.then(std::time::Instant::now);

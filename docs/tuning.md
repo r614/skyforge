@@ -1104,6 +1104,42 @@ passed. Both experiments changed the linker configuration in addition
 to object handling. These differences cannot be attributed to the
 filename change alone.
 
+### Keeping LINK incremental after a module change
+
+The [MSVC incremental linker](https://learn.microsoft.com/en-us/cpp/build/reference/incremental-link-incrementally?view=msvc-170)
+can do a full link when an object appears or disappears. Even with a
+stable invocation tag, adding a helper to a group changes rustc's hash
+of the group members. That changes the temporary object's filename.
+
+The experimental `--stage-objects group` option uses the first constituent
+module's name for LINK. The compiler validates the entire working layout
+against the completed products. It waits for LLVM to save its products
+before renaming the temporary objects. It preserves object contents,
+timestamps, argument order, actual unit names and private cache entries.
+It checks older inputs against the previous session by file identity.
+The normal reservation and timestamp checks still apply. An occupied
+destination cannot be replaced.
+
+Three warm checkouts alternately extracted and removed a helper submodule
+for six waves. Both runs retained 4,524 of 4,608 objects by file identity.
+LINK's own messages confirmed all 18 full links and all 18 updates.
+Each full link also launched a second LINK process. Opening commands
+are separate. Entering group mode required three full links.
+
+| Temporary naming | Updates | Median wall, s | Job CPU, s | rustc CPU, s | Linker CPU, s | Job reads, MiB | Six waves, s |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| [Invocation tag](results/windows/tuning/pool256-taglink3.jsonl) | 0 | 5.79 | 23.11 | 16.70 | 2.62 | 1,004 | 34.80 |
+| [Group](results/windows/tuning/pool256-groupprobe3.jsonl) | 18 | 5.66 | 22.31 | 17.54 | 0.81 | 130 | 39.84 |
+
+One group wave took 11.70 s. The six-wave total regressed even though
+linker CPU fell. These diagnostics include pass timers and file probes.
+To repeat on a prepared root, run `tools/scaling.py run` with `--count
+3 --modes session --incremental-link --edit-pattern module --cgu-groups
+pool --rounds 6 --diagnose --cpu-profile --timeline`. Keep flags constant
+between `--stage-objects tag --first-edit 7380` and `--stage-objects group
+--first-edit 7390`. Allow an earlier command to warm the diagnostic
+configuration and the placement plan.
+
 ### Trading concurrency for CPU and memory
 
 In [five alternating rounds](results/windows/tuning/move-limit10.jsonl)

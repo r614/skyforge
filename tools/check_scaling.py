@@ -175,6 +175,13 @@ class Scaling(unittest.TestCase):
                                                         SKYFORGE_BATCH_CGU="overlap"))
         args.stage_objects = "tag"
         self.assertEqual(scaling.experiment(args)["SKYFORGE_OBJECT_STAGE"], "tag")
+        args.stage_objects = "group"
+        with self.assertRaises(ValueError):
+            scaling.experiment(args)
+        args.cgu_groups = "pool"
+        self.assertEqual(scaling.experiment(args)["SKYFORGE_OBJECT_STAGE"], "group")
+        args.cgu_groups = None
+        args.stage_objects = "tag"
         args.prefetch_hir = True
         args.frontend_jobs = 1
         with self.assertRaises(ValueError):
