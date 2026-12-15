@@ -8,9 +8,54 @@ import subprocess
 import tempfile
 
 import benchmark
-from build_experiment import DEST
+from build_experiment import DEST, PATCHES
 from rustc import ROOT, STABLE
 from scaling import graph_counters, measurement, object_counters
+
+
+def claim_test(root):
+    """Exercise exactly the compiler's NTFS claim code with synchronized writers."""
+    env = benchmark.environment(STABLE)
+    shutil.copyfile(PATCHES / "spare.rs", root / "spare.rs")
+    (root / "claim.rs").write_text("""
+#![feature(windows_by_handle)]
+mod spare;
+use std::{fs, path::Path, sync::Barrier, thread};
+fn main() {
+    let gate = Barrier::new(2);
+    let src = Path::new("spare");
+    thread::scope(|scope| {
+        for (mine, other) in [("a", "b"), ("b", "a")] {
+            let gate = &gate;
+            scope.spawn(move || {
+                for _ in 0..128 {
+                    if mine == "a" { fs::write(src, b"graph").unwrap(); }
+                    gate.wait();
+                    let dst = Path::new(mine);
+                    let owned = spare::claim(src, dst);
+                    gate.wait();
+                    assert_eq!(owned.is_some(), dst.exists());
+                    assert_ne!(dst.exists(), Path::new(other).exists());
+                    assert!(!src.exists());
+                    gate.wait();
+                    if let Some((file, len)) = owned {
+                        assert_eq!(len, 5);
+                        fs::rename(dst, "published").unwrap();
+                        drop(file);
+                        assert_eq!(fs::read("published").unwrap(), b"graph");
+                        fs::remove_file("published").unwrap();
+                    }
+                    gate.wait();
+                }
+            });
+        }
+    });
+}
+""", encoding="utf-8")
+    subprocess.run(["rustc", "--crate-name", "claim", "claim.rs", "--edition=2024", "-Cpanic=abort"], cwd=root,
+                   env=dict(env, RUSTC_BOOTSTRAP="claim"), check=True)
+    subprocess.run([root / "claim.exe"], cwd=root, env=env, check=True, timeout=30)
+    print("Verified single ownership in 128 simultaneous graph claims")
 
 
 def check(root):
@@ -79,7 +124,7 @@ fn reads_own_inputs() {
     require(compile(first, 10), True)
 
     folder, = inc.glob("graph_test-*")
-    spare = folder / "skyforge-spare-graph-v1"
+    spare = folder / "skyforge-spare-graph-v2"
     # A spare is just scratch. It might be incomplete or already shared with
     # an immutable checkpoint. It must never be trusted for any byte.
     spare.unlink(missing_ok=True)
@@ -447,6 +492,7 @@ mod m{i} {{
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(dir=ROOT / "target", prefix="compiler-test-") as tmp:
+        claim_test(Path(tmp))
         check(Path(tmp))
         object_test(Path(tmp))
         lowering_test(Path(tmp))

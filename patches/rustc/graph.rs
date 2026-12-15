@@ -6,15 +6,15 @@ use std::{
     env,
     fs::{self, File},
     io::{self, Read, Seek, SeekFrom, Write},
-    os::windows::fs::{MetadataExt, OpenOptionsExt},
+    os::windows::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::Mutex,
 };
 
-const SPARE: &str = "skyforge-spare-graph-v1";
+#[path = "spare.rs"]
+mod spare;
+const SPARE: &str = "skyforge-spare-graph-v2";
 const BLOCK: usize = 64 * 1024;
-const SHARE_DELETE: u32 = 4;
-const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 const REPARSE_POINT: u32 = 0x400;
 // A Skyforge worker runs a single compile at a time. The graph encoder
 // may migrate between rustc threads. No lock crosses a process boundary.
@@ -59,47 +59,15 @@ impl Writer {
     fn claim(path: &Path) -> io::Result<Option<Self>> {
         let work = path.parent().unwrap();
         let spare = work.parent().unwrap().join(SPARE);
-        if !plain(&spare) {
-            return Ok(None);
-        }
-        // Every compiler has a different new working directory. Move the
-        // reservation before opening. No other claimant can get this name.
-        let claim = work.join("skyforge-claim.bin");
-        if claim.try_exists()? || fs::rename(spare, &claim).is_err() {
-            return Ok(None);
-        }
-        // Deny other data handles and check the opened file, not just
-        // the earlier path. rustc needs delete sharing for its late rename.
-        let open = || {
-            let file = File::options()
-                .read(true)
-                .write(true)
-                .custom_flags(OPEN_REPARSE_POINT)
-                .share_mode(SHARE_DELETE)
-                .open(&claim)
-                .ok()?;
-            let m = file.metadata().ok()?;
-            (m.is_file()
-                && m.file_attributes() & REPARSE_POINT == 0
-                && m.number_of_links() == Some(1))
-            .then_some((file, m.len()))
-        };
-        let Some((file, old_len)) = open() else {
-            // Do not truncate an alias, even on the fallback path.
-            let _ = fs::remove_file(claim);
-            return Ok(None);
-        };
         if path.try_exists()? {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "occupied graph stage",
             ));
         }
-        if fs::rename(&claim, path).is_err() {
-            drop(file);
-            let _ = fs::remove_file(claim);
+        let Some((file, old_len)) = spare::claim(&spare, path) else {
             return Ok(None);
-        }
+        };
         Ok(Some(Self {
             file,
             old_len,

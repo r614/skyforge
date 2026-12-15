@@ -38,7 +38,8 @@ def patch(stage, env):
         data = (PATCHES / f"{name}.patch").read_bytes().replace(b"\r\n", b"\n")
         subprocess.run(["git", "-c", "core.autocrlf=false", "apply", "--no-index", "-"],
                        input=data, check=True, cwd=stage, env=isolated)
-    shutil.copyfile(PATCHES / "graph.rs", stage / "rustc_incremental/src/graph.rs")
+    for name in ("graph.rs", "spare.rs"):
+        shutil.copyfile(PATCHES / name, stage / "rustc_incremental/src" / name)
     shutil.copyfile(PATCHES / "isolation.rs", stage / "rustc_monomorphize/src/isolation.rs")
     shutil.copyfile(PATCHES / "stage.rs", stage / "rustc_interface/src/stage.rs")
     for name in ("batch.rs", "lowering.rs"):

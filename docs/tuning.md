@@ -139,6 +139,17 @@ matched the reference stream. The three-worktree repeat took 5.37 s
 with [comparison](results/windows/tuning/graph-safe-compare3.jsonl)
 and 5.36 s with the [control](results/windows/tuning/graph-safe-control3.jsonl).
 
+A later two-writer test exposed a separate failure in the optional graph
+writer. Rustc could no longer find its staged graph during the final
+rename. A small NTFS reproducer found that two simultaneous renames of
+the same source to different destinations could **both** report success
+(1,999 of 2,000 races). Opening the source with exclusive data access
+first reduced that count to zero. The [claim code](../patches/rustc/spare.rs)
+now does that before moving the file. A competing compiler falls back
+immediately to the regular encoder. The test suite races two writers
+128 times and verifies that exactly one owns the file through publication.
+The scratch filename changed to v2 to separate it from earlier experiments.
+
 ### Rebuild the compiler experiment
 
 To repeat the experiment on trusted, private x64 Windows MSVC targets,
