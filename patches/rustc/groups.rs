@@ -1,7 +1,7 @@
 //! Preserve a prior grouping of current modules across changes in MIR size.
 //! Never substitutes a previous item, query result, or native object.
 use super::*;
-use rustc_middle::dep_graph::WorkProductId;
+use rustc_middle::dep_graph::{DepNode, WorkProductId};
 use std::env;
 use std::fs::File;
 use std::io::{Read, Write};
@@ -9,6 +9,10 @@ use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 
 const FILE: &str = "skyforge-groups-v1.bin";
 const MAGIC: &[u8; 8] = b"SFGROUP1";
+const NAMED: &str = "skyforge-groups-v2.bin";
+const MAGIC_NAMED: &[u8; 8] = b"SFGROUP2";
+// The pinned compiler uses base-36 fixed-width names for its 128-bit hashes.
+const NAME: usize = 25;
 const MAX_INPUTS: usize = 8192;
 const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 const REPARSE_POINT: u32 = 0x400;
@@ -16,17 +20,31 @@ const REPARSE_POINT: u32 = 0x400;
 pub(super) struct Plan {
     // Positions in rustc's sorted, pre-merge list. Only used for encoding.
     positions: UnordMap<Symbol, u16>,
+    names: Vec<Symbol>,
     reused: bool,
+    changes: Changes,
 }
 
-fn byte_len(inputs: usize, groups: usize) -> usize {
-    MAGIC.len() + 4 + 2 * (inputs + groups)
+#[derive(Default)]
+struct Changes {
+    added: usize,
+    removed: usize,
+    focused: bool,
+}
+
+fn byte_len(inputs: usize, groups: usize, named: bool) -> usize {
+    MAGIC.len() + 4 + 2 * (inputs + groups) + if named { inputs * NAME } else { 0 }
 }
 
 // Check the entire partition before mutating any compiler state. Every
 // input must occur exactly once. The proposed group names must reproduce
 // rustc's own previous work-product names, including all unmerged units.
-fn read(tcx: TyCtxt<'_>, units: &[CodegenUnit<'_>], cap: usize) -> Option<Vec<u16>> {
+fn read(
+    tcx: TyCtxt<'_>,
+    units: &[CodegenUnit<'_>],
+    cap: usize,
+    named: bool,
+) -> Option<(Vec<Vec<u16>>, Changes)> {
     let old = tcx.incr_comp_session?.old_session_directory.as_ref()?;
     let products = tcx.dep_graph.previous_work_products();
     if products.len() != cap {
@@ -35,28 +53,51 @@ fn read(tcx: TyCtxt<'_>, units: &[CodegenUnit<'_>], cap: usize) -> Option<Vec<u1
     let mut file = File::options()
         .read(true)
         .custom_flags(OPEN_REPARSE_POINT)
-        .open(old.join(FILE))
+        .open(old.join(if named { NAMED } else { FILE }))
         .ok()?;
     let meta = file.metadata().ok()?;
-    let len = byte_len(units.len(), cap);
-    if !meta.is_file() || meta.file_attributes() & REPARSE_POINT != 0 || meta.len() != len as u64 {
+    let len = usize::try_from(meta.len()).ok()?;
+    if !meta.is_file()
+        || meta.file_attributes() & REPARSE_POINT != 0
+        || len < 12
+        || len > byte_len(MAX_INPUTS, cap, named)
+    {
         return None;
     }
     let mut bytes = vec![0; len];
     file.read_exact(&mut bytes).ok()?;
-    if !bytes.starts_with(MAGIC) {
+    let inputs = u16::from_le_bytes([bytes[8], bytes[9]]) as usize;
+    if !bytes.starts_with(if named { MAGIC_NAMED } else { MAGIC })
+        || inputs <= cap
+        || inputs > MAX_INPUTS
+        || (!named && inputs != units.len())
+        || u16::from_le_bytes([bytes[10], bytes[11]]) as usize != cap
+        || len != byte_len(inputs, cap, named)
+    {
         return None;
     }
-    let mut words = bytes[MAGIC.len()..]
+    let symbols: Vec<_> = units.iter().map(|unit| unit.name()).collect();
+    let current: Vec<_> = symbols.iter().map(|s| s.as_str()).collect();
+    let mut rest = &bytes[12..];
+    let previous = if named {
+        let (table, tail) = rest.split_at(inputs * NAME);
+        rest = tail;
+        let names: Vec<_> = table
+            .chunks_exact(NAME)
+            .map(|name| std::str::from_utf8(name).ok())
+            .collect::<Option<_>>()?;
+        if !names.windows(2).all(|p| p[0] < p[1]) || !names.iter().all(|s| valid_name(s)) {
+            return None;
+        }
+        names
+    } else {
+        current.clone()
+    };
+    let mut words = rest
         .chunks_exact(2)
         .map(|b| u16::from_le_bytes([b[0], b[1]]));
-    if words.next()? as usize != units.len() || words.next()? as usize != cap {
-        return None;
-    }
-    let layout: Vec<_> = words.collect();
-    let mut rest = layout.as_slice();
-    let mut seen = vec![false; units.len()];
-    let symbols: Vec<_> = units.iter().map(|unit| unit.name()).collect();
+    let mut layout = Vec::with_capacity(cap);
+    let mut seen = vec![false; inputs];
     let mut names = Vec::new();
     let mut visited = UnordSet::default();
     let mut known = |name: &str| {
@@ -64,19 +105,19 @@ fn read(tcx: TyCtxt<'_>, units: &[CodegenUnit<'_>], cap: usize) -> Option<Vec<u1
         products.get(&id).is_some_and(|wp| wp.cgu_name == name) && visited.insert(id)
     };
     for _ in 0..cap {
-        let (&n, tail) = rest.split_first()?;
-        let (group, tail) = tail.split_at_checked(n as usize)?;
-        if n == 0 {
+        let n = words.next()? as usize;
+        if n == 0 || n > words.len() {
             return None;
         }
-        rest = tail;
+        let mut group = Vec::with_capacity(n);
         names.clear();
-        for &id in group {
+        for id in words.by_ref().take(n) {
             let i = id as usize;
             if std::mem::replace(seen.get_mut(i)?, true) {
                 return None;
             }
-            names.push(symbols[i].as_str());
+            group.push(id);
+            names.push(previous[i]);
         }
         let valid = if names.len() == 1 {
             known(names[0])
@@ -87,11 +128,148 @@ fn read(tcx: TyCtxt<'_>, units: &[CodegenUnit<'_>], cap: usize) -> Option<Vec<u1
         if !valid {
             return None;
         }
+        layout.push(group);
     }
-    if !rest.is_empty() || seen.contains(&false) {
+    if words.len() != 0 || seen.contains(&false) {
         return None;
     }
-    Some(layout)
+    let mut changes = Changes::default();
+    if named && previous != current {
+        changes = align(&mut layout, units, &previous, &current)?;
+    }
+    Some((layout, changes))
+}
+
+fn valid_name(name: &str) -> bool {
+    name.len() == NAME
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_digit() || c.is_ascii_lowercase())
+}
+
+/// Translate old positions to today's units only after reproducing all
+/// prior work-product names. Never turn strings from disk into symbols.
+fn align(
+    groups: &mut [Vec<u16>],
+    units: &[CodegenUnit<'_>],
+    previous: &[&str],
+    current: &[&str],
+) -> Option<Changes> {
+    let mut added = Vec::new();
+    let mut next = vec![None; previous.len()];
+    for (i, name) in current.iter().enumerate() {
+        if let Ok(old) = previous.binary_search(name) {
+            next[old] = Some(i as u16);
+        } else {
+            added.push(i as u16);
+        }
+    }
+    let removed = next.iter().filter(|p| p.is_none()).count();
+    // Keep changes local. Leave broad repartitioning to rustc.
+    if added.len() + removed > 16 || removed == previous.len() {
+        return None;
+    }
+    let changes = Changes {
+        added: added.len(),
+        removed,
+        focused: false,
+    };
+    for group in groups.iter_mut() {
+        group.retain_mut(|i| {
+            if let Some(new) = next[*i as usize] {
+                *i = new;
+                true
+            } else {
+                false
+            }
+        });
+    }
+    // Fill holes first, then append additions to the smallest group. If
+    // a singleton disappeared, split a large group to keep the same cap.
+    let size = |g: &[u16]| {
+        g.iter()
+            .map(|&id| units[id as usize].size_estimate())
+            .sum::<usize>()
+    };
+    for i in 0..groups.len() {
+        if groups[i].is_empty() {
+            let id = if let Some(id) = added.pop() {
+                id
+            } else {
+                groups
+                    .iter_mut()
+                    .filter(|g| g.len() > 1)
+                    .max_by_key(|g| size(g))?
+                    .pop()?
+            };
+            groups[i].push(id);
+        }
+    }
+    for id in added {
+        groups.iter_mut().min_by_key(|g| size(g))?.push(id);
+    }
+    Some(changes)
+}
+
+// On a local edit, separate a single changed source module from a
+// combined group. Leave the rest of the grouping alone except for
+// one recipient. Use only ordinary compiler inputs for the decision.
+fn focus(tcx: TyCtxt<'_>, units: &[CodegenUnit<'_>], groups: &mut [Vec<u16>]) -> bool {
+    let mut changed = None;
+    for (index, unit) in units.iter().enumerate() {
+        if unit.items().iter().any(|(&item, data)| {
+            let MonoItem::Fn(instance) = item else {
+                return false;
+            };
+            let InstanceKind::Item(id) = instance.def else {
+                return false;
+            };
+            !data.inlined
+                && id.is_local()
+                && instance.args.is_empty()
+                && tcx.dep_graph.is_red(&DepNode::construct(
+                    tcx,
+                    tcx.query_system.query_vtables.optimized_mir.dep_kind,
+                    &id,
+                ))
+                && matches!(tcx.def_kind(id), DefKind::Fn | DefKind::AssocFn)
+        }) {
+            if changed.is_some() {
+                return false;
+            }
+            changed = Some(index as u16);
+        }
+    }
+    let Some(id) = changed else { return false };
+    let Some(from) = groups.iter().position(|g| g.len() > 1 && g.contains(&id)) else {
+        return false;
+    };
+    // Bound growth as edits rotate. Include all inline copies when
+    // estimating both sides so that no set of promotions can keep
+    // accumulating modules in the last few groups without a limit.
+    let size = |g: &[u16]| {
+        g.iter()
+            .map(|&i| units[i as usize].size_estimate())
+            .sum::<usize>()
+    };
+    let Some((to, target)) = groups
+        .iter()
+        .enumerate()
+        .filter(|(i, g)| *i != from && g.len() > 1)
+        .min_by_key(|(_, g)| size(g))
+    else {
+        return false;
+    };
+    let total = units.iter().map(|u| u.size_estimate()).sum::<usize>();
+    if size(target) + size(&groups[from]) - units[id as usize].size_estimate()
+        > 2 * total.div_ceil(groups.len())
+    {
+        return false;
+    }
+    let mut moved = std::mem::replace(&mut groups[from], vec![id]);
+    moved.retain(|&i| i != id);
+    groups[to].append(&mut moved);
+    true
 }
 
 pub(super) fn prepare<'tcx>(
@@ -100,15 +278,18 @@ pub(super) fn prepare<'tcx>(
     contents: &mut UnordMap<Symbol, Vec<Symbol>>,
     cap: usize,
 ) -> Option<Plan> {
-    let keep = match env::var("SKYFORGE_CGU_GROUPS").as_deref() {
-        Ok("keep") => true,
-        Ok("record") => false,
+    let (keep, named, single) = match env::var("SKYFORGE_CGU_GROUPS").as_deref() {
+        Ok("keep") => (true, false, false),
+        Ok("record") => (false, false, false),
+        Ok("adapt") => (true, true, false),
+        Ok("focus") => (true, true, true),
         _ => return None,
     };
     if cap < 2
         || units.len() <= cap
         || units.len() > MAX_INPUTS
         || !isolation::supported(tcx)
+        || (named && units.iter().any(|u| !valid_name(u.name().as_str())))
         || env::var("SKYFORGE_CGU_ISOLATION").as_deref() == Ok("one")
         || units.iter().any(|u| {
             u.items().iter().any(|(item, data)| {
@@ -128,24 +309,30 @@ pub(super) fn prepare<'tcx>(
         .collect();
     let mut plan = Plan {
         positions,
+        names: if named {
+            units.iter().map(|unit| unit.name()).collect()
+        } else {
+            Vec::new()
+        },
         reused: false,
+        changes: Changes::default(),
     };
     if !keep {
         return Some(plan);
     }
-    let Some(layout) = read(tcx, units, cap) else {
+    let Some((mut layout, mut changes)) = read(tcx, units, cap, named) else {
         return Some(plan);
     };
+    if single && changes.added == 0 && changes.removed == 0 {
+        changes.focused = focus(tcx, units, &mut layout);
+    }
 
     // Keep all of today's initial groups intact. Concatenating in the
     // recorded order handles duplicate private inline copies in exactly
     // the order of the original merges. Normal naming and internalization
     // still follow, including rustc's dependency checks and LLVM key checks.
     let mut input: Vec<_> = units.drain(..).map(Some).collect();
-    let mut rest = layout.as_slice();
-    while let Some((&n, tail)) = rest.split_first() {
-        let (group, tail) = tail.split_at(n as usize);
-        rest = tail;
+    for group in layout {
         let mut dst = input[group[0] as usize].take().unwrap();
         for &id in &group[1..] {
             let mut src = input[id as usize].take().unwrap();
@@ -157,6 +344,7 @@ pub(super) fn prepare<'tcx>(
         units.push(dst);
     }
     plan.reused = true;
+    plan.changes = changes;
     Some(plan)
 }
 
@@ -168,12 +356,16 @@ impl Plan {
         contents: &UnordMap<Symbol, Vec<Symbol>>,
     ) {
         let inputs = self.positions.len();
-        let expected = byte_len(inputs, units.len());
+        let named = !self.names.is_empty();
+        let expected = byte_len(inputs, units.len(), named);
         let mut bytes = Vec::with_capacity(expected);
-        bytes.extend_from_slice(MAGIC);
+        bytes.extend_from_slice(if named { MAGIC_NAMED } else { MAGIC });
+        bytes.extend_from_slice(&(inputs as u16).to_le_bytes());
+        bytes.extend_from_slice(&(units.len() as u16).to_le_bytes());
+        for name in &self.names {
+            bytes.extend_from_slice(name.as_str().as_bytes());
+        }
         let mut put = |v: usize| bytes.extend_from_slice(&(v as u16).to_le_bytes());
-        put(inputs);
-        put(units.len());
         for unit in units {
             let group = contents.get(&unit.name()).unwrap();
             put(group.len());
@@ -185,9 +377,12 @@ impl Plan {
         // normal publication or rollback. A failed or partial write is a miss.
         let saved = bytes.len() == expected
             && tcx.incr_comp_session.is_some_and(|s| {
-                File::create_new(s.new_session_directory.join(FILE))
-                    .and_then(|mut file| file.write_all(&bytes))
-                    .is_ok()
+                File::create_new(
+                    s.new_session_directory
+                        .join(if named { NAMED } else { FILE }),
+                )
+                .and_then(|mut file| file.write_all(&bytes))
+                .is_ok()
             });
         if env::var_os("SKYFORGE_TRACE").is_some()
             || env::var_os("SKYFORGE_SESSION_TRACE").is_some()
@@ -198,6 +393,14 @@ impl Plan {
                 u8::from(self.reused),
                 if saved { expected } else { 0 }
             );
+            if named {
+                eprintln!(
+                    "skyforge: measurements added_inputs={} removed_inputs={} focused_module={}",
+                    self.changes.added,
+                    self.changes.removed,
+                    u8::from(self.changes.focused)
+                );
+            }
         }
     }
 }

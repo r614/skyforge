@@ -25,6 +25,8 @@ from rustc import STABLE
 from session_bench import CARGO, DRIVER, LAUNCHER, Meter, Session
 
 TARGETS = {"cargo": "a", "sccache": "b", "session": "c"}
+NAMED_LAYOUTS = ("adapt", "focus")
+GROUP_LAYOUTS = ("record", "keep", *NAMED_LAYOUTS)
 
 
 def sha(path):
@@ -443,8 +445,7 @@ def worker(cfg):
                     usage["isolations"] = [measurement(out, "isolated_cgu", "retained_cgu", "inline_copies")
                                            for out in outputs]
                 if "SKYFORGE_CGU_GROUPS" in cfg["options"] and case != "unchanged":
-                    usage["layouts"] = [measurement(out, "group_inputs", "group_count", "plan_reused",
-                                                     "plan_bytes") for out in outputs]
+                    usage["layouts"] = [group_counters(out) for out in outputs]
                 if "SKYFORGE_PREFETCH_HIR" in cfg["options"] and case != "unchanged":
                     usage["hir_prefetch"] = [measurement(out, "hir_prefetched", "index_us", "prefetch_us")
                                              for out in outputs]
@@ -674,17 +675,39 @@ def check_compiler_observations(row, count):
         raise ValueError(f"incomplete compiler or linker CPU attribution for {count} worktrees")
 
 
+def group_counters(out):
+    layout = measurement(out, "group_inputs", "group_count", "plan_reused", "plan_bytes")
+    changes = measurement(out, "added_inputs", "removed_inputs", "focused_module")
+    if changes:
+        if layout is None:
+            raise ValueError("changes without a codegen layout")
+        layout.update(changes)
+    return layout
+
+
 def check_layouts(layouts, count, mode):
-    if len(layouts) != count or mode not in ("record", "keep"):
+    if len(layouts) != count or mode not in GROUP_LAYOUTS:
         raise ValueError("incomplete grouping counters")
     for sample in layouts:
         if sample is None:
             continue  # Outside the experimental driver's eligibility rules.
         inputs, groups = sample["group_inputs"], sample["group_count"]
+        named = mode in NAMED_LAYOUTS
+        expected = 12 + 2 * (inputs + groups) + (25 * inputs if named else 0)
         if (not 2 <= groups < inputs <= 8192 or sample["plan_reused"] not in (0, 1)
-                or (sample["plan_reused"] and mode != "keep")
-                or sample["plan_bytes"] not in (0, 12 + 2 * (inputs + groups))):
+                or (sample["plan_reused"] and mode == "record")
+                or sample["plan_bytes"] not in (0, expected)):
             raise ValueError("inconsistent grouping counters")
+        fields = ("added_inputs", "removed_inputs", "focused_module")
+        if any((field in sample) != named for field in fields):
+            raise ValueError("incomplete layout changes")
+        if named:
+            added, removed, focused = (sample[field] for field in fields)
+            if (min(added, removed) < 0 or added + removed > 16 or focused not in (0, 1)
+                    or not groups < inputs - added + removed <= 8192
+                    or (focused and (mode != "focus" or added or removed))
+                    or ((added or removed or focused) and not sample["plan_reused"])):
+                raise ValueError("inconsistent layout changes")
 
 
 def summaries(path):
@@ -778,6 +801,9 @@ def summaries(path):
                     layouts = [c for r in group for c in r["layouts"] if c]
                     stats["plans_stored"] = sum(c["plan_bytes"] > 0 for c in layouts)
                     stats["plans_reused"] = sum(c["plan_reused"] for c in layouts)
+                    if info["session_options"]["SKYFORGE_CGU_GROUPS"] in NAMED_LAYOUTS:
+                        for field in ("added_inputs", "removed_inputs", "focused_module"):
+                            stats[field] = sum(c[field] for c in layouts)
                 probes = [compiler_cpu(r) for r in group]
                 if all(probes):
                     for start, end in zip(CPU_MARKS, CPU_MARKS[1:]):
@@ -839,8 +865,8 @@ def main():
                            help="batch copies of post-ThinLTO objects in the experimental driver")
         phase.add_argument("--isolate-cgu", choices=("control", "one"),
                            help="give one changed function a private unit in a full partition")
-        phase.add_argument("--cgu-groups", choices=("record", "keep"),
-                           help="record the normal module grouping or try to keep the last one")
+        phase.add_argument("--cgu-groups", choices=GROUP_LAYOUTS,
+                           help="record, retain or adapt rustc's grouping of source modules")
         phase.add_argument("--incremental-link", action="store_true",
                            help="try MSVC development linking on Skyforge test targets")
         phase.add_argument("--host-opt-level", type=int, choices=range(4),

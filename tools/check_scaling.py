@@ -100,6 +100,22 @@ class Scaling(unittest.TestCase):
             with self.assertRaises(ValueError):
                 scaling.check_layouts(layouts, count, mode)
 
+    def test_named_layouts(self):
+        line = ("skyforge: measurements group_inputs=100 group_count=32 plan_reused=1 plan_bytes=2776\n"
+                "skyforge: measurements added_inputs=1 removed_inputs=0 focused_module=0")
+        sample = scaling.group_counters(line)
+        self.assertEqual(sample["added_inputs"], 1)
+        scaling.check_layouts([sample], 1, "adapt")
+        focused = {**sample, "added_inputs": 0, "focused_module": 1}
+        scaling.check_layouts([focused], 1, "focus")
+        for mode, bad in (("adapt", focused), ("keep", sample), ("adapt", {**sample, "plan_reused": 0}),
+                          ("focus", {**sample, "focused_module": 1}), ("adapt", {**sample, "removed_inputs": 16}),
+                          ("adapt", {**sample, "plan_bytes": 276}), ("adapt", {**sample, "removed_inputs": -1})):
+            with self.assertRaises(ValueError):
+                scaling.check_layouts([bad], 1, mode)
+        with self.assertRaises(ValueError):
+            scaling.group_counters(line.splitlines()[1])
+
     def test_experimental_compiler_options(self):
         args = SimpleNamespace(stage_objects="directory", incremental_link=False, prefetch_hir=False,
                                graph_writes=None, object_batch="overlap", isolate_cgu=None, cgu_groups=None,

@@ -604,6 +604,40 @@ python tools/scaling.py prime @fixture --batch 2 --modes cargo sccache session
 python tools/scaling.py run @fixture --modes cargo sccache session --edit-pattern extract --cgu-groups keep --cpu-profile --rounds 7 --first-edit 6960
 ```
 
+### Adding or removing a Rust module
+
+With the default **256** units, moving a function into its own module
+changes the initial unit count. The index-only plan cannot describe
+this. The `adapt` experiment also records each sorted 25-byte input name.
+It reconstructs and verifies every old output name before mapping the
+surviving modules to current indices. It drops removed members, fills
+vacated groups first and places additions in the smallest group. If the
+group count would fall, it takes a member from another multi-input group.
+It leaves a larger change (over 16 added and removed inputs total) to
+rustc. There is no lookup by an unchecked name from disk. The test crate's
+plan takes 12,836 bytes for 456 inputs and 12,863 for 457.
+
+In two diagnostic runs on three worktrees, each column below counts
+reused native objects out of 256 per worktree. Counts were identical
+for additions and removals. The 21 compiles per run each changed one
+function. The first three columns identify the function being edited.
+
+| Layout | Edit distance | Duration | URL | Median wall, s | CPU, s | Compiler CPU, s | Peak private, GiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [Ordinary](results/windows/tuning/module256-record.jsonl) | 41 | 43 | 51 | 18.81 | 139.52 | 132.39 | 3.33 |
+| [Adapt](results/windows/tuning/module256-adapt.jsonl) | 248 | 248 | 252 | 6.83 | 28.38 | 21.03 | 3.24 |
+
+The normal merger kept 187, 190 and 195 names respectively. The new
+mapping kept 255 each time. Each count of matching LLVM keys equaled
+the corresponding count of retained native objects. All six final
+executables passed 187 tests each. These diagnostic timings compare
+the same isolated compiler using the same scheduling. They include
+profiling overhead and exclude the opening command.
+
+Run `--count 3 --modes session --cpu-profile --diagnose --edit-pattern module --rounds 7`
+with `--cgu-groups record --first-edit 6980` and then
+`--cgu-groups adapt --first-edit 6990`. Leave the codegen count unset.
+
 ## Keeping Cargo warm
 
 The prepared Cargo now discards the default sparse registry's in-memory

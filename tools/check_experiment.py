@@ -10,7 +10,7 @@ import tempfile
 import benchmark
 from build_experiment import DEST, PATCHES
 from rustc import ROOT, STABLE
-from scaling import graph_counters, measurement, object_counters
+from scaling import check_layouts, graph_counters, group_counters, measurement, object_counters
 
 
 def claim_test(root):
@@ -499,8 +499,10 @@ def group_test(root):
     count = 92
 
     def compile(value, *, heavy=False, renamed=False, mode="keep", reused=False, fail=False,
-                helper=None):
-        names = [f"m{i}" for i in range(count)]
+                helper=None, extra=0, delta=(0, 0, 0), drop_first=False):
+        names = [f"m{i}" for i in range(count + extra)]
+        if drop_first:
+            names.pop(0)
         if renamed:
             names[0] = "changed"
         steps = 72 if heavy else 0
@@ -526,7 +528,7 @@ def group_test(root):
         if fail:
             code += 'const BROKEN: u32 = "rejected";'
         src.write_bytes(code.encode())
-        expected = value + sum(range(count)) + steps + callers * (5 if helper == "abi" else 3)
+        expected = value + sum(range(len(names))) + steps + callers * (5 if helper == "abi" else 3)
         env = dict(base, SKYFORGE_CGU_GROUPS=mode, VALUE=str(expected))
         cmd = ["rustc" if mode == "stock" else driver, src, "--test", "--edition=2021", "-O",
                "-C", "codegen-units=8", "-C", f"incremental={inc}", "--out-dir", root]
@@ -540,17 +542,20 @@ def group_test(root):
         subprocess.run([root / "groups.exe"], cwd=root, env=env, check=True, stdout=subprocess.PIPE)
         folder, = (p for p in inc.glob("*/s-*") if p.is_dir() and not p.name.endswith("-working"))
         objects = {p.name: hashlib.sha256(p.read_bytes()).digest() for p in folder.glob("*.o")}
-        path = folder / "skyforge-groups-v1.bin"
-        metrics = measurement(result.stderr, "group_inputs", "group_count", "plan_reused", "plan_bytes")
+        named = mode in ("adapt", "focus")
+        path = folder / ("skyforge-groups-v2.bin" if named else "skyforge-groups-v1.bin")
+        metrics = group_counters(result.stderr)
         if len(objects) != 8:
             raise RuntimeError("changed the requested partition size")
         if mode == "stock":
-            if metrics or path.exists():
+            if metrics or list(folder.glob("skyforge-groups-*.bin")):
                 raise RuntimeError("found grouping metadata on a stock build")
-        elif (not metrics or metrics["group_inputs"] < count or metrics["group_count"] != 8
-              or metrics["plan_reused"] != int(reused) or path.stat().st_size != metrics["plan_bytes"]
-              or metrics["plan_bytes"] != 12 + 2 * (metrics["group_inputs"] + 8)):
-            raise RuntimeError(f"unexpected grouping counters for value={value}: {metrics}")
+        else:
+            check_layouts([metrics], 1, mode)
+            if (not metrics or metrics["group_inputs"] < len(names) or metrics["group_count"] != 8
+                    or metrics["plan_reused"] != int(reused) or path.stat().st_size != metrics["plan_bytes"]
+                    or (named and tuple(metrics[k] for k in ("added_inputs", "removed_inputs", "focused_module")) != delta)):
+                raise RuntimeError(f"unexpected grouping counters for value={value}: {metrics}")
         return objects, path
 
     stock, _ = compile(1, mode="stock")
@@ -598,7 +603,40 @@ def group_test(root):
         objects, _ = compile(21, helper=helper, reused=True)
         if objects.keys() != stock.keys():
             raise RuntimeError("helper extraction disturbed a retained grouping")
-    compile(22, mode="stock")
+    simple, _ = compile(22, mode="adapt")
+    if simple.keys() != stock.keys():
+        raise RuntimeError("missing name map disturbed the ordinary partition")
+    inserted, _ = compile(23, mode="adapt", extra=1, reused=True, delta=(1, 0, 0))
+    if len(inserted.keys() & simple.keys()) != 7:
+        raise RuntimeError("one addition should only touch one group")
+    restored, _ = compile(24, mode="adapt", reused=True, delta=(0, 1, 0))
+    if restored.keys() != simple.keys():
+        raise RuntimeError("removing the extra module changed the remaining layout")
+    compile(25, mode="adapt", renamed=True, reused=True, delta=(1, 1, 0))
+    compile(26, mode="adapt", extra=4, reused=True, delta=(5, 1, 0))
+    compile(27, mode="adapt", extra=21)
+    _, path = compile(28, mode="adapt")
+    data = path.read_bytes()
+    for i, invalid in enumerate((data[:12] + data[37:62] + data[37:], data[:12] + b"!" + data[13:],
+                                 data[:12] + b"0" * 25 + data[37:], data[:-1], data + b"!")):
+        path.write_bytes(invalid)
+        _, path = compile(29 + i, mode="adapt")
+    focused, _ = compile(34, mode="focus", reused=True, delta=(0, 0, 1))
+    if len(focused.keys() & simple.keys()) != 6:
+        raise RuntimeError("focusing a module should change two groups")
+    for i, opts in enumerate((dict(heavy=True), dict(helper="inside"), dict())):
+        again, _ = compile(35 + i, mode="focus", reused=True, **opts)
+        if again.keys() != focused.keys():
+            raise RuntimeError("failed to retain a focused module")
+    for i, helper in enumerate(("across", "abi", None)):
+        cross, _ = compile(38 + i, mode="adapt", helper=helper, reused=True)
+        if cross.keys() != focused.keys():
+            raise RuntimeError("changed focus layout during cross-module calls")
+    reduced, _ = compile(41, mode="adapt", drop_first=True, reused=True, delta=(0, 1, 0))
+    if len(reduced.keys() & focused.keys()) != 6:
+        raise RuntimeError("removing the singleton should only change it and one donor group")
+    compile(42, mode="adapt", reused=True, delta=(1, 0, 0))
+    compile(43, mode="stock")
     print("Verified group retention across MIR changes, input changes, corrupt layouts and stock rustc")
 
 
