@@ -1,0 +1,421 @@
+# Where a warm build spends time
+
+These are short, exploratory measurements on the same Windows machine and
+[Cargo fixture](scaling.md) as the three-way comparison. Each setting uses
+three edited waves unless indicated. The comparisons below vary one or two
+choices inside Skyforge. They do not estimate a speedup against stock Cargo.
+The [raw measurements](results/windows/tuning) include the individual waves,
+settings and tool hashes. Timing and profiling runs are separate.
+
+## Why reusing nearly every object still takes seconds
+
+The [one-worktree trace](results/windows/tuning/profile-one.jsonl) ran two
+edits. The second finished in 4.46 s. The [self-profile events](results/windows/tuning/profile-events.json)
+include 289 proc-macro calls taking 241 ms, 26,376 calls to lower code to
+HIR and about 300 ms dropping AST nodes. Rustc still has to expand the crate
+and resolve names. A macro can read files or its environment, even when its
+input tokens look identical.
+
+Rustc also recorded 4,630 ms of intervals copying 254 work products out of
+the previous cache. Those intervals overlap across backend threads. Their
+sum exceeds the wall time of the whole build. They include filesystem waits
+and cannot be treated as CPU time saved by object reuse.
+
+The pinned compiler [materializes work products](https://github.com/rust-lang/rust/blob/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/compiler/rustc_codegen_ssa/src/back/write.rs)
+under temporary output names and publishes a separate incremental directory.
+Rustc removes temporary objects after linking. Passing it paths into a
+completed cache could destroy the next build's inputs. Skyforge leaves this
+lifecycle to rustc.
+
+On this test target one completed incremental directory contained a 101 MiB
+dependency graph, a 35 MiB query cache, 13 MiB of pre-LTO bitcode and 10 MiB
+of objects. The graph is encoded during compilation. The
+[save-hook experiment](scaling.md#does-writing-fewer-queries-help) still
+wrote that graph.
+
+### CPU inside the compiler
+
+The [driver](../driver/src/cpu.rs) recorded cumulative process CPU at
+seven boundaries. Each cell is a median over two edited waves, in CPU
+seconds summed across the compilers. These diagnostic runs use a prototype
+that allows up to five compilations to overlap with up to five links.
+
+| Worktrees | Through expansion | Analysis | Submit | Until join | Until link | Link and finish | Total |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [3](results/windows/tuning/pipe-probe3.jsonl) | 4.89 | 3.91 | 1.27 | 3.30 | 0.32 | 0.39 | 14.09 |
+| [10](results/windows/tuning/pipe-probe10.jsonl) | 24.75 | 18.99 | 5.71 | 17.41 | 1.63 | 2.77 | 71.26 |
+
+The first two intervals accounted for about 61% of the ten-worktree
+compiler CPU. Some backend work overlaps the main thread. The last
+interval excludes the external linker process. All 26 changed compilations
+preserved the file identities of 254 out of 256 objects.
+
+Could a persistent reader skip much of this? In a
+[separate trace](results/windows/tuning/batch-probe3.jsonl) the median
+compiler made 668 source existence checks in 25 ms, 223 source and binary
+reads in 31 ms and 770 metadata loader calls in 41 ms. Median time through
+expansion was 1,632 ms. The loader measurements cover calls throughout
+compilation. They omit deferred page faults and decoding. Caching open
+files alone has little prospect of eliminating most of the frontend work.
+
+### Can the compiler avoid rewriting unchanged graph bytes?
+
+After seven edited waves, a [block comparison](results/windows/tuning/state-compare.jsonl)
+on the first three worktrees compared SHA-256 hashes of 4 KiB blocks at
+the same offsets in the finalized files. Each entry below is the median
+fraction of matching blocks. The sibling comparison uses the next of
+the three checkouts in a ring at the final edit.
+
+| File | Same worktree before and after | Different worktrees |
+| --- | ---: | ---: |
+| Dependency graph | 99.93% | 58.99% |
+| Query cache | 51.72% | 72.73% |
+| Work product index | 100% | 100% |
+
+This measures similarity of the encodings. Rustc must still validate
+inputs, execute queries and serialize a new graph. The high local match
+rate motivated a [modified compiler](../tools/build_experiment.py). When
+rustc takes its exclusive lock to collect an old finalized directory, the
+experiment can retain one graph as scratch space. It never edits a live
+session. The [writer](../patches/rustc/graph.rs) claims the file inside
+rustc's new working directory, rejects open, redirected or multiply
+linked files, then compares the new encoder stream with the old file in
+chunks up to 64 KiB. It checks for errors before publication. This uses
+one extra file per incremental unit and one 64 KiB buffer per active
+compiler in compare mode. It needs no resident service.
+
+In the [verification run](results/windows/tuning/graph-verify3.jsonl)
+all nine graphs matched a second copy of the unmodified encoder stream
+byte for byte. Of 957,112,236 encoded bytes, the writer issued 7,016,277
+to the nine graph files. This excludes the reference files, the query
+cache and all other writes. All nine compilers retained 254 of 256
+objects by identity.
+
+| Worktrees | Writer | Median wall, s | Median CPU, s | Job reads, MiB | Wall total, s |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 3 | [Control](results/windows/tuning/graph-control3.jsonl) | 5.30 | 18.42 | 680 | 21.11 |
+| 3 | [Compare](results/windows/tuning/graph-compare3.jsonl) | 5.23 | 18.26 | 984 | 21.05 |
+| 10 | [Control](results/windows/tuning/graph-control10.jsonl) | 13.25 | 109.58 | 1,396 | 52.36 |
+| 10 | [Compare](results/windows/tuning/graph-compare10.jsonl) | 13.19 | 105.49 | 2,410 | 55.28 |
+
+Each row uses four edits and a compact link. The control and candidate
+used the same experimental compiler. Median host writes at ten
+worktrees fell from 1,679 to 589 MiB. This includes unrelated processes
+and delayed writes. Job transfer counts include the encoder's full
+stream to the Windows null device. Neither counter isolates physical
+graph writes. The extra GiB of reads bought no clear latency win. Total
+CPU at ten fell from 435.08 to 425.67 s, but wall time rose 5.6%.
+The shipping compiler keeps rustc's stock graph writer.
+
+### Keeping a concurrent reader alive
+
+The [1.85 compiler](https://github.com/rust-lang/rust/blob/1.85.0/compiler/rustc_incremental/src/persist/fs.rs)
+copied or linked files into a new session at the start of a build.
+The [1.100.1 implementation](https://github.com/rust-lang/rust/blob/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/compiler/rustc_incremental/src/persist/fs.rs)
+retains a shared reader lock on the previous directory. The
+[loader](https://github.com/rust-lang/rust/blob/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/compiler/rustc_incremental/src/persist/load.rs)
+can invalidate that directory on an options mismatch while a different
+compiler still needs its files.
+
+We deliberately pointed two incompatible compilers at the same writable
+incremental directory with distinct output directories. Six of twelve
+stock compiles failed to copy cached pre-LTO bitcode. The original
+experimental compiler saw the same failure. Skyforge's normal worktree
+lineages and all performance comparisons here use **private writable
+directories**.
+
+The experimental build now releases its reader lock before attempting
+invalidation, then requires a nonblocking exclusive lock before deleting
+anything. If it cannot acquire the lock, it discards its own reference
+and leaves cleanup to rustc. All twelve concurrent builds then succeeded.
+The [regression test](../tools/check_experiment.py) also holds a shared
+lock for the entire lifetime of an incompatible compile and checks every
+file in the old session. Neither the installed compiler nor the regular
+Skyforge driver is patched.
+
+After this fix [six more edited graphs](results/windows/tuning/graph-safe-verify3.jsonl)
+matched the reference stream. The three-worktree repeat took 5.37 s
+with [comparison](results/windows/tuning/graph-safe-compare3.jsonl)
+and 5.36 s with the [control](results/windows/tuning/graph-safe-control3.jsonl).
+
+### Rebuild the compiler experiment
+
+To repeat the experiment on trusted, private x64 Windows MSVC targets,
+follow the [setup and priming instructions](scaling.md#reproduce).
+Use Python 3.11 or newer. The builder copies three crates from the
+exact pinned `rustc-dev` sources, builds only the experiment with private
+compiler APIs and puts the result in `target/experiment/release`.
+It leaves the installed compiler and normal Skyforge binaries untouched.
+
+```powershell
+python tools/build_experiment.py
+python tools/check_experiment.py
+python tools/scaling.py run --root target/sf-scale --count 3 --modes session --rounds 3 --first-edit 6300 --cpu-profile --graph-writes verify --diagnose
+python tools/scaling.py run --root target/sf-scale --count 3 --modes session --rounds 4 --first-edit 6310 --cpu-profile --graph-writes control
+python tools/scaling.py run --root target/sf-scale --count 3 --modes session --rounds 4 --first-edit 6320 --cpu-profile --graph-writes compare
+python tools/scaling.py run --root target/sf-scale --count 10 --modes session --rounds 4 --first-edit 6330 --cpu-profile --graph-writes compare --timeline
+python tools/scaling.py run --root target/sf-scale --count 10 --modes session --rounds 4 --first-edit 6340 --cpu-profile --graph-writes control --timeline
+```
+
+## Backend threads and linker slots
+
+Medians for three concurrent, instrumented worktrees follow. All 45 edited
+compiler invocations reused 254 of 256 objects by file identity.
+
+| Setting | Link slots | Wall, s | Job CPU, s | rustc CPU, s |
+| --- | ---: | ---: | ---: | ---: |
+| [Original defaults](results/windows/tuning/tune-base3.jsonl) | 2 | 6.31 | 22.81 | 15.62 |
+| [Extra link slot](results/windows/tuning/tune-wide3.jsonl) | 3 | 6.00 | 22.80 | 15.30 |
+| [Two frontend threads](results/windows/tuning/tune-front2.jsonl) | 3 | 5.83 | 23.45 | 15.91 |
+| [Two backend threads](results/windows/tuning/tune-back2.jsonl) | 3 | 5.54 | 21.73 | 14.20 |
+| [One backend thread](results/windows/tuning/tune-back1.jsonl) | 3 | 5.76 | 21.36 | 13.88 |
+
+At five worktrees without pass tracing, moving from
+[two](results/windows/tuning/tune-base5.jsonl) to
+[five](results/windows/tuning/tune-wide5.jsonl) link slots cut the median
+from 8.68 to 7.49 s. [Capping the backend at two](results/windows/tuning/tune-back5.jsonl)
+brought it to 7.19 s. This cost 41.33 CPU seconds versus 40.03 with the
+original settings. Doubling frontend concurrency as well moved the median
+to 7.13 s, too small a difference to draw a conclusion.
+
+### Does more frontend parallelism help?
+
+After the scheduler and memory changes, a second three-worktree test
+varied only `--frontend-jobs`. The control ran at both ends of the sweep.
+Only the opening control has four edits. All others have three.
+
+| Frontend jobs per compiler | Wall, s | Job CPU, s | Compiler CPU, s | Peak private, GiB |
+| --- | ---: | ---: | ---: | ---: |
+| [Default, opening](results/windows/tuning/front-base3.jsonl) | 5.52 | 18.91 | 14.08 | 3.17 |
+| [2](results/windows/tuning/front-dual3.jsonl) | 5.36 | 19.27 | 14.27 | 3.26 |
+| [4](results/windows/tuning/front-four3.jsonl) | 5.21 | 18.61 | 14.34 | 3.29 |
+| [8](results/windows/tuning/front-eight3.jsonl) | 5.23 | 19.14 | 14.66 | 3.29 |
+| [Default, closing](results/windows/tuning/front-control3.jsonl) | 5.28 | 18.39 | 13.66 | 3.19 |
+
+Four threads finished only 70 ms ahead of the second control while using
+more CPU and memory. The default leaves the frontend setting with rustc.
+
+## Keeping Cargo warm
+
+The prepared Cargo now discards the default sparse registry's in-memory
+records for other versions after successful offline graph capture. It still
+checks content hashes, missing paths and target discovery and runs Cargo's
+freshness checks. On warm units it avoids redundant directory creation and
+skips constructing an unused artifact list if no link or JSON output is
+required. With at most one dirty unit, the queue can run on Cargo's implicit
+first token. The compiler still inherits the jobserver.
+
+| Worktrees | Before | After | Retained private MiB before / after |
+| ---: | ---: | ---: | ---: |
+| 3 | [5.44 s](results/windows/tuning/queue-before3.jsonl) | [5.42 s](results/windows/tuning/queue-after3.jsonl) | 249 / 144 |
+| 5 | [7.95 s](results/windows/tuning/queue-before5.jsonl) | [7.93 s](results/windows/tuning/queue-after5.jsonl) | 410 / 241 |
+
+The main gain was memory. The five-way after series also included a 22.92 s
+wave. There is no convincing wall-time change from this comparison alone.
+
+## Windows allocator
+
+The experiment used copies of the prepared executables with and without a
+[segment heap manifest](https://learn.microsoft.com/en-us/windows/win32/sbscs/application-manifests#heaptype).
+Only the Skyforge driver and the prepared Cargo process opt in. The user's
+test programs, system Cargo and machine settings are unchanged.
+
+| Worktrees | Heap selection | Wall, s | Job CPU, s | Peak private, GiB | Retained, MiB |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 3 | [Control](results/windows/tuning/heap-control3.jsonl) | 5.49 | 19.02 | 3.32 | 145 |
+| 3 | [Driver](results/windows/tuning/heap-rustc3.jsonl) | 5.32 | 18.73 | 3.23 | 146 |
+| 3 | [Both](results/windows/tuning/heap-both3.jsonl) | 5.45 | 18.38 | 3.20 | 136 |
+| 10 | [Control](results/windows/tuning/ten-heap-control.jsonl) | 14.99 | 88.77 | 5.75 | 476 |
+| 10 | [Driver](results/windows/tuning/ten-heap-rustc.jsonl) | 14.63 | 85.12 | 5.63 | 476 |
+| 10 | [Both](results/windows/tuning/ten-heap-both.jsonl) | 14.68 | 89.06 | 5.49 | 427 |
+
+The ten-worktree trial limited simultaneous compilers to five. Both widths
+showed a modest drop in peak memory. CPU and elapsed time varied, including
+an individual 22.99 s edit with the driver-only change.
+
+## Linker choice
+
+These pairs use the same split test runtime, two backend jobs, five link slots
+and warmed targets. Each checks the actual binaries after timing.
+
+| Worktrees | Linker | Wall, s | Job CPU, s | rustc CPU, s | Linker CPU, s |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 5 | [MSVC](results/windows/tuning/tune-link5-final.jsonl) | 7.52 | 42.58 | 30.81 | 7.70 |
+| 5 | [rust-lld, one thread](results/windows/tuning/tune-lld5.jsonl) | 6.99 | 39.22 | 33.81 | 3.31 |
+| 10 | [MSVC](results/windows/tuning/ten-wide.jsonl) | 13.09 | 109.89 | 82.42 | 19.39 |
+| 10 | [rust-lld, one thread](results/windows/tuning/ten-lld.jsonl) | 13.60 | 107.52 | 90.33 | 7.86 |
+
+The reduction in linker CPU did not translate into a consistent wall-time
+win. Linker choice remains explicit. Each column is a separate median.
+
+### Incremental MSVC links
+
+The development setting `SKYFORGE_MSVC_INCREMENTAL=force` keeps stable
+names for input objects and asks LINK for an incremental update. It also
+disables dead-code removal and identical-code folding. The test image grew
+from 9.85 MiB to 29.15 MiB, with a further 52 MiB or more for the private
+linker database. The benchmark ends before launching the test program.
+It cannot measure the cost of loading the larger executable during testing.
+The default keeps the compact link.
+
+At three worktrees, [compact links](results/windows/tuning/new-compact3.jsonl)
+read 201 MiB per linker and used 3.39 CPU seconds per wave.
+[Incremental links](results/windows/tuning/new-ilk3.jsonl) read 13 MiB per
+linker and used 1.05 CPU seconds. Median wall time went from 5.37 to
+5.09 s. Read counts are logical transfers. In a
+[separate diagnostic run](results/windows/tuning/new-ilk-probe3.jsonl)
+LINK reported incremental updates in all six cases. The diagnostic adds
+a tracked lint to surface LINK's messages, so the first command on entry
+can recompile the entire crate.
+
+The Windows driver now moves the compiler's temporary name to a vacant
+name in the same directory. This saves one filesystem operation per
+object. A collision, uncertain timestamp or failed move keeps rustc's
+unique name. Other links to the file in the incremental directories
+remain untouched. See the [driver notes](driver.md#function-level-reuse-and-incremental-linking).
+
+| Worktrees | Name preparation | Wall, s | Job CPU, s | Link CPU, s | Peak private, GiB |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 3 | [Link and remove](results/windows/tuning/new-ilk3.jsonl) | 5.09 | 16.77 | 1.05 | 3.21 |
+| 3 | [Move](results/windows/tuning/move-ilk3.jsonl) | 4.75 | 16.34 | 1.38 | 3.22 |
+| 10 | [Link and remove](results/windows/tuning/new-ilk10.jsonl) | 10.93 | 93.00 | 4.89 | 10.50 |
+| 10 | [Move](results/windows/tuning/move-ilk10.jsonl) | 11.51 | 89.53 | 4.81 | 10.47 |
+| 10 | [Move, ten link slots](results/windows/tuning/move-all10.jsonl) | 11.03 | 93.39 | 6.14 | 10.55 |
+
+The change reduced measured CPU in both five-link-slot comparisons.
+Wall times went in opposite directions. In the
+[new trace](results/windows/tuning/move-probe3.jsonl), all six updates
+kept the identities of 254 out of 256 objects. Preparing the 256 object
+names, symbols and runtime import still took about 180 ms per compiler.
+
+### Trading concurrency for CPU and memory
+
+In [five alternating rounds](results/windows/tuning/move-limit10.jsonl)
+all ten worktrees started together. Only Skyforge limited simultaneous
+compilations to five. It also used the experimental incremental link.
+The values below are medians, except for the two totals.
+
+| Mode | Wall, s | Job CPU, s | rustc CPU, s | Link CPU, s | Peak private, GiB | Wall total, s | CPU total, s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Cargo | 14.86 | 113.00 | 80.25 | 19.95 | 11.18 | 74.29 | 566.80 |
+| Skyforge | 12.87 | 76.44 | 64.77 | 4.88 | 5.55 | 74.59 | 376.38 |
+
+The limited run used 34% less total CPU and about half as much peak
+private memory. Skyforge was faster in four rounds. Its 23.16 s second
+wave erased the overall wall-time advantage. This is a useful option
+when resource contention matters. Use `--modes cargo session --jobs 5
+--incremental-link --timeline --cpu-profile` on the ten-worktree
+`scaling.py run` command to try it.
+
+With [compact links and the same five compiler slots](results/windows/tuning/eco-compact10.jsonl),
+the ten-worktree session used 443.03 CPU seconds across five edits versus
+565.80 for unrestricted Cargo. Median peak private memory fell from 11.15
+to 5.53 GiB. Compiler CPU per wave fell from 80.66 to 65.66 s and linker
+CPU from 21.17 to 15.88 s. Median wall time increased from 14.70 to
+15.16 s. Total wall time increased from 74.26 to 79.60 s.
+
+## Separating compilation and linking limits
+
+With ten worktrees, allowing the next compiler to start as soon as an
+earlier one reached the linker gave [15.01 s and 99.44 CPU seconds](results/windows/tuning/pipe-limit5.jsonl)
+at five compiler and five linker slots. Keeping the compiler slot until
+the end of the link gave [14.68 s and 89.06 CPU seconds](results/windows/tuning/ten-heap-both.jsonl).
+The prototype also tried [six compilers](results/windows/tuning/pipe-limit6.jsonl)
+and [seven compilers](results/windows/tuning/pipe-limit7.jsonl). Median
+elapsed times were 14.59 and 14.67 s. Skyforge keeps the simpler scheduler.
+
+With all ten compilers admitted, [five linker slots](results/windows/tuning/pipe-wide10.jsonl)
+took 13.02 s. [Ten slots](results/windows/tuning/pipe-all10.jsonl) took
+12.90 s, with individual waves from 11.04 to 28.30 s. The prepared Windows
+session now starts a broker with up to five link slots, subject to machine
+size and explicit overrides.
+
+## Sharing simultaneous registry checks
+
+Only sessions validating identical registry inputs at the same time can
+join a check. Every session still validates its private inputs. The table
+compares independent checks with shared checks on the same targets. Reads
+are logical transfer counts for the whole job, including reads unrelated
+to validation.
+
+| Worktrees | Check | Edit, s | Cargo CPU, s | Read, MiB | Unchanged, s | Unchanged job CPU, s |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 3 | [Independent](results/windows/tuning/batch-local3.jsonl) | 5.27 | 1.20 | 734 | 0.46 | 1.27 |
+| 3 | [Shared](results/windows/tuning/batch-share3.jsonl) | 5.33 | 1.08 | 670 | 0.39 | 0.94 |
+| 5 | [Independent](results/windows/tuning/batch-local5.jsonl) | 7.18 | 2.30 | 826 | 0.80 | 3.56 |
+| 5 | [Shared](results/windows/tuning/batch-share5.jsonl) | 6.87 | 1.67 | 697 | 0.69 | 2.72 |
+| 10 | [Independent](results/windows/tuning/batch-local10.jsonl) | 12.54 | 7.33 | 1,651 | 1.60 | 10.52 |
+| 10 | [Shared](results/windows/tuning/batch-share10.jsonl) | 13.53 | 5.34 | 1,362 | 1.29 | 7.50 |
+
+At ten worktrees, 23 of 30 edited requests joined a peer. Three led a
+check and four checked locally. This reduced Cargo CPU and reads at
+every width. Edited wall times worsened at three and ten. One ten-way
+shared wave took 29.85 s. The default enables this for large input sets
+on Windows x64 MSVC. Set `SKYFORGE_BATCH_VALIDATION=0` to opt out.
+
+At ten worktrees, [limiting all concurrent compilers to five](results/windows/tuning/batch-economy10.jsonl)
+reduced median peak private memory from 10.52 to 5.50 GiB and job CPU
+from 105.72 to 86.28 s. Median wall time rose from 13.53 to 14.82 s.
+Use `SKYFORGE_JOBS=5` when that tradeoff is appropriate.
+
+## Registry code generation on a new copy
+
+This separate experiment used one new Cargo copy at a time. It asked if
+the [registry codegen path](driver.md#experimental-registry-codegen)
+could help even on dependencies that load procedural macros. Each arm
+started with empty compiler stores, built a seed, built a second copy
+and edited that second copy. Both used the standard registry cache.
+All eight commands produced executables that passed 187 tests outside
+timing. Each value is one observation.
+
+| Wave | Setting | Wall, s | CPU, s | rustc CPU, s | C/C++ CPU, s | Peak private, GiB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Cold | [Default](results/windows/tuning/cargo-cpu-control-no-run.jsonl) | 105.29 | 1,389.41 | 939.20 | 403.58 | 2.86 |
+| Cold | [Registry CGUs](results/windows/tuning/cargo-cpu-cgu.jsonl) | 109.97 | 1,440.69 | 982.27 | 407.14 | 2.80 |
+| New copy | Default | 90.31 | 1,211.30 | 758.75 | 410.17 | 2.94 |
+| New copy | Registry CGUs | 89.59 | 1,185.33 | 722.64 | 413.86 | 2.93 |
+| Warm edit | Default | 4.43 | 5.17 | 4.17 | 0 | 1.10 |
+| Warm edit | Registry CGUs | 4.48 | 5.30 | 4.25 | 0 | 1.08 |
+
+Both new copies reused 176 verified registry libraries. With the
+experiment enabled, 47 of 69 eligible compiler invocations also found
+verified incremental directories. The trace recorded 592 reused objects
+by identity. The extra cost of the initial build exceeded the CPU
+reduction on the next copy. The warm edit never requested a registry
+compile. The switch stays off.
+
+Use the same toolchain and Python environment as the
+[main comparison](scaling.md#reproduce). Repeat this command with
+`--registry-cgu` appended for the second arm.
+
+```powershell
+python tools/compare.py cargo --profile incremental --agents 1 --cold 1 --rounds 1 --modes session --no-run --cpu-profile --scratch-dir $HOME
+```
+
+## Long pauses
+
+A [ten-worktree trace](results/windows/tuning/ten-resources.jsonl) took
+15.30 s on the first edit and 27.60 s on the second. The slower wave used
+132.89 CPU seconds versus 140.98 on the faster wave. About 8 to 19 seconds
+into the slower wave, progress across the build processes almost stopped.
+Most logical CPUs were idle. Host write throughput rose when the build
+resumed. This is consistent with an I/O stall. The counters cannot establish
+which request or process caused it. The system drive was nearly full during
+these trials. No security or operating system settings were changed.
+
+After recovering 9.57 GiB from finished release targets, a
+[four-round repeat](results/windows/tuning/post-cleanup10.jsonl) with
+timelines showed the same effect. Median wall time was 15.08 s for Cargo
+and 12.91 s for Skyforge. Total wall time was 62.12 and 62.86 s, and
+total CPU time was 468.27 and 430.67 s respectively. The slowest session
+wave took 24.49 s. Even that wave had at least 8.9 GiB of available RAM
+at the sampled points. The build processes used almost no CPU from
+roughly 11 to 22 seconds into the wave. This is a machine-wide
+observation on one host. Freeing some space did not eliminate the pauses.
+
+Where available, `host_reads` and `host_writes` count operations across
+the whole host. The two `host_*_time_raw` fields retain psutil's counter
+units. [Windows psutil 7.1.3](https://github.com/giampaolo/psutil/blob/release-7.1.3/psutil/arch/windows/disk.c#L171-L172)
+divides the system times by 10,000,000. The fields were relabeled in
+the five-slot trial to avoid interpreting these values as milliseconds.
+They are separate from the Job CPU and wall clocks.

@@ -1,5 +1,22 @@
 # Skyforge performance log
 
+## Concurrent warm builds through linking, 2026-12-14
+
+In the [three-way comparison](scaling.md#updated-measurements), each
+worktree changed a different value in the Cargo library and built its
+release test executable with `--no-run`. Skyforge sessions improved median
+edited wall time by 16–18% across 3, 5 and 10 worktrees. Peak private
+memory fell 6–7%. The ten-way median hides two slow waves. All six waves
+together took 99.19 s with Skyforge, 96.13 s with Cargo and 94.87 s with
+sccache. The [tuning log](tuning.md) includes unsuccessful experiments,
+compiler CPU breakdowns and a lower-memory option.
+
+With [experimental MSVC incremental links](scaling.md#experimental-incremental-links)
+the session finished all 18 matched edit waves ahead of both controls.
+Median speedups over unrestricted Cargo were 1.43×, 1.51× and 1.67×.
+The threefold increase in test image size and different linker
+optimizations keep this a development option.
+
 ## Upstream Cargo and sccache on Windows, 2026-12-14
 
 In the [large project comparison](comparison.md), three fresh release

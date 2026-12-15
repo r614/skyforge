@@ -86,7 +86,7 @@ Run inside a listed root. Use absolute, non-overlapping UTF-8 paths without equa
 | Variable | Default | What it controls |
 | --- | --- | --- |
 | `SKYFORGE_JOBS` | Half the logical CPUs, rounded up | Total active compiler wrappers |
-| `SKYFORGE_LINK_JOBS` | 2, capped at the total | Concurrent jobs building executable or test binaries |
+| `SKYFORGE_LINK_JOBS` | 2, or 2–5 for a [prepared Windows session](docs/driver.md#execution), capped at the total | Concurrent jobs building executable or test binaries |
 | `SKYFORGE_IDLE_SECS` | 10 | Time before idle shutdown |
 | `SKYFORGE_PORT` | 39627 | Loopback scheduling group |
 
@@ -137,4 +137,19 @@ python tools/benchmark.py --quick
 
 The Python runner pins the compiler and public projects, records raw measurements and checks each edited program. See the [reproduction guide](docs/oss.md) and [benchmark report](docs/benchmarks.md) for cold starts, warm edits, CPU measurements and regressions.
 
-The [concurrent warm build benchmark](docs/scaling.md) compares Cargo, sccache and Skyforge on Cargo's own codebase with 3, 5 and 10 Git worktrees. It times `cargo test --release --no-run` through linking, then runs the generated tests separately.
+### Concurrent warm builds
+
+The [worktree benchmark](docs/scaling.md) runs Cargo, sccache and Skyforge
+on Cargo's own codebase at 3, 5 and 10 simultaneous worktrees. It times
+`cargo test --release --no-run` through linking and checks the resulting
+test programs separately.
+
+* On the Windows test machine, sessions cut median wall time by 16–18%
+  and peak private memory by 6–7%. Two long stalls made the ten-worktree
+  total slower than Cargo.
+* [Experimental incremental links](docs/scaling.md#experimental-incremental-links)
+  reached 1.67× at ten worktrees. The development setting changes linker
+  optimizations and roughly triples the test image size.
+
+After [setting up the benchmark](docs/scaling.md#reproduce), run
+`python tools/bench_warm.py cargo --root target/sf-scale`.

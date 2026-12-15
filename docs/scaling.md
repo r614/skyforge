@@ -8,6 +8,149 @@ cargo test --release --offline --locked -p cargo --lib --no-run
 
 The command selects Cargo's library test target. Each worktree has a private, fully warmed target directory for each of three modes. Plain Cargo and Cargo with sccache use the toolchain's normal job limits. Skyforge uses `skyforge session test` with the same flags. All three set `CARGO_BUILD_INCREMENTAL=true`. This enables incremental release builds and avoids sccache rejecting `CARGO_INCREMENTAL=1`. The project configuration, including its checkout-specific environment variable, is unchanged.
 
+## Updated measurements
+
+On Windows 11 with an i9-12900K, 24 logical CPUs and 32 GB RAM, the
+prepared session finished a typical edited wave **16–18% sooner** than
+unrestricted Cargo. **Two long stalls erased the gain at ten worktrees**
+when summing all six waves. The warm-edit target of 10× remains far away.
+
+All three modes used Rust 1.100.1. This run used the same Skyforge
+executables across all widths. It includes the [scheduler, memory and
+validation changes](tuning.md). The table gives medians over six edited
+waves. Each CPU column uses seconds summed across the worktrees.
+The peak is sampled private memory. The unchanged column times an
+additional no-edit wave after each edit. Ratios compare edited wall time
+with plain Cargo at the same width.
+
+| Worktrees | Mode | Wall, s | CPU, s | rustc CPU, s | Cargo CPU, s | Link CPU, s | Peak, GiB | Unchanged, s | Speedup |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [3](results/windows/warm-3.jsonl) | Cargo | 6.44 | 20.29 | 14.21 | 2.23 | 3.50 | 3.40 | 1.29 | 1.00× |
+| | sccache | 6.49 | 20.82 | 14.84 | 2.07 | 3.40 | 3.40 | 1.33 | 0.99× |
+| | Skyforge | 5.38 | 18.53 | 13.85 | 1.01 | 3.39 | 3.20 | 0.40 | 1.20× |
+| [5](results/windows/warm-5.jsonl) | Cargo | 8.92 | 42.91 | 30.70 | 3.94 | 7.57 | 5.65 | 1.98 | 1.00× |
+| | sccache | 9.05 | 42.93 | 30.90 | 3.84 | 7.67 | 5.65 | 1.99 | 0.99× |
+| | Skyforge | 7.33 | 40.98 | 31.01 | 2.00 | 7.77 | 5.26 | 0.58 | 1.22× |
+| [10](results/windows/warm-10.jsonl) | Cargo | 15.77 | 112.89 | 79.54 | 10.26 | 20.92 | 11.04 | 3.84 | 1.00× |
+| | sccache | 15.78 | 113.24 | 79.54 | 10.07 | 21.61 | 11.09 | 3.88 | 1.00× |
+| | Skyforge | 13.20 | 108.40 | 80.91 | 5.61 | 20.21 | 10.34 | 1.34 | 1.19× |
+
+All 324 timed edits invoked rustc exactly once per worktree. All 108
+sccache edit requests were uncacheable. Skyforge retained the validated
+406-unit graph on every repeat. In 90 of the 108 edited session requests,
+a simultaneous peer checked the common registry inputs. The local inputs
+and Cargo freshness checks still ran in every worktree. Every edit passed
+the value check. All 54 final executables passed the same 186 upstream
+tests and one added check outside timing.
+
+### Variability and memory between requests
+
+The first column of timings covers one edited wave on already primed
+targets, including session startup. Percentiles pool individual worktree
+commands across the next six edited waves. Wall totals sum those six wave
+durations. Peak working set and retained private memory are medians across
+those waves. Retained memory is measured before idle shutdown.
+
+| Worktrees | Mode | First, s | p50, s | p95, s | p99, s | Wall total, s | Peak working set, GiB | Retained, MiB |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 3 | Cargo | 6.99 | 6.41 | 6.77 | 6.77 | 38.81 | 2.51 | 0 |
+| | sccache | 7.43 | 6.45 | 6.66 | 6.66 | 39.11 | 2.56 | 7 |
+| | Skyforge | 6.92 | 5.32 | 5.54 | 5.54 | 32.39 | 2.34 | 136 |
+| 5 | Cargo | 16.68 | 8.91 | 9.07 | 9.08 | 53.62 | 4.17 | 0 |
+| | sccache | 13.13 | 8.99 | 9.47 | 9.53 | 54.67 | 4.23 | 7 |
+| | Skyforge | 9.74 | 7.22 | 7.74 | 7.74 | 44.27 | 3.85 | 224 |
+| 10 | Cargo | 24.43 | 15.05 | 16.92 | 17.83 | 96.13 | 8.02 | 0 |
+| | sccache | 23.64 | 15.15 | 16.27 | 16.69 | 94.87 | 8.19 | 7 |
+| | Skyforge | 17.93 | 12.25 | 24.49 | 24.53 | 99.19 | 7.38 | 428 |
+
+Skyforge won all six matched rounds at three and five worktrees, and
+four of six at ten. The slower ten-way Skyforge waves took 24.53 and
+23.60 s. The host recorded over 330 idle CPU seconds in each. Even
+including those waits, the six ten-worktree waves used 647.22 CPU seconds
+in total, versus 678.81 for Cargo and 682.69 with sccache. Rustc alone
+used 486.95 seconds with Skyforge and 475.81 with Cargo.
+
+### Where the gain came from
+
+At five worktrees the median first compiler start moved from 2.08 s
+after dispatch to 0.43 s. From the first compiler start to the first
+linker start took 5.32 s in Cargo and 5.33 s in Skyforge. At ten, the
+first compiler start moved from 4.18 s to 0.63 s. From the first link
+start through the last link exit took 2.96 s in Cargo and 4.58 s in
+Skyforge. These intervals can overlap other work.
+
+At three worktrees, a 10× result would allow only 0.64 s from dispatch
+until the last executable is ready. The [compiler trace](tuning.md#cpu-inside-the-compiler)
+already spent 1.63 s per compiler through expansion. Even removing the
+entire Cargo startup and external link would leave too much work at the
+current compiler speeds.
+
+The [storage scan](results/windows/warm-storage.jsonl) after these runs
+found 9.46 GiB of unique target files for Cargo, 9.46 GiB for sccache
+and 9.45 GiB for Skyforge. The separate sccache and Skyforge caches
+held another 1.65 and 0.71 GiB respectively. This setup keeps the
+workspace's artifacts private. Reusing the prepared graph did little
+to reduce target storage. The caches also include priming and earlier
+experiments on these targets.
+
+## Experimental incremental links
+
+This second comparison ran both controls again. Only the Skyforge arm
+requested an incremental MSVC link with `--incremental-link`. This is a
+development setting. It disables dead-code removal and identical-code
+folding. The test image grew from 9.85 to 29.15 MiB. Each worktree also
+kept a private 52–59 MiB link database. These timings exclude launching
+the larger image. Keep the default link for production validation.
+
+| Worktrees | Mode | Wall, s | CPU, s | rustc CPU, s | Cargo CPU, s | Link CPU, s | Peak, GiB | Unchanged, s | Speedup |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [3](results/windows/ilk-3.jsonl) | Cargo | 6.82 | 20.38 | 14.33 | 2.26 | 3.45 | 3.30 | 1.36 | 1.00× |
+| | sccache | 6.80 | 20.08 | 14.16 | 2.14 | 3.39 | 3.35 | 1.34 | 1.00× |
+| | Skyforge | 4.77 | 16.30 | 13.96 | 1.04 | 1.05 | 3.23 | 0.44 | 1.43× |
+| [5](results/windows/ilk-5.jsonl) | Cargo | 9.69 | 44.06 | 31.02 | 4.12 | 7.80 | 5.55 | 2.06 | 1.00× |
+| | sccache | 9.58 | 43.70 | 31.05 | 3.99 | 7.51 | 5.57 | 2.09 | 1.01× |
+| | Skyforge | 6.41 | 36.48 | 31.41 | 2.02 | 2.74 | 5.33 | 0.59 | 1.51× |
+| [10](results/windows/ilk-10.jsonl) | Cargo | 17.07 | 112.91 | 78.62 | 10.56 | 20.75 | 10.94 | 3.88 | 1.00× |
+| | sccache | 15.85 | 113.19 | 79.56 | 10.17 | 20.66 | 11.04 | 3.84 | 1.08× |
+| | Skyforge | 10.22 | 90.79 | 79.27 | 5.77 | 4.87 | 10.46 | 0.99 | 1.67× |
+
+Skyforge finished first in all 18 matched edited waves. All 324 edits
+passed the value check and all 54 final binaries passed 187 tests each.
+All 108 edited sccache requests were uncacheable. The first command,
+including opening the session on already warm targets, showed no
+consistent advantage.
+
+| Worktrees | Mode | First, s | p50, s | p95, s | p99, s | Wall total, s | Peak working set, GiB | Retained, MiB |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 3 | Cargo | 14.80 | 6.75 | 7.23 | 7.23 | 41.40 | 2.38 | 0 |
+| | sccache | 18.30 | 6.71 | 7.10 | 7.10 | 40.97 | 2.50 | 7 |
+| | Skyforge | 14.52 | 4.76 | 5.30 | 5.30 | 29.07 | 2.37 | 136 |
+| 5 | Cargo | 16.15 | 9.51 | 9.95 | 10.56 | 58.63 | 4.04 | 0 |
+| | sccache | 11.99 | 9.51 | 13.83 | 13.91 | 61.76 | 4.11 | 7 |
+| | Skyforge | 16.88 | 6.38 | 6.65 | 6.65 | 38.72 | 3.90 | 225 |
+| 10 | Cargo | 14.72 | 16.51 | 21.43 | 22.06 | 108.00 | 7.91 | 0 |
+| | sccache | 24.00 | 15.16 | 17.42 | 17.76 | 96.04 | 8.15 | 8 |
+| | Skyforge | 15.08 | 9.85 | 10.91 | 11.22 | 62.18 | 7.60 | 428 |
+
+The ten-way median first compiler start moved from 4.43 to 0.63 s.
+Linker CPU fell 77%. Across six ten-way edits, Skyforge used 546.17 CPU
+seconds, Cargo 664.08 and sccache 677.89. Compiler CPU alone rose from
+465.69 with Cargo to 478.22 with Skyforge. Even if all 24 logical CPUs
+were busy for the entire 1.71 s allowed by a 10× result, the wave could
+consume only 41 CPU seconds. The median compiler demand alone was 79.
+The [storage scan](results/windows/ilk-storage.jsonl) found 10.33 GiB
+of unique target files for Skyforge versus 9.46 GiB for each control.
+
+The first ten-way attempt ran out of space in the sccache arm. We
+discarded that entire attempt. After cleaning the affected scratch
+outputs, we compressed 2,130 inactive debug and dependency cache files
+across the three modes on NTFS. The edited test crate's incremental files
+were excluded. File hashes, sizes, identities and modification times were
+unchanged. After re-priming, each of the 30 test directories contained
+256 objects and 256 bitcode files. We restarted the entire width with new
+edits. Use the paired controls in each table for comparisons. Free space
+and background activity varied between runs.
+
 ## Initial measurements
 
 Windows 11, i9-12900K, 24 logical CPUs, 32 GB RAM. Each row gives medians over six edited waves. Wall time ends when all worktrees have linked. CPU is summed across worktrees. Memory is peak sampled private memory. The final column gives the median time to repeat the command with **no further edits**.
@@ -60,13 +203,48 @@ Skipping the save reduced writes and showed no wall-time win. Both arms reused 2
 
 ## Reproduce
 
-Use a disposable directory on a filesystem with room for 30 release targets, a Cargo home and a private sccache. The Windows experiment uses the x86-64 MSVC host, Rust 1.100.1 and sccache 0.18.0. Run from the Skyforge checkout in PowerShell. Use a new root for a new experiment. Only run this on a trusted machine because building upstream code executes its build scripts and procedural macros.
+Use a disposable directory on a filesystem with room for 30 release targets, a Cargo home and a private sccache. Allow about 40 GiB of free space for this benchmark **after** installing and building Skyforge. Ten simultaneous compilers write about 1.4 GiB of new graphs and queries before retiring old sessions. Leave extra space for temporary objects, link outputs and other programs. Use a smaller `--widths 3 5` if needed. The Windows experiment uses the x86-64 MSVC host, Rust 1.100.1 and sccache 0.18.0. Run from the Skyforge checkout in PowerShell. Use a new root for a new experiment. Only run this on a trusted machine because building upstream code executes its build scripts and procedural macros.
 
 ```powershell
 rustup toolchain install 1.100.1 --profile minimal --component rustc-dev,llvm-tools-preview
 python tools/rustc.py --stable session-setup
 python -m pip install --target target/profile-py psutil==7.1.3
 $env:PYTHONPATH = (Resolve-Path target/profile-py).Path
+python tools/bench_warm.py cargo --root target/sf-scale --worktrees-root "$HOME/.codex/worktrees" --first-edit 5000
+```
+
+The [runner](../tools/bench_warm.py) prepares ten checkouts and warms all three targets in each. It then launches the 3, 5 and 10 worktree waves with six rounds per mode and writes JSONL and a Windows HTML report in `target/sf-scale/results-5000`. For another measurement on those targets, pass `--prepared`, omit `--worktrees-root` and pick an unused range with `--first-edit`. On non-Windows hosts the script writes timings without the Windows Job counters or HTML report.
+
+To repeat the experimental Windows comparison on these checkouts, prime
+the new session link layout before measuring. Keep the Cargo and sccache
+targets warm. The runner times them again for this comparison.
+
+```powershell
+python tools/scaling.py prime --root target/sf-scale --count 10 --batch 2 --modes session --incremental-link
+if ($LASTEXITCODE) { throw 'Priming failed' }
+python tools/bench_warm.py cargo --root target/sf-scale --prepared --first-edit 6000 --rounds 6 --incremental-link
+```
+
+The published experimental runs used first edits 6000 and 6007 at
+widths three and five. To match the replacement ten-way run use
+`--prepared --first-edit 6060 --rounds 6 --widths 10 --incremental-link`.
+There is no need to reproduce the space pressure or compress any files.
+
+To explore the recorded waves without running any builds, generate the
+interactive report from the checked-in data. This needs only Python.
+
+```powershell
+$files = foreach ($layout in 'warm', 'ilk') {
+    foreach ($count in 3, 5, 10) { "docs/results/windows/$layout-$count.jsonl" }
+}
+python tools/render_scaling.py @files --output comparison.html
+```
+
+The final storage scan covers the private release target directories and each tool's extra cache. To repeat just that step, run `python tools/scaling.py storage --root target/sf-scale --count 10`. Logical bytes sum file lengths. Unique bytes count each file identity once within a group of targets or a cache. Block allocation, storage compression and filesystem metadata can make the actual free space change differ.
+
+For the original interleaved priming order, use the individual commands below on a new scratch root instead.
+
+```powershell
 python tools/scaling.py prepare cargo --root target/sf-scale --worktrees-root "$HOME/.codex/worktrees" --count 10
 if ($LASTEXITCODE) { throw 'Preparation failed' }
 $start = 0
@@ -85,7 +263,7 @@ The default creates the worktrees inside the scratch root. Use `--worktrees-root
 
 The same runner also accepts `itoa`, `regex` and `ripgrep` during preparation. Use a different scratch root for each fixture.
 
-The HTML report runs offline. Switch between first commands, edits and unchanged builds, then select a time, memory or I/O metric. Hover over a wall-time dot to see an individual wave. The renderer checks the input matrices, tool versions and test outcomes before combining them.
+The HTML report runs offline. Switch between first commands, edits and unchanged builds, then select a time, memory or I/O metric. Hover over a dot to see an individual wave. For edited waves with complete process observations, select a worktree count and wave number to inspect the compilers and linkers. The chart orders processes by start time within each group. Their positions do not identify specific worktrees. The renderer checks the input matrices, tool versions and test outcomes before combining them.
 
 ## What is timed
 
@@ -96,7 +274,9 @@ The HTML report runs offline. Switch between first commands, edits and unchanged
 
 ## Reading the data
 
-The JSONL header records the command, revision, lockfile hash, tool versions, binary hashes, modes and trial range. Each subsequent row describes one wave. The summary uses medians across waves, with nearest-rank p50, p95 and p99 over all individual command durations in a group. These are small samples. Tail estimates can be the maximum observed value.
+The JSONL header records the command, revision, lockfile hash, tool versions, binary hashes, modes and trial range. Each subsequent row describes one wave. The summary uses medians across waves, with nearest-rank p50, p95 and p99 over all individual command durations in a group. These are small samples. Tail estimates can be the maximum observed value. The `total_` fields sum times across waves. The `max_` fields give the slowest wave and highest sampled memory peaks.
+
+New runs include `min_volume_free_bytes_before`, the least available space on any participating target volume just before dispatch. This does not capture the lowest free space during a build. For Cargo, the harness also warns before timing if a volume has less than twice the size of the previous graphs and query caches of the edited crates. A failed build can leave a damaged incremental directory. Re-prime affected targets and repeat the entire width with an unused range of edits. The summary rejects partial runs.
 
 On Windows a separate Job Object per mode measures aggregate user plus kernel CPU, including short-lived compilers, the metering worker and any active services it started. Read and write counts are logical transfer bytes, including cached and non-disk I/O. The job's cumulative memory high-water mark is **not** a per-wave peak. The harness samples summed private bytes and working sets of child processes at roughly 8 ms intervals. Shared mappings can appear in multiple working sets. Sampling can miss brief peaks. Retained private bytes are the live children immediately after the wave, before validation and idle shutdown.
 
@@ -110,4 +290,10 @@ Use `--diagnose` in a separate run to trace compiler phases, query providers and
 
 For a deeper local trace add `--self-profile`. This writes rustc profile data under each checkout's `target/skyforge-profile`. Inspect it with [measureme's summarize tool](https://github.com/rust-lang/measureme/tree/12.0.1/summarize). Profiles can include paths and compiler arguments. Keep them local.
 
-Use `--jobs` and `--link-jobs` to vary Skyforge's admission budgets. The experimental `--frontend-jobs` selects the pinned compiler's frontend thread count for incremental test crates. `--backend-jobs` caps backend threads. On MSVC `--lld-jobs` also selects rust-lld, which changes the linker and can change runtime linkage. These options affect only Skyforge. The settings used for a run appear in the header.
+The driver can report user and kernel CPU at the start of compilation, after expansion, analysis, codegen submission and joining, before linking, and at compiler return. The summary reports differences between successive markers, summed over all worktrees per wave. These intervals include concurrent backend work. External linker CPU is separate. Use `--timeline --cpu-profile` for a 250 ms sequence of job and machine counters. See the [tuning report](tuning.md) for the experiments and limitations.
+
+Use `--jobs` and `--link-jobs` to vary Skyforge's admission budgets. The experimental `--frontend-jobs` selects the pinned compiler's frontend thread count for incremental test crates. `--backend-jobs` caps backend threads. On MSVC `--lld-jobs` selects rust-lld while preserving eligibility for the same split test runtime. An explicit project linker takes precedence. These options affect only Skyforge. The settings used for a run appear in the header.
+
+For separate experiments, `--batch-validation 0` and `--batch-validation 1` control simultaneous registry checks. `--incremental-link` requests development-only MSVC incremental linking. Use it together with `--diagnose` in a separate trace to see whether LINK reported an update. A larger file or an ILK database alone cannot confirm an update.
+
+The optional `--host-opt-level`, `--codegen-units` and `--lto-off` settings change Cargo's release profile for **every** selected mode. Use matching arguments for `prime` and `run`. These settings can change build-script inputs, the generated machine code and the cost of cold builds. The default HTML comparison rejects these runs.

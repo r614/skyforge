@@ -12,6 +12,19 @@ At link entry the driver opens a second socket to the same broker. A phase reque
 
 `SKYFORGE_BACKEND_JOBS` accepts 1 through 255. It can only lower rustc's backend job count. It applies to all default-backend driver compilations, including cold builds, which may be slower. It leaves frontend, linker, optimization and codegen-unit settings alone. Cargo's jobserver can further restrict concurrency.
 
+On x64 Windows MSVC a prepared session that starts the broker requests one
+link slot per four logical CPUs, clamped to 2–5 and capped at the compiler
+budget. The ordinary wrapper still starts with two. The first starter's
+limits apply until shutdown. Set `SKYFORGE_JOBS` and `SKYFORGE_LINK_JOBS`
+before starting to override them.
+
+On the same host, if no backend override is set, the driver caps the
+backend at two jobs on optimized incremental test builds when the previous
+output executable still exists. That existence check is a scheduling hint.
+It cannot make a unit fresh or suppress a link. An explicit lower compiler
+limit wins. The driver and prepared Cargo also opt into the Windows segment
+heap. See the [measurements](tuning.md).
+
 ## Cargo test sessions
 
 The [prepared launcher](../README.md#repeat-tests-in-a-session) checks the selected Cargo and rustc revisions once. A foreground session binds one test command to the starting directory, environment and toolchain. Enter repeats it. EOF, `q`, an error or the idle timeout closes it. Set `SKYFORGE_SESSION_IDLE` to 1 through 3,600 seconds (default 10). Stop before replacing a toolchain, editing environment variables or switching branches that replace the workspace. Tests must leave stdin available for the next request.
@@ -21,6 +34,20 @@ The [session patch](../patches/cargo/0002-session.patch) and [sccache integratio
 When Cargo selects a global rustc wrapper named `sccache`, the session defers it until the executor has the final arguments. Compiler probes and incremental units go directly to the driver. On Windows the executor also leaves oversized commands to Cargo's response-file handling. Expanding them for sccache's own dependency scan can exceed the process command length limit. Other compilations go through the selected wrapper. Only that child loses the incremental environment switches set to `1`, which sccache 0.18 rejects before checking the arguments. Cargo still exposes the wrapper to build scripts and includes it in compiler fingerprinting. A wrapper dispatch counts under `fallback`. Use sccache's own statistics for hits. The [session check](../tools/check_session.py) exercises an offline registry dependency, a local edit, an explicit wrapper reset and a missing executable.
 
 With `--frozen` or `--offline --locked`, the [guard](../patches/cargo/stable/validation.rs) checks the recorded manifest, config, lockfile, compiler and sparse index bytes plus workspace membership, registry extraction markers and target discovery inputs. This includes missing configuration paths and explicit target paths. Rechecks hold shared reader locks while comparing Cargo's index and lockfile. A change, unreadable input, unsupported source or other wrapper causes fresh resolution. Without the flags each request also gets fresh resolution. A custom compiler selection is an error in this mode.
+
+On x64 Windows MSVC, sessions checking at least 256 default sparse registry
+files can [validate them together](../patches/cargo/stable/validation_batch.rs).
+Each holds Cargo's reader locks. A digest identifies the same recorded
+paths, expected contents, file kinds and checker implementation. The first
+participant advertises a locked, empty file in the trusted Cargo home for
+4 ms. It unlinks the file **before** checking any shared inputs. Only
+already admitted readers with a handle to that exact file can receive the
+digest of a successful check. Lock errors, timeouts, incomplete answers
+and unsupported paths all fall back to local checks. No participant can
+accept a result from a prior command. Workspace inputs still get checked
+in each session. Use `SKYFORGE_BATCH_VALIDATION=0` to disable this or
+`1` to try it on smaller graphs and other local hosts. Keep the Cargo
+home on a trusted local filesystem with reliable locking.
 
 On a hit the [session](../patches/cargo/stable/mod.rs) retains Cargo's workspace, build context and jobserver. Each request creates a new build runner and reacquires Cargo's locks. Cargo still decides which units are dirty, checks build scripts and executes the selected tests. No target or package lock is held while waiting for input. This assumes a trusted Cargo cache, reliable local timestamps for ordinary source edits, and no changes to inputs during a build. The guard cannot make concurrent filesystem edits atomic. Release incremental builds and the split runtime can affect optimized code, debug paths and linkage. Use ordinary Cargo for release validation.
 
@@ -76,6 +103,31 @@ metadata and dep-info were installed without a new compiler invocation.
 Run `python tools/check_reuse.py` after session setup to exercise the
 offline fixtures. The sccache cases run when version 0.18.0 is on PATH.
 
+### Experimental registry codegen
+
+`SKYFORGE_REGISTRY_CGU=1` selects a separate target namespace and enables
+an [incremental path](../patches/cargo/stable/registry_codegen.rs) for
+eligible registry libraries that consume procedural macros. Leave it off
+for normal use. Each dirty unit still invokes rustc with the original
+command, environment for the project and working directory. The driver
+redirects rustc's output and incremental directories. The executor installs
+private copies of the outputs before forwarding metadata readiness to Cargo.
+Rustc checks its own dependencies and executes the macros again.
+
+A single writer stages each unit under `$CARGO_HOME/skyforge/cgu-v1`.
+Only a successfully finalized and checked session can be published by
+rename. The next writer verifies the sealed tree before loading it.
+An active compiler keeps a liveness lock if its parent exits. A competing
+writer can wait up to four seconds and then compile independently. Entries
+are limited to 256 MiB and completed sessions are trimmed above 2 GiB.
+This uses the same local trust assumptions as other compiler state.
+
+The trace separates `cgu_runs`, `cgu_seeds`, `cgu_stores` and `cgu_busy`.
+A seed counts a verified previous directory. With compiler tracing on,
+`cgu_objects` and `cgu_reused` count finalized objects and the subset with
+an observed previous file identity. Neither a seed nor a reused object
+measures time saved.
+
 ## Persistent compiler workers
 
 In a Rust 1.100.1 Skyforge Cargo session, `SKYFORGE_RUSTC_WORKERS` limits how many idle compiler processes a single session retains. A value of `0` disables retention, `1` selects test harnesses, and `2` through `8` allow other eligible local units too. Use a trusted checkout and the matching driver beside the patched Cargo. Ordinary Cargo has no worker client.
@@ -127,6 +179,9 @@ Set `SKYFORGE_TRACE=1`. Cargo may replay old diagnostics. Only interpret these f
 | --- | --- |
 | worker request, private_bytes, anon_swap_bytes or rss_bytes | One-based request number and the host's post-compile retention measurement in bytes |
 | admission_us | Time until the wrapper gets its compiler lease, including startup |
+| user_*_us, kernel_*_us | Cumulative process CPU at seven boundaries. Take differences within each invocation. Excludes linker children |
+| lookup_calls, source_calls, metadata_calls and corresponding *_us | Counts and elapsed call time in the compiler's source and metadata loaders |
+| validator, validated_peer | This request led a registry check or accepted a simultaneous check from another session |
 | through_expansion_us, analysis_us | Driver start through expansion, then time until analysis completes |
 | prior_sessions, previous_products | Previous graph session count and available work products. A cold incremental build reports zeros |
 | submit_us, join_us | Time inside codegen submission and completion. Workers can run asynchronously between calls |
@@ -171,7 +226,22 @@ $env:SKYFORGE_MSVC_INCREMENTAL = "1"
 
 The partitioner adds at most four units within rustc's codegen-unit budget. It favors retained placements and leaves the entry point and explicit linkage alone. Each selected root can bring up to 16 local dependencies. It follows rustc's used-item edges to replicate private inline copies and restores hidden external linkage for internalized functions that now have callers across units. Unsupported edges, coverage, sanitizers, PGO and linker-plugin LTO skip the transformation. This rebuilds partition maps in the compiler arena and can increase transient memory. The first split recompiles the original unit. Inlining and ThinLTO can invalidate other units. No additional compiler process or placement database stays resident.
 
-The linker path uses fresh hard-link aliases without rustc's per-invocation suffix. If a name is occupied, the timestamp appears coarse or future-dated, or a link fails, the compiler keeps its original input. The driver emits the pinned compiler's x64 COFF undefined-symbol list at a stable path using the toolchain's object writer. Native LINK owns the private executable, PDB and ILK and decides when to relink everything. Use a filesystem with reliable timestamps. This trusts native linker timestamp checks and does not authenticate files. External linker overrides, most custom arguments, explicit object output and saved temporaries bypass this path. The Windows manifest switches used by ripgrep and `/WX` are allowed.
+The linker path renames rustc's temporary objects in the same directory
+to omit their per-invocation suffix. [MoveFileExW](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-movefileexw)
+uses zero flags so it cannot replace an existing name or copy to a new
+volume. The original incremental directory and its object names are
+untouched. If a name is occupied, the timestamp appears coarse or
+future-dated, or the move fails, the compiler keeps its original input.
+The driver emits the pinned compiler's x64 COFF undefined-symbol list at
+a stable path using the toolchain's object writer.
+
+Native [LINK](https://learn.microsoft.com/en-us/cpp/build/reference/incremental-link-incrementally?view=msvc-170)
+owns the private executable, PDB and ILK and decides when to relink
+everything. Use a filesystem with reliable timestamps. This trusts native
+linker timestamp checks and does not authenticate files. External linker
+overrides, most custom arguments, explicit object output and saved
+temporaries bypass this path. The Windows manifest switches used by
+ripgrep and `/WX` are allowed.
 
 With `SKYFORGE_TRACE=1`, `compact_test=1` records the test bypass. `isolated` and `retained` count placement decisions. `stable_objects` counts paths prepared for LINK. None proves reuse. Run `python tools/rustc.py codegen` to hold old object file identities across alternating edits, execute each new binary, exercise ABI changes and compilation failure, and capture English LINK diagnostics on Windows. An explicit full-link fallback overrides a changed-module report. A missing message is inconclusive.
 
