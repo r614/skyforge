@@ -65,13 +65,33 @@ class PairedReport(unittest.TestCase):
         for opts, pattern, name in ((retained, "single", "retained"), (slots, "module", "slots")):
             info = dict(header, edit_pattern=pattern, session_options=opts)
             self.assertEqual(view.comparison_settings(info, source), (name, name == "slots", "force"))
+            traced = dict(info, session_options=dict(opts, SKYFORGE_INPUT_IO="1"))
+            self.assertEqual(view.comparison_settings(traced, source), (name, name == "slots", "force"))
             for bad in (dict(info, edit_pattern="mixed"), dict(info, codegen_units=64),
                         dict(info, diagnostics=True),
+                        dict(info, session_options=dict(opts, SKYFORGE_INPUT_IO="bad")),
                         dict(info, session_options=dict(opts, SKYFORGE_CHECKPOINT_INTERVAL="3")),
                         dict(info, session_options=dict(opts, SKYFORGE_JOBS="3")),
                         dict(info, session_options=dict(opts, SKYFORGE_MSVC_INCREMENTAL="1"))):
                 with self.assertRaises(ValueError):
                     view.comparison_settings(bad, source)
+
+    def test_measured_copy_detail(self):
+        path = BASE / "tuning/retained256-wide3.jsonl"
+        config, rows, _ = view.compact(path)
+        self.assertFalse(config["input_io"])
+        edited, = [r for r in rows if r["mode"] == "session" and r["scenario"] == "edit"]
+        first, *_, last = edited["detail"]
+        self.assertEqual((first["existing"], first["bitcode"], first["deferred"]), (759, 765, 3))
+        self.assertEqual((last["existing"], last["bitcode"], last["deferred"]), (759, 0, 0))
+        self.assertGreater(first["frontend_s"], 0)
+        self.assertGreater(first["object_ms"], 0)
+        self.assertNotIn("copies", first)
+        with path.open(encoding="utf-8-sig") as stream:
+            row = next(r for r in map(json.loads, stream)
+                       if r.get("mode") == "session" and r["scenario"] == "edit")
+        row["input_costs"] = [dict(copied_objects=1, copied_bytes=17, object_links=1, alias_links=2)] * 3
+        self.assertEqual(view.compiler_detail(row), dict(first, copies=3, copy_bytes=51, links=9))
 
 
 if __name__ == "__main__":

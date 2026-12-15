@@ -2,6 +2,7 @@
 import argparse
 import json
 from pathlib import Path
+from statistics import median
 
 import scaling
 
@@ -66,9 +67,36 @@ def process_windows(row, count):
     return [sorted(compilers), sorted(linkers)]
 
 
+def compiler_detail(row):
+    """Aggregate measured intervals independently of the backend's reuse decisions."""
+    phases = row["compiler_phases"]
+    result = dict(frontend_s=sum(p["analyzed"][k] - p["parsed"][k] for p in phases
+                                 for k in ("user", "kernel")) / 1e6,
+                  deferred=sum(step > 0 for step in row["checkpoint_steps"]),
+                  bitcode=sum(p["borrowed_bitcode"] for p in row["bitcode_inputs"]))
+    batches = row["object_batches"]
+    if all(b and "retained_objects" in b for b in batches):
+        result["existing"] = sum(b["retained_objects"] - b["new_aliases"] for b in batches)
+    spans = []
+    for group in row.get("backend_tasks", []):
+        tasks = [t for t in group if t["kind"] == "materialize"]
+        if tasks:
+            spans.append(max(t["end"] for t in tasks) - min(t["start"] for t in tasks))
+    if len(spans) == len(phases):
+        result["object_ms"] = median(spans) / 1000
+    if "input_costs" in row:
+        costs = row["input_costs"]
+        result.update(copies=sum(c["copied_objects"] for c in costs),
+                      copy_bytes=sum(c["copied_bytes"] for c in costs),
+                      links=sum(c["object_links"] + c["alias_links"] for c in costs))
+    return result
+
+
 def comparison_settings(info, path):
     """Match a whole benchmark configuration before assigning a display label."""
     options = info.get("session_options", {}).copy()
+    if options.get("SKYFORGE_INPUT_IO") == "1":
+        del options["SKYFORGE_INPUT_IO"]
     incremental = options.pop("SKYFORGE_MSVC_INCREMENTAL", None)
     pattern = info.get("edit_pattern", "single")
     units = info.get("codegen_units")
@@ -115,6 +143,8 @@ def comparison_settings(info, path):
         study = "function64"
     else:
         raise ValueError(f"unknown comparison settings in {path}")
+    if ("SKYFORGE_INPUT_IO" in info.get("session_options", {}) and study not in ("retained", "slots")):
+        raise ValueError(f"unexpected input counters in {path}")
     if (incremental not in (None, "force") or info.get("diagnostics")
             or info.get("host_opt_level") is not None or info.get("lto_off")):
         raise ValueError(f"unsupported compiler settings in {path}")
@@ -143,6 +173,7 @@ def compact(path, *, control=None):
     config["tests"] = next(r["tests_sha256"] for r in rows if r["full"])
     config["study"] = study
     config["feedback"] = feedback
+    config["input_io"] = "SKYFORGE_INPUT_IO" in info.get("session_options", {})
     for group in summary:
         selected = [r for r in rows if r["scenario"] == group["scenario"] and r["mode"] == group["mode"]]
         group["linkage"] = "incremental" if incremental else "compact"
@@ -158,6 +189,8 @@ def compact(path, *, control=None):
             group["low_cpu"] = [low_cpu_intervals(points) for points in group["resources"]]
             if feedback and group["mode"] == "session":
                 group["llvm"] = [llvm_decisions(r, info["agents"]) for r in selected]
+            if study in ("retained", "slots") and group["mode"] == "session":
+                group["detail"] = [compiler_detail(r) for r in selected]
         group["passed"] = next(r["tests_passed"] for r in rows if r["full"])
         group["slowest_s"] = max(t for r in selected for t in r["durations_us"]) / 1e6
         if not {"compiler_cpu_s", "cpu_s", "peak_private_gib"}.issubset(group):
@@ -189,7 +222,7 @@ def render(paths, *, collection=False, control=None):
     for path in paths:
         item = compact(path, control=control)
         config = item[0]
-        key = {k: v for k, v in config.items() if k not in ("study", "rounds", "feedback")}
+        key = {k: v for k, v in config.items() if k not in ("study", "rounds", "feedback", "input_io")}
         if common is not None and common != key:
             raise ValueError("different fixtures, machines, toolchains or tests")
         common = key
@@ -244,7 +277,7 @@ footer{line-height:1.6}#note{margin:15px 0 0;font-size:13px}label{font-size:13px
 .tracks{position:relative;background:#f3f6f7 repeating-linear-gradient(90deg,#d2dfe5 0 1px,transparent 1px 25%)}
 .tracks span{position:absolute;height:3px;min-width:1px;border-radius:1px}
 .ticks{display:flex;justify-content:space-between;margin:6px 0 0 63px;color:#455a68;font-size:12px}
-#usage td,#usage th{text-align:right}#usage :is(td,th):first-child{text-align:left}
+:is(#usage,#footprint) :is(td,th){text-align:right}:is(#usage,#footprint) :is(td,th):first-child{text-align:left}
 #profile{display:grid;grid-template-columns:49px auto;margin-top:18px;font-size:12px;color:#455a68}
 #plot{width:100%;height:180px;display:block;overflow:visible;grid-column:2}
 #yLabels{display:flex;flex-direction:column-reverse;justify-content:space-between;height:198px;margin:-9px 0}
@@ -297,12 +330,17 @@ MSVC incremental links are for development. The 64-unit studies change code gene
 <div id="tracks"></div>
 <small>All modes use the same scale in seconds. Process offsets start just before dispatch. Each mode ran separately.</small>
 <div class="scroll"><table id="usage"><thead><tr><th>Mode</th><th>Wall, s</th><th>Job CPU, s</th>
-<th>Avg. CPUs</th><th>rustc CPU, s</th><th>Link CPU, s</th><th>Peak private, GiB</th>
-<th>Peak working set, GiB</th><th>Longest gap, ms</th><th>Whole job peak, GiB</th></tr></thead><tbody></tbody></table></div>
-<small>Average CPUs equals job CPU seconds divided by elapsed seconds. Private memory and working set are sampled for this wave.
-Windows tracks job memory through the last timed sample, including opening, unchanged commands and intervening validation.</small>
+<th>Avg. CPUs</th><th>rustc CPU, s</th><th>Cargo CPU, s</th><th>Link CPU, s</th></tr></thead><tbody></tbody></table></div>
+<small>Average CPUs equals job CPU seconds divided by elapsed seconds. Tool totals can omit short-lived processes.</small>
+<div class="scroll"><table id="footprint"><thead><tr><th>Mode</th><th>Private WS</th><th>Total WS</th><th>Commit</th>
+<th>Job peak</th><th>Gap, ms</th><th>Read, MiB</th><th>Write, MiB</th></tr></thead><tbody></tbody></table></div>
+<small>Memory in GiB. Private working set counts resident private pages. Total working set can count shared pages repeatedly.
+Commit counts private bytes. These are sampled wave peaks. Gap is the longest sampling interval.
+Job peak is the Windows commit high-water mark through the last timed sample, including opening and validation.
+Reads and writes include cached and non-disk I/O.</small>
 <p id="gapNote" hidden></p>
 <p id="llvm" hidden></p>
+<p id="objectWork" hidden></p>
 <div class="budget" id="samples" hidden>
 <div class="heading"><h2>Resources during the wave</h2>
 <label>Plot <select id="signal"><option value="1">Average CPUs per interval</option>
@@ -367,6 +405,7 @@ const studyNames={local:"Local edit",module:"Add or remove a module",pool:"Modul
  delta:"Module edit · incremental LINK",
  feedback:"Local edit · compiler feedback",function64:"Isolate a function · 64 units",feedback64:"Compiler feedback · 64 units"};
 for(const item of studies)$("study").add(new Option(studyNames[item.study],item.study));
+if(studies.some(item=>item.study==="retained"))$("study").value="retained";
 $("studyLabel").hidden=studies.length===1;
 function compareWorkloads(){
  const width=Number($("compareWidth").value),control=$("compareBase").value,entry=$("withEntry").checked;
@@ -470,34 +509,56 @@ function drawBudget(runs,i){
  const time=v=>v.toFixed(2)+" s";
  $("deadline").textContent="At "+goal+"×, the "+time(base.wall_s)+" "+baseName+" wave would have to finish in "+time(seconds)+
   ". Across "+data.cores+" logical CPUs that allows up to "+ceiling.toFixed(2)+" CPU seconds.";
- const limit=Math.max(ceiling,compiler,job);
+ const detail=runs.find(r=>r.mode==="session").detail?.[i];
+ const bars=[["CPU budget",ceiling,"#9f591f"]];
+ if(detail)bars.push(["Front end",detail.frontend_s,"#2c7e9f"]);
+ bars.push(["Skyforge rustc",compiler,"#007366"],["Skyforge job",job,"#38516c"]);
+ const limit=Math.max(...bars.map(b=>b[1]));
  $("costs").replaceChildren();
- for(const [name,value,color] of [["CPU budget",ceiling,"#9f591f"],["Skyforge rustc",compiler,"#007366"],["Skyforge job",job,"#38516c"]]){
+ for(const [name,value,color] of bars){
   const line=document.createElement("div");line.className="budgetLine";line.style.setProperty("--color",color);
   line.innerHTML='<b></b><div class="bar"><div class="fill"></div></div><span class="number"></span>';
   line.firstChild.textContent=name;line.querySelector(".fill").style.width=(100*value/limit)+"%";
   line.lastChild.textContent=time(value);$("costs").append(line);
  }
  const factor=v=>(v/ceiling).toFixed(2)+"× the CPU budget.";
- $("constraint").textContent=compiler>ceiling?"The compiler alone used "+factor(compiler):
+ $("constraint").textContent=detail&&detail.frontend_s>ceiling?"Expansion and analysis alone used "+factor(detail.frontend_s):
+  compiler>ceiling?"The compiler alone used "+factor(compiler):
   job>ceiling?"The full Skyforge build used "+factor(job):
   "The measured CPU work fits the budget. Its order and available parallelism still determine elapsed time.";
 }
 function drawUsage(runs,i){
- const body=$("usage").tBodies[0];body.replaceChildren();
+ const body=$("usage").tBodies[0],memory=$("footprint").tBodies[0];
+ body.replaceChildren();memory.replaceChildren();
  for(const r of runs){
-  const w=r.waves[i],row=body.insertRow();
-  row.insertCell().textContent=modes[r.mode][0];row.cells[0].style.color=modes[r.mode][1];
-  for(const v of [w.wall_s,w.cpu_s,w.cpu_s/w.wall_s,w.compiler_cpu_s,w.linker_cpu_s,w.peak_private_gib,w.peak_working_set_gib,
-                   w.sample_gap_ms,r.arm_peak_commit_gib])
-   row.insertCell().textContent=Number.isFinite(v)?v.toFixed(2):"—";
+  const w=r.waves[i];
+  const add=(table,values)=>{
+   const row=table.insertRow();
+   row.insertCell().textContent=modes[r.mode][0];row.cells[0].style.color=modes[r.mode][1];
+   for(const v of values)row.insertCell().textContent=Number.isFinite(v)?v.toFixed(2):"—";
+  };
+  add(body,[w.wall_s,w.cpu_s,w.cpu_s/w.wall_s,w.compiler_cpu_s,w.cargo_cpu_s,w.linker_cpu_s]);
+  add(memory,[w.peak_private_ws_gib,w.peak_working_set_gib,w.peak_private_gib,r.arm_peak_commit_gib,
+              w.sample_gap_ms,w.read_mib,w.write_mib]);
  }
  const gaps=runs.filter(r=>r.waves[i].sample_gap_ms>500).map(
   r=>modes[r.mode][0]+" ("+(r.waves[i].sample_gap_ms/1000).toFixed(2)+" s)");
  $("gapNote").hidden=!gaps.length;
  $("gapNote").textContent="Sampling gaps exceeded half a second for "+gaps.join(", ")+
   ". Wave peaks may miss short memory spikes. Job CPU includes these intervals.";
- const decisions=runs.find(r=>r.mode==="session").llvm?.[i];
+ const session=runs.find(r=>r.mode==="session"),decisions=session.llvm?.[i];
+ const work=session.detail?.[i];
+ $("objectWork").hidden=!work;
+ if(work){
+  let text="Skyforge deferred "+work.deferred+" of "+session.agents+" checkpoint saves and read "+
+   work.bitcode.toLocaleString()+" bitcode inputs directly.";
+  if(Number.isFinite(work.existing))text+=" It used "+work.existing.toLocaleString()+" existing object names.";
+  if(Number.isFinite(work.object_ms))text+=" Object preparation spanned a median "+work.object_ms.toFixed(1)+
+   " ms per compiler and could overlap other work.";
+  if(Number.isFinite(work.copies))text+=" The adapter made "+work.copies.toLocaleString()+" private copies ("+
+   (work.copy_bytes/1048576).toFixed(2)+" MiB) and "+work.links.toLocaleString()+" new hardlinks.";
+  $("objectWork").textContent=text+" Frontend CPU covers expansion and analysis within rustc.";
+ }
  $("llvm").hidden=!decisions;
  if(decisions){
   const d=decisions;

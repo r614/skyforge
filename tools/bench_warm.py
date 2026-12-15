@@ -26,6 +26,9 @@ def bench(args):
         raise RuntimeError("sccache is missing. Use --control cargo for a two-way comparison.")
     windows = sys.platform == "win32"
     incremental = args.incremental_link or args.study in ("delta", "retained", "slots")
+    input_io = getattr(args, "input_io", False)
+    if input_io and args.study not in ("retained", "slots"):
+        raise ValueError("--input-io requires --study retained or --study slots")
     if incremental and not windows:
         raise ValueError("this linker trial needs Windows MSVC")
     if args.timeline and not windows:
@@ -41,6 +44,8 @@ def bench(args):
             changes = ["--graph-writes", "checkpoint", "--checkpoint-interval", "6",
                        "--metadata-view", "read", "--phase-profile", "--compact-resolver",
                        "--release-graph", "--borrow-bitcode"]
+            if input_io:
+                changes.append("--input-io")
             if pool:
                 changes.extend(["--object-batch", "slots", "--stage-objects", "journal",
                                 "--cgu-groups", "pool", "--edit-pattern", "module"])
@@ -137,6 +142,7 @@ if __name__ == "__main__":
     parser.add_argument("--incremental-link", action="store_true",
                         help="measure experimental MSVC linking in the Skyforge arm only")
     parser.add_argument("--timeline", action="store_true", help="include detailed Windows resource samples")
+    parser.add_argument("--input-io", action="store_true", help="count guarded object operations for retained or slots")
     parser.add_argument("--prepared", action="store_true",
                         help="use already primed targets with an unused edit range")
     options = parser.parse_args()

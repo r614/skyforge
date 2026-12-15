@@ -182,6 +182,33 @@ python @base --count 10 --rounds 3 --first-edit 7972 --object-batch fused --phas
 python tools/phase_costs.py tasks256-work10.jsonl --backend
 ```
 
+### Counting object copies
+
+Add `--input-io` to a `tools/scaling.py run` command with
+`--phase-profile` and an active `--object-batch` setting. This needs
+a build of the isolated Windows driver with the [object counters](../patches/rustc/phases.rs).
+Read the resulting file with `python tools/input_costs.py run.jsonl`.
+For the [three-mode runner](scaling.md#retained-objects-and-stable-linker-filenames)
+use `--study retained --input-io` or `--study slots --input-io`.
+Select a wave in the interactive report to see copy counts, hardlinks
+and CPU time relative to the selected speed target. The report leaves
+copy counts out on runs that predate these measurements.
+
+Each output row groups one wave by checkpoint status. Separate rows
+show the compilers saving a full snapshot and those deferring it.
+Each compiler reports completed content hashes and bytes read for
+them, private object copies and bytes copied, ordinary hardlinks,
+and links made for retained or journaled names. Reopening an existing
+name adds no link. A file checked twice contributes two hashes.
+The checks include aggregate consistency against the compiler's
+retained and byte-compared counts.
+
+The counters cover the native object adapter, including refreshes
+and its work to publish the next checkpoint. They exclude writes
+by LLVM, LINK and Cargo, bitcode, filesystem metadata and other
+rustc paths. Bytes here describe operations at the application
+level. They cannot establish physical disk traffic or CPU savings.
+
 ### Keeping linker inputs across commands
 
 Creating and removing thousands of hard links took appreciable kernel
