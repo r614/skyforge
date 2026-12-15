@@ -275,11 +275,17 @@ pub struct Input {
 }
 
 impl Input {
-    fn check(&self) -> Option<File> {
+    fn check(&self, sess: &Session) -> Option<File> {
         // Now also exclude deletion and rename until LINK has exited.
         let final_guard = open(&self.path, READ).ok()?;
-        if cleanup::identity(&final_guard)? != self.id {
+        let meta = final_guard.metadata().ok()?;
+        if cleanup::identity_of(&meta)? != self.id {
             return None;
+        }
+        // This is the very file the linker will read. Reuse its attributes
+        // on the writable path and leave diagnostics to rustc.
+        if meta.permissions().readonly() {
+            rustc_session::output::check_file_is_writeable(&self.path, sess);
         }
         Some(final_guard)
     }
@@ -365,8 +371,7 @@ impl Inputs {
                 if m.object.is_some() || m.global_asm_object.is_some() {
                     return None;
                 }
-                guards.push(phases::timed("link_check", || pin.check())?);
-                rustc_session::output::check_file_is_writeable(&pin.path, sess);
+                guards.push(phases::timed("link_check", || pin.check(sess))?);
                 push(&pin.path)?;
             } else {
                 for path in m

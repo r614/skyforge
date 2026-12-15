@@ -400,8 +400,10 @@ def build(stage, *, bitcode=False, candidates=False, owners=False, expansion=Fal
         if benchmark.output(env, exe, *args) != benchmark.output(env, rustc, *args):
             raise RuntimeError(f"unexpected compiler identity for {args}")
     launcher = stage / "skyforge.exe"
+    rotation = bitcode and query_view and sysroot_view and recycle_inputs
     compile_crate("skyforge", "--edition=2021", PATCHES / "session.rs",
                   *(["--cfg", "skyforge_bitcode"] if bitcode else []),
+                  *(["--cfg", "skyforge_rotation"] if rotation else []),
                   "--extern", f"cargo_skyforge={library}", "-o", launcher)
     if benchmark.output(env, launcher, "--version") != benchmark.output(env, BIN / "skyforge.exe", "--version"):
         raise RuntimeError("unexpected experimental launcher version")
@@ -414,6 +416,19 @@ def build(stage, *, bitcode=False, candidates=False, owners=False, expansion=Fal
     launcher.replace(DEST / launcher.name)
     (DEST / "skyforge-seed-v1").touch()
     print(DEST / exe.name)
+
+
+def parse_experiment(parser):
+    """Build and test the same set of optional compiler hooks."""
+    parser.add_argument("--development", action="store_true",
+                        help="select --bitcode --query-view --sysroot-view --recycle-inputs")
+    options = parser.parse_args()
+    if options.development:
+        options.bitcode = options.query_view = options.sysroot_view = options.recycle_inputs = True
+    del options.development
+    if options.recycle_inputs and not options.bitcode:
+        parser.error("--recycle-inputs requires --bitcode")
+    return options
 
 
 if __name__ == "__main__":
@@ -445,6 +460,6 @@ if __name__ == "__main__":
                         help="build the experimental compiler for this CPU only")
     parser.add_argument("--host-units", type=int, choices=(1, 4, 16),
                         help="set the codegen unit count for building the experimental compiler")
-    options = parser.parse_args()
+    options = parse_experiment(parser)
     with tempfile.TemporaryDirectory(dir=ROOT / "target", prefix="compiler-") as temp:
         build(Path(temp), **vars(options))

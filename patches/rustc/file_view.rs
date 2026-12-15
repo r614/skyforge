@@ -27,10 +27,10 @@ use std::{
 
 // Keep the fields private and in this order. Unmap before releasing
 // either guard, including when header checking or decoding fails.
-pub(super) struct View {
+pub(super) struct View<D = File> {
     data: memmap2::Mmap,
     _file: File,
-    _directory: File,
+    _directory: D,
 }
 
 fn resolved<'a>(file: &File, buf: &'a mut [u16]) -> Option<&'a [u16]> {
@@ -48,7 +48,8 @@ fn local_file(directory: &File, file: &File, leaf: &str) -> Option<()> {
     let mut path = [0; 1024];
     let parent = resolved(directory, &mut dir)?;
     let name = resolved(file, &mut path)?.strip_prefix(parent)?;
-    if !name.iter().copied().eq(leaf.encode_utf16()) {
+    let expected = std::iter::once(u16::from(b'\\')).chain(leaf.encode_utf16());
+    if !name.iter().copied().eq(expected) {
         return None;
     }
     const PREFIX: &str = r"\Device\HarddiskVolume";
@@ -87,12 +88,8 @@ fn local_file(directory: &File, file: &File, leaf: &str) -> Option<()> {
         .then_some(())
 }
 
-fn guarded(path: &Path, verify: bool, leaf: &str, share: u32) -> Option<View> {
-    if share & FILE_SHARE_WRITE.0 != 0 {
-        return None;
-    }
-    // Pin the final directory
-    // against rename and reject redirections at the directory and file.
+fn pin_parent(path: &Path) -> Option<File> {
+    // Pin the final directory against rename and reject redirections.
     let directory = File::options()
         .read(true)
         .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
@@ -101,6 +98,19 @@ fn guarded(path: &Path, verify: bool, leaf: &str, share: u32) -> Option<View> {
         .ok()?;
     let dir = directory.metadata().ok()?;
     if !dir.is_dir() || dir.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+        return None;
+    }
+    Some(directory)
+}
+
+fn guarded<D: std::borrow::Borrow<File>>(
+    path: &Path,
+    verify: bool,
+    leaf: &str,
+    share: u32,
+    directory: D,
+) -> Option<View<D>> {
+    if share & FILE_SHARE_WRITE.0 != 0 {
         return None;
     }
     let file = File::options()
@@ -116,7 +126,7 @@ fn guarded(path: &Path, verify: bool, leaf: &str, share: u32) -> Option<View> {
     {
         return None;
     }
-    local_file(&directory, &file, leaf)?;
+    local_file(directory.borrow(), &file, leaf)?;
     // SAFETY: on local NTFS, exclude writers and writable mappings through
     // every name. Both mappings use the same open file. A permitted unlink
     // cannot change the bytes in an existing mapping of that file object.
@@ -133,8 +143,7 @@ fn guarded(path: &Path, verify: bool, leaf: &str, share: u32) -> Option<View> {
     })
 }
 
-// Capture private
-// commitment at the same two points on both paths, only when tracing.
+// Capture private commitment at the same points on both paths, only when tracing.
 fn private() -> usize {
     let mut mem = PROCESS_MEMORY_COUNTERS_EX::default();
     let size = size_of_val(&mem) as u32;

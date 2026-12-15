@@ -40,6 +40,12 @@ enum Reservation {
 static OWNED: Mutex<Option<Reservation>> = Mutex::new(None);
 static JOURNAL: Mutex<Option<journal::Journal>> = Mutex::new(None);
 
+// Keep the full hash when the crate stem is too long for LINK. Compact
+// names have their own reservation tag and never overlap the ordinary
+// digest or journal namespace.
+const COMPACT: &str = "--c";
+const COMPACT_SUFFIX: &str = ".--c.rcgu.o";
+
 // The pinned compiler only generates alphanumeric invocation tags. Two
 // hyphens cannot collide with it. Check *all* directory entries, including
 // aliases and non-UTF-8 names. Punctuation needs no case folding on NTFS.
@@ -96,6 +102,7 @@ pub fn reserve(config: &Config) {
         return;
     }
     let mode = env::var("SKYFORGE_OBJECT_STAGE");
+    let mut tag = "--d";
     if matches!(mode.as_deref(), Ok("digest" | "journal")) {
         // MoveFileExW and LINK can have different long-path support.
         // Keep room for the longest ordinary object or symbol name,
@@ -111,10 +118,22 @@ pub fn reserve(config: &Config) {
             .unwrap_or_else(|| config.input.filestem());
         let stem = name.encode_utf16().count() + config.opts.cg.extra_filename.len();
         let suffix = ".--d.".len() + 64 + ".symbols.o".len();
-        if config.opts.unstable_opts.human_readable_cgu_names
-            || abs.as_os_str().encode_wide().count() + 1 + stem + suffix >= 260
-        {
+        if config.opts.unstable_opts.human_readable_cgu_names {
             return;
+        }
+        let dir = abs.as_os_str().encode_wide().count() + 1;
+        if dir + stem + suffix >= 260 {
+            // Bound the original 25-character CGU, compact digest,
+            // symbol list and retained pool paths separately. Journals
+            // include a nonce and retain the old fallback.
+            let longest = (stem + 1 + 25 + ".--c.rcgu.asm.o".len())
+                .max("sf.-h".len() + 64 + COMPACT_SUFFIX.len())
+                .max("sf.--c.".len() + 64 + ".symbols.o".len())
+                .max(".sf-objects-v1/-h".len() + 64 + ".o".len());
+            if mode.as_deref() != Ok("digest") || dir + longest >= 260 {
+                return;
+            }
+            tag = COMPACT;
         }
     }
     *OWNED.lock().unwrap() = match mode.as_deref() {
@@ -128,7 +147,7 @@ pub fn reserve(config: &Config) {
             // A switch back to tag staging can restore a much older
             // checkpoint under the original name. Separate *all* inputs,
             // including freshly generated ones, across those two modes.
-            let reserved = reserve_tag(out, "--d");
+            let reserved = reserve_tag(out, tag);
             rustc_incremental::graph::digest_link(reserved.is_some(), false);
             reserved
         }
@@ -256,10 +275,26 @@ fn hash_bytes(input: &mut fs::File, size: u64, name: &str, ext: &str) -> io::Res
 /// Keep the synthesized symbol list disjoint across link modes as well.
 pub fn symbols_name(stem: &str, bytes: &[u8]) -> String {
     if rustc_incremental::graph::digest_reserved() {
+        if suffix() == COMPACT_SUFFIX {
+            return format!("sf.--c.{}.symbols.o", blake3::hash(bytes).to_hex());
+        }
         format!("{stem}.--d.{}.symbols.o", blake3::hash(bytes).to_hex())
     } else {
         format!("{stem}.sf.symbols.o")
     }
+}
+
+// The unshortened name includes the content digest, CGU and crate
+// identity. Keep the suffix used to identify the first object when
+// preparing the symbol list. Do not touch ordinary compiler temporaries.
+pub fn compact_digest(path: PathBuf) -> PathBuf {
+    if let Some(leaf) = path.file_name()
+        && leaf.as_encoded_bytes().ends_with(COMPACT_SUFFIX.as_bytes())
+    {
+        let key = blake3::hash(leaf.as_encoded_bytes());
+        return path.with_file_name(format!("sf.-h{}{COMPACT_SUFFIX}", key.to_hex()));
+    }
+    path
 }
 
 fn digest_inputs(
@@ -428,7 +463,7 @@ fn digest_inputs(
                 let key = blake3::hash(leaf.as_encoded_bytes());
                 stage.join(format!("sf.--h.{}.o", key.to_hex()))
             } else {
-                full
+                compact_digest(full)
             };
             if !move_if_vacant(path, &target) {
                 return Err(io::Error::other(format!(
@@ -675,7 +710,13 @@ pub fn prepare(
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let fallback = path.with_extension(format!("{}-{id}.o", std::process::id()));
+    let mut fallback = path.with_extension(format!("{}-{id}.o", std::process::id()));
+    if suffix() == COMPACT_SUFFIX {
+        // An imprecise timestamp must still force a fresh name. Fold the
+        // process and time suffix into the hash to stay within the bound.
+        let key = blake3::hash(fallback.as_os_str().as_encoded_bytes());
+        fallback = path.with_file_name(format!("sf.--t.{}.o", key.to_hex()));
+    }
     if !move_if_vacant(path, &fallback) {
         sess.dcx()
             .fatal("could not isolate an object with uncertain timestamp");

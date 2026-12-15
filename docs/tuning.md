@@ -1890,6 +1890,64 @@ python @save @extra @ten --first-edit 9161 --sysroot-view read
 python @save @extra @ten --first-edit 9168 --sysroot-view control
 ```
 
+### Keeping linker inputs on longer paths
+
+The driver can fall back to ordinary temporary names when the full
+object name would reach the Windows path limit. For digest mode, hash
+the entire original filename into a compact spelling. This includes
+the full content digest, crate and codegen unit. Use a separate suffix
+for the compact form and check space for symbols, assembly, staging
+and the retained object directory before reserving any paths. Count
+UTF-16 code units, including both halves of a surrogate pair. The
+journal keeps its own path rules.
+
+Run `python tools/build_experiment.py --development` and
+`python tools/check_experiment.py --development` followed by
+`python tools/bench_paths.py`. The [boundary run](results/windows/tuning/pathedge3.jsonl)
+used three simultaneous `rustc --test -O -Ccodegen-units=128` processes.
+Each compiled 128 synthetic modules. Prime each length and rotate through
+all six permutations of the lengths for the next six edits. Check every
+binary after timing. Times and sizes below are medians across edited
+waves except the two totals and the retained object counts.
+
+| Directory UTF-16 units | Wall s | Total wall s | Total Job CPU s | Private resident MiB | Job writes MiB | Objects retained |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 144 | 0.324 | 2.049 | 5.70 | 80.05 | 4.97 | 2,268 |
+| 175 | 0.318 | 2.064 | 6.23 | 79.56 | 5.01 | 2,268 |
+| 176 | 0.622 | 3.755 | 11.91 | 135.32 | 14.80 | 0 |
+
+The first two lengths kept 126 objects per compiler and completed
+a full save on every third edit. The third length forced a full save
+every time. This compares the two sides of the boundary in one build.
+It does not measure a before-and-after change for Cargo. A longer
+crate stem can hit the fallback earlier.
+
+### Checking the parent path once per metadata directory
+
+Each sysroot file still needs its own open handle, path and NTFS
+checks. Keep a checked directory handle alive across opens in the
+same metadata store. Also use the file information already obtained
+in the final linker guard to check the read-only flag. This removes
+a second path lookup per retained object.
+
+The ten-checkout Cargo output directory was already eligible for
+digest names. Use `$save` and `$extra` above with
+`--count 10 --rounds 3 --sysroot-view read --recycle-inputs --disk-profile`.
+Run `--first-edit` 9262 with the previous driver, 9266 and 9270 with
+the revised one and 9274 with the previous one. Each side opened
+12,600 sysroot files. Cumulative elapsed time for 210 opens per
+compiler fell from a median 57.98 to 47.51 ms.
+
+| Six edits | Wall median s | Wall total s | Job CPU s | Compiler CPU s | Median private resident GiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [Original](results/windows/tuning/guard-base-a10.jsonl) and [repeat](results/windows/tuning/guard-base-b10.jsonl) | 6.627 | 39.859 | 389.83 | 335.19 | 5.418 |
+| [Reuse](results/windows/tuning/guard-reuse-a10.jsonl) and [repeat](results/windows/tuning/guard-reuse-b10.jsonl) | 6.513 | 46.488 | 390.59 | 334.47 | 5.392 |
+
+The shorter opens do not establish a total speedup. The last
+edit in the second revised run took 13.797 s. From 5.90 to 12.46 s
+the entire Job consumed only 0.297 CPU seconds. The largest sampled
+average disk write latency was 412 ms. The table includes the stall.
+
 ### Time spent parsing external modules
 
 The optional [module profiler](../patches/rustc/modules.rs) measures

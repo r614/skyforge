@@ -42,6 +42,21 @@ fn development() -> Result<(), &'static str> {
         env::set_var("SKYFORGE_CGU_GROUPS", "pool");
     } else {
         env::remove_var("SKYFORGE_CGU_GROUPS");
+        // Only the matching isolated build has all three guarded
+        // readers and the complete-checkpoint hooks. The journal in
+        // the slots preset uses a different object namespace.
+        if cfg!(skyforge_rotation) {
+            for (key, value) in [
+                ("SKYFORGE_GRAPH_READ", "read"),
+                ("SKYFORGE_QUERY_VIEW", "read"),
+                ("SKYFORGE_SYSROOT_VIEW", "read"),
+                ("SKYFORGE_RECYCLE_INPUTS", "1"),
+                ("SKYFORGE_STREAM_DRIVER", "1"),
+                ("SKYFORGE_BATCH_DRIVER", "1"),
+            ] {
+                env::set_var(key, value);
+            }
+        }
     }
     // Nested Skyforge builds make their own choice.
     env::remove_var("SKYFORGE_DEVELOPMENT");

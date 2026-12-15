@@ -84,7 +84,8 @@ impl Reader {
             self.before = private();
         }
         let opened = if self.read
-            && let Some(view) = guarded(path, self.verify, r"\dep-graph.bin", FILE_SHARE_READ.0)
+            && let Some(view) = pin_parent(path)
+                .and_then(|dir| guarded(path, self.verify, "dep-graph.bin", FILE_SHARE_READ.0, dir))
         {
             let opened = file_format::check_header(sess, path, Mapping::Guarded(view))?;
             self.direct = true;
@@ -145,7 +146,8 @@ impl Reader {
         // That guard travels with the map, including on failure or unwind.
         let share = FILE_SHARE_READ.0 | FILE_SHARE_DELETE.0;
         let opened = if self.read
-            && let Some(view) = guarded(path, self.verify, r"\query-cache.bin", share)
+            && let Some(view) = pin_parent(path)
+                .and_then(|dir| guarded(path, self.verify, "query-cache.bin", share, dir))
         {
             let identity = (view.data.as_ptr(), view.data.len());
             let map = sf_view_adapter::into_mmap(view.data);

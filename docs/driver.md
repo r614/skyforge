@@ -267,8 +267,8 @@ same test target. First run the [session setup](../README.md#repeat-tests-in-a-s
 from the Skyforge checkout. Then build the experiment there.
 
 ```powershell
-python tools/build_experiment.py --bitcode
-python tools/check_experiment.py --bitcode
+python tools/build_experiment.py --development
+python tools/check_experiment.py --development
 ```
 
 From your project, choose `retained` for edits inside existing functions
@@ -291,10 +291,20 @@ for test executables without the benchmark's profiling or tracing.
 Build scripts and helper programs keep their usual link settings.
 Cargo resolves the configured target directory first. Each checkout
 keeps its own outputs in a separate `skyforge-dev` subtree there.
-Long output paths can force ordinary temporary names and full saves.
-Rerun session setup if upgrading an older installation.
-For `slots` put the temporary directory and target on the same NTFS
-volume for hardlink reuse.
+
+On local NTFS with Rust 1.100.1 the `retained` preset also enables
+guarded reads of the dependency graph, query cache and sysroot metadata.
+It batches and streams validation for large dependency sets. Eligible
+one-shot compilers can [reuse the filenames in a retired checkpoint](tuning.md#keeping-validated-names-on-full-saves)
+when saving another one. The separate graph delta experiment is off.
+For `slots`, put the temporary directory and target on the same NTFS
+volume for hardlink reuse. This preset uses a different journal.
+
+Keep the target path short. The [compact filenames](tuning.md#keeping-linker-inputs-on-longer-paths)
+can fit an output directory of up to 175 UTF-16 code units for the
+measured crate. A longer crate name or directory can still force
+ordinary temporary names and full saves. Rerun session setup if
+upgrading an older installation.
 
 **Use ordinary Cargo for release validation.** Eligible test executables
 use incremental Microsoft linking with dead-code removal and identical-code

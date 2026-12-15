@@ -15,7 +15,7 @@ import time
 from unittest.mock import patch
 
 import benchmark
-from build_experiment import DEST, PATCHES
+from build_experiment import DEST, PATCHES, parse_experiment
 from rustc import ROOT, STABLE
 from scaling import check_layouts, graph_counters, group_counters, input_history, measurement, object_counters
 
@@ -1446,10 +1446,26 @@ def object_test(root, *, bitcode=False):
     print("Verified session slot identity, reuse, reversion, restored EXE/ILK, failed links and cleanup")
     if list(root.glob("*.--*")) or marker.exists():
         raise RuntimeError("a digest input or reservation survived linking")
-    # A 256-bit content name can exceed MAX_PATH even when rustc's own
-    # object and executable paths still fit. No receipt or checkpoint
-    # reservation should be used on either path, even after a restart.
-    deep = root / ("x" * max(1, 177 - len(str(root))))
+    def directory_at(units):
+        padding = units - len(str(root).encode("utf-16-le")) // 2 - 1
+        if padding < 3:
+            raise RuntimeError("run the path-boundary check from a shorter checkout")
+        # This character occupies two UTF-16 code units.
+        return root / ("\U0001f332" + "x" * (padding - 2))
+
+    # Cover both object preparation paths at the 259-character limit.
+    # Start each run from the same source shape and execute every image.
+    edge = directory_at(175)
+    edge.mkdir()
+    for number, mode in enumerate(("control", "overlap", "retain", "retain"), 77):
+        stats, staged = compile(number, mode, reserve="digest", output=edge)
+        if not staged or list(edge.glob("*.--*")) or (edge / ".sf-temporaries").exists():
+            raise RuntimeError("failed to use or release the compact digest reservation")
+        if mode == "retain" and not (stats and stats["retained_objects"]):
+            raise RuntimeError("long paths disabled the retained input pool")
+    # One additional UTF-16 code unit makes the longest retained path
+    # exceed MAX_PATH including its terminator. Stay on the stock path.
+    deep = directory_at(176)
     deep.mkdir()
     with hold_receipt(root, env, slots=True):
         for number, reserve in enumerate(("digest", "journal", "digest"), 81):
@@ -1576,10 +1592,11 @@ fn actual() {
     print("Verified trait candidate order, scopes, glob imports, lints and failed resolution")
 
 
-def development_test(root, *, bitcode):
+def development_test(root, *, bitcode, rotation=False):
     """Exercise the presets from a user's checkout with no project configuration."""
     import compare
     from check_session import session
+    from scaling import GRAPH_READ_FIELDS, QUERY_VIEW_FIELDS, TABLE_FIELDS
     tree = root / "dev"
     (tree / "src").mkdir(parents=True)
     (tree / "Cargo.toml").write_text(
@@ -1682,12 +1699,28 @@ def development_test(root, *, bitcode):
     for i, step in enumerate((0, 1, 2, 3, 4, 5, 0, 0, 0, 0, 0)):
         write(51 + i)
         flags = dict(plain, SKYFORGE_DEVELOPMENT="slots" if i >= 9 else "retained")
+        if rotation:
+            # This fixture also fits the small persistent worker. Exercise
+            # the one-shot path used by projects with procedural macros.
+            flags["SKYFORGE_RUSTC_WORKERS"] = "0"
         if i != 7:
             flags["SKYFORGE_RESUME_CHECKPOINT"] = "1"
         with session(launcher, flags, tree, "--lib") as (request, _):
             result = request("test current ... ok")
             if measurement(result, "checkpoint_step") != {"checkpoint_step": step}:
                 raise RuntimeError(f"unexpected checkpoint at launch {i}: {result[-1600:]}")
+            recycled = measurement(result, *TABLE_FIELDS["recycle_inputs"])
+            if rotation and i < 9:
+                graph = measurement(result, *GRAPH_READ_FIELDS)
+                query = measurement(result, *QUERY_VIEW_FIELDS)
+                libs = measurement(result, *TABLE_FIELDS["sysroot_view"])
+                if not (graph and graph["graph_read_only"] and query and query["query_view_read"]
+                        and libs and libs["sysroot_read"] and recycled and not recycled["recycle_discard"]):
+                    raise RuntimeError(f"missing development inputs at launch {i}: {result[-2000:]}")
+                if i in (7, 8) and not (recycled["recycled_objects"] and recycled["recycled_bitcode"]):
+                    raise RuntimeError(f"no input rotation on a complete save at launch {i}: {recycled}")
+            elif recycled is not None:
+                raise RuntimeError(f"unexpected rotation for launch {i}")
     print("Verified both development presets, cleanup, source reversion and ordinary target isolation")
 
 
@@ -2523,9 +2556,7 @@ if __name__ == "__main__":
     parser.add_argument("--parser", action="store_true", help="verify the parser and macro expansion experiments")
     parser.add_argument("--frontend", action="store_true", help="verify all four front-end experiments")
     parser.add_argument("--lazy-cursor", action="store_true", help="verify deferred nested parser snapshots")
-    args = parser.parse_args()
-    if args.recycle_inputs and not args.bitcode:
-        parser.error("--recycle-inputs requires --bitcode")
+    args = parse_experiment(parser)
     if args.recycle_inputs:
         from check_recycle import recycle_test
         with tempfile.TemporaryDirectory(dir=ROOT / "target", prefix="recycle-test-") as tmp:
@@ -2549,7 +2580,8 @@ if __name__ == "__main__":
         # Keep the active paths short enough for MSVC. object_test covers
         # falling back to randomized names with a long output directory.
         with tempfile.TemporaryDirectory(prefix="sf-") as dev:
-            development_test(Path(dev).resolve(), bitcode=args.bitcode)
+            development_test(Path(dev).resolve(), bitcode=args.bitcode,
+                             rotation=args.query_view and args.sysroot_view and args.recycle_inputs)
         if args.candidates:
             candidate_test(Path(tmp))
         if args.owners:

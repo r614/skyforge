@@ -133,10 +133,11 @@ impl Plan {
         // A read-only hardlink would also be read-only under the output
         // name. Never try to change the attributes of a cached object.
         if guard.meta.permissions().readonly() {
-            let dest = self.outputs.temp_path_for_cgu(
-                OutputType::Object,
-                if self.journal { name } else { &digest },
-            );
+            let dest = if self.journal {
+                self.outputs.temp_path_for_cgu(OutputType::Object, name)
+            } else {
+                stage::compact_digest(self.outputs.temp_path_for_cgu(OutputType::Object, &digest))
+            };
             copy_private(source, &dest)?;
             return Ok(if self.journal {
                 Prepared::Journal(dest)
@@ -150,7 +151,8 @@ impl Plan {
         if self.journal {
             return self.ordinary(source, name).map(Prepared::Journal);
         }
-        let dest = self.outputs.temp_path_for_cgu(OutputType::Object, &digest);
+        let dest =
+            stage::compact_digest(self.outputs.temp_path_for_cgu(OutputType::Object, &digest));
         if self.scratch {
             scratch_input(&mut guard, &dest)?;
         } else {

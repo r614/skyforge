@@ -5,7 +5,7 @@ use rustc_session::Session;
 use std::{
     env,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicUsize, Ordering::Relaxed},
     },
     time::Instant,
@@ -15,6 +15,7 @@ include!("file_view.rs");
 
 pub(crate) struct Policy {
     lib: Arc<Path>,
+    directory: OnceLock<Option<Arc<File>>>,
     read: bool,
     verify: bool,
     trace: Option<Counts>,
@@ -38,6 +39,7 @@ impl Policy {
             || env::var_os("SKYFORGE_SESSION_TRACE").is_some();
         Some(Self {
             lib: sess.target_tlib_path.dir.clone(),
+            directory: OnceLock::new(),
             read,
             verify,
             trace: trace.then(Counts::default),
@@ -63,10 +65,14 @@ impl Policy {
         let view = self
             .read
             .then(|| {
-                // Opening both the parent and file also checks the actual
-                // resolved path. The guard remains part of the OwnedSlice.
+                // Every candidate here has the same parent. Pin it once
+                // per CStore, but check both resolved handles on every
+                // open. Each OwnedSlice keeps its own reference.
+                let dir = self
+                    .directory
+                    .get_or_init(|| pin_parent(path).map(Arc::new));
                 let share = FILE_SHARE_READ.0 | FILE_SHARE_DELETE.0;
-                guarded(path, self.verify, &format!(r"\{name}"), share)
+                guarded(path, self.verify, name, share, dir.as_ref()?.clone())
             })
             .flatten();
         let direct = view.is_some();
