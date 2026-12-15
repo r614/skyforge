@@ -1802,6 +1802,131 @@ python @bench @wide --first-edit 9051 --query-view read
 python @bench @wide --first-edit 9058 --query-view control
 ```
 
+### Keeping validated names on full saves
+
+On Windows, even the [retained linker](#keeping-linker-inputs-across-commands)
+still creates a second set of hard links whenever rustc publishes a
+complete incremental cache. The isolated compiler can now rotate one
+[directory of retired inputs](../patches/rustc/recycle.rs) from the
+same private history. It takes it only during ordinary garbage collection
+under rustc's exclusive lock, after a successful publication. An exclusive
+create with delete-on-close claims the scratch directory without waiting.
+
+Rustc and LLVM still choose what to reuse. For each selection, keep a
+name only if open handles identify the same NTFS file in the previous
+checkpoint and scratch directory. Hold both against changes. All compiler
+writes go to an empty working directory. After code generation, unlink
+obsolete scratch names, move in the fresh files and put the assembled
+directory back under rustc's working lock. Never overwrite a stale link.
+If the reservation or file identity check fails, use the ordinary path.
+A failed merge can restore the omissions before moving files. An incomplete
+merge blocks publication. The benchmark rejects any discarded save.
+
+The [one](results/windows/tuning/sysret-verify1.jsonl) and
+[three](results/windows/tuning/sysret-verify3.jsonl) checkout pilots
+also compared the read-only [sysroot metadata](../patches/rustc/sysroot_view.rs)
+to the stock mapping on the same handle. All 3,150 edited opens matched.
+This path covers standalone target-library `.rmeta` files on local NTFS.
+The compiler still performs candidate lookup, version checks and decoding.
+Each process opened 210 files totaling 422.68 MiB on this installation
+with `rustc-dev`. Files opened over time do not all remain live.
+
+Each row below covers two series of six distinct function edits on
+ten simultaneous warm Cargo worktrees. Run the four combinations in
+opposite orders. Each series uses a complete save on edits three and
+six. Deferred, full and all edit columns show median wall time.
+Totals include all twelve edits, excluding opening and unchanged waves.
+Memory is the median sampled peak across edited waves.
+
+| Windows MSVC | Deferred s | Full s | All edits s | Total s | Job CPU s | Compiler CPU s | Private commit GiB | Private resident GiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [Original](results/windows/tuning/sysret-base-a10.jsonl) and [repeat](results/windows/tuning/sysret-base-b10.jsonl) | 6.484 | 8.057 | 6.572 | 84.26 | 828.84 | 722.69 | 6.75 | 5.39 |
+| [Sysroot view](results/windows/tuning/sysret-map-a10.jsonl) and [repeat](results/windows/tuning/sysret-map-b10.jsonl) | 6.526 | 8.007 | 6.613 | 84.40 | 832.31 | 726.86 | 5.86 | 5.37 |
+| [Input rotation](results/windows/tuning/sysret-keep-a10.jsonl) and [repeat](results/windows/tuning/sysret-keep-b10.jsonl) | 6.554 | 6.935 | 6.613 | 80.59 | 791.81 | 685.09 | 6.72 | 5.36 |
+| [Both](results/windows/tuning/sysret-both-a10.jsonl) and [repeat](results/windows/tuning/sysret-both-b10.jsonl) | 6.524 | 6.955 | 6.548 | 87.86 | 779.31 | 675.58 | 5.86 | 5.36 |
+
+- Mapping sysroot metadata cut median peak private commitment by about
+  0.9 GiB. Private resident memory was nearly flat. Per compiler the
+  median cumulative time opening those files rose from 23 to 59 ms.
+- With the same sysroot reader, rotation reduced the median span of
+  native input preparation on full saves from 887 to 177 ms. Each of
+  the 80 compiler saves using rotation kept 255 bitcode files and 254
+  native objects, moved six new files and published successfully.
+  Each retained name avoids a link operation. Ordinary materialization
+  was already using hard links, so this is not a byte-copy count.
+- With both changes, four full waves used 277.89 Job CPU seconds
+  including 76.89 kernel seconds, down from 328.28 and 118.42 with the
+  sysroot reader alone. All four took 35.62 s versus 32.13 s. On
+  [edit three of the repeat](results/windows/tuning/sysret-both-b10.jsonl)
+  the ten compilers all reached `tcx.finish()` and graph finalization
+  before a 5.54 s interval with only 0.30 Job CPU seconds. No linker
+  was running. The 14.87 s wave remains in the totals. These measurements
+  do not identify the cause of the stall.
+
+A restart may have no scratch directory. Seven of ten opening compilers
+in the first combined series used ordinary saves. The test in
+[check_recycle.py](../tools/check_recycle.py) also exercises conflicts,
+an incomplete merge, failed compilation, stale hard links with matching
+names, lengths and timestamps, and interchange with stock rustc.
+
+Use the `$bench` array from [the front-end trial](#removing-copies-inside-rustcs-front-end).
+Set the save interval to three for this comparison.
+
+```powershell
+python tools/build_experiment.py --bitcode --query-view --sysroot-view --recycle-inputs
+python tools/check_experiment.py --bitcode --query-view --sysroot-view --recycle-inputs
+$save = $bench -replace '^6$', '3'
+$extra = '--batch-driver','--input-waits','--graph-read','read','--query-view','read'
+python @save @extra --count 1 --rounds 6 --first-edit 9108 --sysroot-view verify --recycle-inputs
+python @save @extra --count 3 --rounds 3 --first-edit 9115 --sysroot-view verify --recycle-inputs
+$ten = '--count','10','--rounds','6'
+python @save @extra @ten --first-edit 9119 --sysroot-view control
+python @save @extra @ten --first-edit 9126 --sysroot-view read
+python @save @extra @ten --first-edit 9133 --sysroot-view read --recycle-inputs
+python @save @extra @ten --first-edit 9140 --sysroot-view control --recycle-inputs
+python @save @extra @ten --first-edit 9147 --sysroot-view control --recycle-inputs
+python @save @extra @ten --first-edit 9154 --sysroot-view read --recycle-inputs
+python @save @extra @ten --first-edit 9161 --sysroot-view read
+python @save @extra @ten --first-edit 9168 --sysroot-view control
+```
+
+### Time spent parsing external modules
+
+The optional [module profiler](../patches/rustc/modules.rs) measures
+scanner and parser work for out-of-line modules on the expansion
+thread. Timing begins after source loading and ends when the parser
+returns. The denominator starts after parsing the crate root and includes
+expansion, lowering and analysis. The cycle share uses only the calling
+thread. Cycles on this hybrid CPU do not convert directly to seconds.
+
+| Warm checkouts | Compiles | Scan ms | Parse ms | Through analysis ms | Combined time share | Combined cycle share |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| [1](results/windows/tuning/modtrace1.jsonl) | 3 | 37 | 60 | 2,063 | 4.69% | 4.76% |
+| [3](results/windows/tuning/modtrace3.jsonl) | 9 | 43 | 70 | 2,525 | 4.28% | 4.33% |
+| [10](results/windows/tuning/modtrace10.jsonl) and [repeat](results/windows/tuning/modtrace-b10.jsonl) | 60 | 88 | 125 | 4,201 | 5.09% | 5.21% |
+
+These are per-compiler medians over edits, including medians of each
+compiler's own ratios. The compiler saw 217 files and 3,702,079 source
+bytes on a typical edit. Removing even these entire intervals would
+leave most of the front end to run. All parsing and diagnostic paths
+remain active. At ten checkouts the six waves took 41.51 s with
+profiling versus 41.86 s in [control one](results/windows/tuning/modbase10.jsonl)
+and [control two](results/windows/tuning/modbase-b10.jsonl) combined.
+Both used the same build. Keep the profiler off for speed trials.
+
+Use `$save` and `$extra` from the preceding experiment.
+
+```powershell
+python tools/build_experiment.py --bitcode --query-view --sysroot-view --recycle-inputs --frontend
+$mods = '--sysroot-view','read','--recycle-inputs','--rounds','3'
+python @save @extra @mods --count 1 --first-edit 9175 --module-profile
+python @save @extra @mods --count 3 --first-edit 9179 --module-profile
+python @save @extra @mods --count 10 --first-edit 9183
+python @save @extra @mods --count 10 --first-edit 9187 --module-profile
+python @save @extra @mods --count 10 --first-edit 9191 --module-profile
+python @save @extra @mods --count 10 --first-edit 9195
+```
+
 ### Updating only the changed portions of a checkpoint
 
 On a complete checkpoint the Windows experiment can claim one retired

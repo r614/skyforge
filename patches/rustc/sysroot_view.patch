@@ -1,0 +1,108 @@
+--- a/rustc_metadata/src/lib.rs
++++ b/rustc_metadata/src/lib.rs
+@@ -19,6 +19,7 @@
+ mod host_dylib;
+ mod native_libs;
+ mod rmeta;
++mod sysroot_view;
+ 
+ pub mod creader;
+ pub mod diagnostics;
+--- a/rustc_metadata/src/creader.rs
++++ b/rustc_metadata/src/creader.rs
+@@ -61,6 +61,7 @@
+ 
+     /// Cached map from hash to CrateNum, to avoid scanning metas during crate resolution.
+     hash_to_cnum: UnordMap<Svh, CrateNum>,
++    sysroot_view: std::sync::OnceLock<Option<crate::sysroot_view::Policy>>,
+ 
+     /// Names that were used to load the crates via `extern crate` or paths.
+     resolved_externs: UnordMap<Symbol, CrateNum>,
+@@ -534,6 +535,7 @@
+             has_global_allocator: false,
+             has_alloc_error_handler: false,
+             hash_to_cnum: UnordMap::default(),
++            sysroot_view: Default::default(),
+             resolved_externs: UnordMap::default(),
+             unused_externs: Vec::new(),
+             used_extern_options: Default::default(),
+@@ -792,6 +794,7 @@
+             let mut locator = CrateLocator::new(
+                 tcx.sess,
+                 &*self.metadata_loader,
++                self.sysroot_view.get_or_init(|| crate::sysroot_view::Policy::new(tcx.sess)).as_ref(),
+                 name,
+                 // The all loop is because `--crate-type=rlib --crate-type=rlib` is
+                 // legal and produces both inside this type.
+--- a/rustc_metadata/src/locator.rs
++++ b/rustc_metadata/src/locator.rs
+@@ -244,6 +244,7 @@
+     // Immutable per-session configuration.
+     only_needs_metadata: bool,
+     metadata_loader: &'a dyn MetadataLoader,
++    sysroot_view: Option<&'a crate::sysroot_view::Policy>,
+     cfg_version: &'static str,
+ 
+     // Immutable per-search configuration.
+@@ -304,6 +305,7 @@
+     pub(crate) fn new(
+         sess: &'a Session,
+         metadata_loader: &'a dyn MetadataLoader,
++        sysroot_view: Option<&'a crate::sysroot_view::Policy>,
+         crate_name: Symbol,
+         is_rlib: bool,
+         hash: Option<Svh>,
+@@ -319,6 +321,7 @@
+         CrateLocator {
+             only_needs_metadata,
+             metadata_loader,
++            sysroot_view,
+             cfg_version: sess.cfg_version,
+             crate_name,
+             exact_paths: if hash.is_none() {
+@@ -612,6 +615,7 @@
+                 self.metadata_loader,
+                 self.cfg_version,
+                 Some(self.crate_name),
++                if self.is_proc_macro { None } else { self.sysroot_view },
+             ) {
+                 Ok(blob) => {
+                     if let Some(h) = self.crate_matches(crate_rejections, &blob, &lib) {
+@@ -821,6 +825,7 @@
+     loader: &dyn MetadataLoader,
+     cfg_version: &'static str,
+     crate_name: Option<Symbol>,
++    sysroot_view: Option<&crate::sysroot_view::Policy>,
+ ) -> Result<MetadataBlob, MetadataError<'p>> {
+     if !filename.exists() {
+         return Err(MetadataError::NotPresent(filename));
+@@ -907,7 +912,10 @@
+             // Header is okay -> inflate the actual metadata
+             buf.slice(|buf| &buf[data_start..(data_start + metadata_len)])
+         }
+-        CrateFlavor::Rmeta => get_rmeta_metadata_section(filename)?,
++        CrateFlavor::Rmeta => match sysroot_view {
++            Some(view) => view.load(filename, || get_rmeta_metadata_section(filename))?,
++            None => get_rmeta_metadata_section(filename)?,
++        },
+     };
+     let Ok(blob) = MetadataBlob::new(raw_bytes) else {
+         return Err(MetadataError::LoadFailure(format!(
+@@ -962,7 +970,7 @@
+     cfg_version: &'static str,
+ ) -> IoResult<()> {
+     let flavor = get_flavor_from_path(path);
+-    match get_metadata_section(target, flavor, path, metadata_loader, cfg_version, None) {
++    match get_metadata_section(target, flavor, path, metadata_loader, cfg_version, None, None) {
+         Ok(metadata) => metadata.list_crate_metadata(out, ls_kinds),
+         Err(msg) => Err(IoError::new(IoErrorKind::Other, msg.to_string())),
+     }
+@@ -992,7 +1000,7 @@
+     let (host, _) = Target::search(&host_tuple, Path::new(""), false).unwrap();
+ 
+     let metadata =
+-        get_metadata_section(&host, CrateFlavor::Dylib, path, metadata_loader, cfg_version, None)
++        get_metadata_section(&host, CrateFlavor::Dylib, path, metadata_loader, cfg_version, None, None)
+             .map_err(|err| io::Error::other(err.to_string()))?;
+     let stable_crate_id = metadata.get_root().stable_crate_id();
+ 

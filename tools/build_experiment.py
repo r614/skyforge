@@ -47,6 +47,8 @@ OWNER_INPUTS = {
     "rustc_middle/src/ty/context.rs": "7b484894e3e22aedd8a9152ec10eec544ff37be9a242c346cd37473c2edc2381",
 }
 FRONTEND_INPUTS = {
+    "compiler/rustc_expand/src/module.rs": "5ede4acb2c97155ac94162b18ef8a71c7d9d261ee5635e4a3c2676add1eee236",
+    "compiler/rustc_driver_impl/src/lib.rs": "50d1d1bf05bc014f6527b0d2702159cf874b8dce5f52eebccde4c03fcc1b5e76",
     "compiler/rustc_proc_macro/Cargo.toml": "19cc449e6402762e320fe04604d045b7018854f43405c25a25afbfcd9894ee79",
     "library/proc_macro/src/lib.rs": "814abfb907cecb3db568919f4b022ada310818f023fe3699815b815088f3743d",
     "library/proc_macro/src/bridge/mod.rs": "cdcdf5e2d24471f06b59f2baa7f254c5160bc0acc25a06c535f8cb3872eeb83b",
@@ -78,8 +80,16 @@ EXPANSION_INPUTS = {
     "rustc_ast/src/token.rs": "c23ea560d209c8be06e774ee62ba30abbe31a1178ca6a959421d5afa02a7cde1",
     "rustc_data_structures/src/flat_map_in_place.rs": "f2948a1997f252145352c59282b4052af75e9a7b2a4b20c98fcb052573c55a13",
 }
+SYSROOT_INPUTS = {
+    "rustc_metadata/src/lib.rs": "9476ee543b1b4ecb1d18288d3f9eebb787cc88e74a242f236e7226f1f987d894",
+    "rustc_metadata/src/creader.rs": "33f723fa975dac99901a431e37bbe4ec7ded453758a88374d1b8b358f0db1cde",
+    "rustc_metadata/src/locator.rs": "3e91bea232fdf8b8b01858bb55fb923f63f8c3ea66071cfc8eda9e9cebb9d758",
+    "rustc_session/src/search_paths.rs": "b35882c5f29150c62f4561d73d0ece83d53f0741d1777685a809cf45bc616f6b",
+}
 GRAPH_INPUTS = {
     **BITCODE_INPUTS,
+    "rustc_hashes/src/lib.rs": "ecb7777ffca8e89ad7056cc864771983a3eb4384049d739fbd5b562ed2d53850",
+    "rustc_serialize/src/opaque.rs": "5278a6afb931010faf6556873857a3b50247ff11fa8cf8fd6e863014970fb48a",
     "rustc_interface/src/passes.rs": "db2febfd53feed6a42a1302f2409ac3b1017d2d527e55f77e347931bd662e2aa",
     "rustc_middle/src/query/on_disk_cache.rs": "b9f2f81129e7bea487fef32fe41710896cede68c878e9bafd640f21e46c6285c",
     "rustc_incremental/src/lib.rs": "55f5fd90cbf3d24edc795584bd406d3d16a09ffe5887240d0aec35e2cfb2f6c9",
@@ -98,7 +108,8 @@ PATCHES = ROOT / "patches/rustc"
 DEST = ROOT / "target/experiment/release"
 
 
-def patch(stage, env, *, owners=False, candidates=False, expansion=False, parser=False, frontend=False, lazy=False):
+def patch(stage, env, *, owners=False, candidates=False, expansion=False, parser=False, frontend=False, lazy=False,
+          sysroot_view=False, recycle_inputs=False):
     shutil.copytree(ROOT / "driver/src", stage / "driver/src")
     (stage / "src").mkdir()
     shutil.copyfile(ROOT / "src/protocol.rs", stage / "src/protocol.rs")
@@ -114,10 +125,13 @@ def patch(stage, env, *, owners=False, candidates=False, expansion=False, parser
     for name in ("graph.rs", "spare.rs", "seed.rs", "window.rs", "causes.rs"):
         (stage / "rustc_incremental/src" / name).write_bytes((PATCHES / name).read_bytes().replace(b"\r\n", b"\n"))
     shutil.copyfile(PATCHES / "reading.rs", stage / "rustc_incremental/src/persist/reading.rs")
+    shutil.copyfile(PATCHES / "file_view.rs", stage / "rustc_incremental/src/persist/file_view.rs")
     shutil.copyfile(ROOT / "src/share/borrow/frame.rs", stage / "rustc_incremental/src/persist/frame.rs")
     if expansion:
-        patches.extend(["expansion", "expansion_metadata"])
+        patches.append("expansion")
         shutil.copyfile(PATCHES / "expansion.rs", stage / "rustc_expand/src/expansion.rs")
+    if expansion or sysroot_view:
+        patches.append("expansion_metadata")
     if parser:
         patches.extend(["parser", "parse_scope"])
         module = stage / "rustc_parse/src/skyforge.rs"
@@ -126,25 +140,39 @@ def patch(stage, env, *, owners=False, candidates=False, expansion=False, parser
         patches.append("lazy_cursor")
         shutil.copyfile(PATCHES / "lazy_cursor.rs", stage / "rustc_parse/src/parser/lazy_cursor.rs")
     if frontend:
-        patches.extend(["bridge", "decoded", "capacity"])
+        patches.extend(["bridge", "decoded", "capacity", "modules"])
+        shutil.copyfile(PATCHES / "modules.rs", stage / "rustc_parse/src/modules.rs")
         shutil.copyfile(PATCHES / "capacity.rs", stage / "rustc_resolve/src/capacity.rs")
         shutil.copyfile(PATCHES / "bridge.rs", stage / "rustc_proc_macro/src/bridge/skyforge.rs")
         shutil.copyfile(PATCHES / "decoded.rs", stage / "rustc_metadata/src/decoded.rs")
+    if sysroot_view:
+        patches.append("sysroot_view")
+        for name in ("file_view.rs", "sysroot_view.rs"):
+            shutil.copyfile(PATCHES / name, stage / "rustc_metadata/src" / name)
     if candidates:
         patches.append("candidates")
     if owners:
         patches.append("owner")
         shutil.copyfile(PATCHES / "owner.rs", stage / "rustc_ast_lowering/src/owner.rs")
-    for name in patches:
+    def apply(name):
         data = (PATCHES / f"{name}.patch").read_bytes().replace(b"\r\n", b"\n")
         subprocess.run(["git", "-c", "core.autocrlf=false", "apply", "--no-index", "-"],
                        input=data, check=True, cwd=stage, env=isolated)
+
+    for name in patches:
+        apply(name)
     for name in ("isolation.rs", "groups.rs", "layout.rs"):
         shutil.copyfile(PATCHES / name, stage / "rustc_monomorphize/src" / name)
     for name in ("stage.rs", "cleanup.rs", "journal.rs", "receipt.rs", "phases.rs", "kept.rs"):
         shutil.copyfile(PATCHES / name, stage / "rustc_interface/src" / name)
     for name in ("batch.rs", "bitcode.rs", "audit.rs", "lowering.rs", "views.rs", "gate.rs"):
         shutil.copyfile(PATCHES / name, stage / "driver/src" / name)
+    if recycle_inputs:
+        shutil.copyfile(PATCHES / "recycle.rs", stage / "rustc_incremental/src/recycle.rs")
+        for src in ("driver/src/batch.rs", "driver/src/bitcode.rs", "rustc_interface/src/stage.rs"):
+            path = stage / src
+            path.write_bytes(path.read_bytes().replace(b"\r\n", b"\n"))
+        apply("recycle")
 
 
 def check_target(stage, cargo, env):
@@ -189,7 +217,9 @@ def compiler_flags(generate, profile, native, units):
 
 def build(stage, *, bitcode=False, candidates=False, owners=False, expansion=False, parser=False,
           frontend=False, lazy=False, host_generate=None, host_profile=None, host_native=False, host_units=None,
-          query_view=False):
+          query_view=False, sysroot_view=False, recycle_inputs=False):
+    if recycle_inputs and not bitcode:
+        raise ValueError("--recycle-inputs needs --bitcode")
     env = benchmark.environment(STABLE)
     host_flags = compiler_flags(host_generate, host_profile, host_native, host_units)
     if host_generate:
@@ -250,7 +280,7 @@ def build(stage, *, bitcode=False, candidates=False, owners=False, expansion=Fal
         for name, expected in OWNER_INPUTS.items():
             if hashlib.sha256((compiler / name).read_text("utf-8").encode()).hexdigest() != expected:
                 raise RuntimeError(f"unexpected HIR fingerprint implementation in {name}")
-    if candidates or frontend:
+    if candidates or frontend or sysroot_view:
         for name, expected in RESOLUTION_INPUTS.items():
             source = compiler / "rustc_resolve/src" / name
             if hashlib.sha256(source.read_text("utf-8").encode()).hexdigest() != expected:
@@ -263,7 +293,13 @@ def build(stage, *, bitcode=False, candidates=False, owners=False, expansion=Fal
         # The metadata loader and buffer shared with LLVM stay in the sysroot.
         i = crates.index("rustc_interface")
         crates[i:i] = ["rustc_expand", "rustc_expand_queries", "rustc_builtin_macros", "rustc_metadata"]
-    if candidates or expansion:
+    if sysroot_view:
+        for name, expected in SYSROOT_INPUTS.items():
+            if hashlib.sha256((compiler / name).read_text("utf-8").encode()).hexdigest() != expected:
+                raise RuntimeError(f"unexpected metadata reader in {name}")
+        if not expansion:
+            crates.insert(crates.index("rustc_interface"), "rustc_metadata")
+    if candidates or expansion or sysroot_view:
         crates.insert(crates.index("rustc_interface"), "rustc_resolve")
     for name in crates:
         shutil.copytree(compiler / name, stage / name)
@@ -271,12 +307,12 @@ def build(stage, *, bitcode=False, candidates=False, owners=False, expansion=Fal
         # The compiler crate points straight at library/proc_macro.
         shutil.copytree(compiler.parent / "library/proc_macro/src", stage / "rustc_proc_macro/src")
     patch(stage, env, owners=owners, candidates=candidates, expansion=expansion, parser=parser,
-          frontend=frontend, lazy=lazy)
+          frontend=frontend, lazy=lazy, sysroot_view=sysroot_view, recycle_inputs=recycle_inputs)
     cfg = dict(env, CFG_RELEASE=STABLE, CFG_VERSION=version.splitlines()[0].removeprefix("rustc "),
                CFG_VER_DATE=fields["commit-date"], CFG_VER_HASH=REV, CFG_RELEASE_CHANNEL="stable",
                RUSTC_INSTALL_BINDIR="bin", CFG_DEFAULT_CODEGEN_BACKEND="llvm",
                SKYFORGE_COMPILER_ID=REV + "-" + HOST)
-    if expansion:
+    if expansion or sysroot_view:
         cfg.update(CFG_VIRTUAL_RUST_SOURCE_BASE_DIR="/rustc/" + REV,
                    CFG_VIRTUAL_RUSTC_DEV_SOURCE_BASE_DIR="/rustc/" + REV)
 
@@ -313,7 +349,7 @@ def build(stage, *, bitcode=False, candidates=False, owners=False, expansion=Fal
         variants["sf_view_adapter"] = stage / "libsf_view_adapter.rlib"
         compile_crate("sf_view_adapter", "--edition=2024", "--crate-type=rlib", adapter,
                       "-o", variants["sf_view_adapter"])
-    if expansion:
+    if expansion or sysroot_view:
         # The sysroot contains two builds of each crate. Select the
         # compiler-side ones reported by -Zls=root on the pinned rustc.
         libdir = rustc.parent.parent / "lib/rustlib" / HOST / "lib"
@@ -327,7 +363,7 @@ def build(stage, *, bitcode=False, candidates=False, owners=False, expansion=Fal
         deps = [name.replace("-", "_") for name in manifest["dependencies"]]
         if crate == "rustc_driver_impl":
             deps.extend(["windows", "ctrlc"])
-        if crate in ("rustc_interface", "rustc_incremental"):
+        if crate in ("rustc_interface", "rustc_incremental") or (sysroot_view and crate == "rustc_metadata"):
             deps.append("windows")
         args = []
         if query_view and crate == "rustc_incremental":
@@ -387,6 +423,10 @@ if __name__ == "__main__":
                         help="include parser, proc macro, metadata and resolver allocation experiments")
     parser.add_argument("--query-view", action="store_true",
                         help="build the isolated, guarded Windows query-cache reader")
+    parser.add_argument("--sysroot-view", action="store_true",
+                        help="include the guarded Windows sysroot metadata reader")
+    parser.add_argument("--recycle-inputs", action="store_true",
+                        help="include the retired checkpoint experiment (requires --bitcode)")
     profile = parser.add_mutually_exclusive_group()
     profile.add_argument("--host-generate", type=Path, metavar="DIRECTORY",
                          help="instrument the experimental compiler for a separate training run")

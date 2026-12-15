@@ -302,6 +302,9 @@ fn counter(directory: &Path, publish: bool) -> Option<u8> {
     // the record must still identify the most recent finalized session.
     let (period, marker) = match env::var("SKYFORGE_CHECKPOINT_INTERVAL") {
         Err(env::VarError::NotPresent) => (3, "skyforge-checkpoint-v3"),
+        // A durable comparison arm. Publish every eligible edit and
+        // never read or update the advisory deferral counter.
+        Ok(s) if s == "1" => return None,
         Ok(s) if s == "3" => (3, "skyforge-checkpoint-v3"),
         Ok(s) if s == "6" => (6, "skyforge-checkpoint-v3-6"),
         Ok(s) if s == "12" => (12, "skyforge-checkpoint-v3-12"),

@@ -1,0 +1,301 @@
+diff --git a/driver/src/batch.rs b/driver/src/batch.rs
+--- a/driver/src/batch.rs
++++ b/driver/src/batch.rs
+@@ -97,6 +97,8 @@
+     bound: Vec<bool>,
+     direct: Option<Vec<OnceLock<Prepared>>>,
+     pool: Option<stage::kept::Pool>,
++    #[cfg(skyforge_bitcode)]
++    recycle: Option<Arc<stage::recycle::Slot>>,
+     first: Option<usize>,
+     scratch: bool,
+ }
+@@ -114,7 +116,7 @@
+         Ok(dest)
+     }
+ 
+-    fn prepare(&self, index: usize, source: &Path, name: &str) -> io::Result<Prepared> {
++    fn prepare(&self, index: usize, source: &Path, name: &str, held: &mut Option<fs::File>) -> io::Result<Prepared> {
+         // The symbol list and import library helpers need the first
+         // regular temporary. Preserve the spellings of journaled inputs
+         // even when they later come from an incremental checkpoint.
+@@ -145,6 +147,10 @@
+             });
+         }
+         if let Some(pin) = candidate.and_then(|pool| pool.pin(&guard, source, name, &digest)) {
++            #[cfg(skyforge_bitcode)]
++            if self.recycle.is_some() {
++                *held = Some(guard.file);
++            }
+             return Ok(Prepared::Kept(pin));
+         }
+         if self.journal {
+@@ -162,14 +168,20 @@
+     fn materialize(&self, index: usize, wp: &WorkProduct) -> io::Result<()> {
+         let name = &wp.saved_files["o"];
+         let source = self.old.join(name);
++        let mut held = None;
+         if let Some(slots) = &self.direct {
+-            let ready = self.prepare(index, &source, &wp.cgu_name)?;
++            let ready = self.prepare(index, &source, &wp.cgu_name, &mut held)?;
+             assert!(slots[index].set(ready).is_ok(), "duplicated copy job");
+         } else {
+             self.ordinary(&source, &wp.cgu_name)?;
+         }
+         if let Some(store) = &self.store {
+-            copy(&source, &store.join(name))?;
++            let dest = store.join(name);
++            #[cfg(skyforge_bitcode)]
++            if self.recycle.as_ref().is_some_and(|slot| slot.keep(&source, &dest, held)) {
++                return Ok(());
++            }
++            copy(&source, &dest)?;
+         }
+         Ok(())
+     }
+@@ -328,8 +340,6 @@
+         .downcast::<OngoingCodegen<Batch>>()
+         .unwrap()
+         .join(sess, incr, info);
+-    #[cfg(skyforge_bitcode)]
+-    bitcode::finish(incr);
+     let finished = COPY.lock().unwrap().take();
+     if let Some(plan) = finished {
+         let plan = Arc::try_unwrap(plan).ok().expect("still running copy jobs");
+@@ -430,6 +440,8 @@
+             );
+         }
+     }
++    #[cfg(skyforge_bitcode)]
++    bitcode::finish(incr);
+     audit::finish(&modules);
+     (modules, products)
+ }
+@@ -636,6 +648,8 @@
+                     || direct && matches!(mode.as_deref(), Ok("fused" | "scratch" | "retain")))
+                 .then(|| (0..copies.len()).map(|_| OnceLock::new()).collect()),
+                 pool,
++                #[cfg(skyforge_bitcode)]
++                recycle: selection.recycle(),
+                 first,
+                 scratch: direct && mode.as_deref() == Ok("scratch"),
+                 fresh: if digest {
+diff --git a/driver/src/bitcode.rs b/driver/src/bitcode.rs
+--- a/driver/src/bitcode.rs
++++ b/driver/src/bitcode.rs
+@@ -1,5 +1,6 @@
+ //! Skip the second name for pre-LTO bitcode only when the compiler has
+-//! already selected this product and will discard the new session.
++//! already selected this product. Full saves need an independently
++//! pinned, identical hard link in a private scratch directory.
+ use super::*;
+ use std::{
+     cell::RefCell,
+@@ -17,7 +18,8 @@
+ const REPARSE_POINT: u32 = 0x400;
+ 
+ struct Slot {
+-    source: OnceLock<File>,
++    // The full-save reservation owns the pinned file on a recycle hit.
++    source: OnceLock<Option<File>>,
+     selected: std::sync::atomic::AtomicBool,
+ }
+ 
+@@ -27,6 +29,7 @@
+     verify: bool,
+     slots: BTreeMap<String, Slot>,
+     _directory: File,
++    recycle: Option<Arc<stage::recycle::Slot>>,
+ }
+ 
+ // Like the batch plan, one handoff per compiler invocation. Only the
+@@ -52,7 +55,10 @@
+     };
+     let new = &*incr.new_session_directory;
+     let products = tcx.dep_graph.previous_work_products();
+-    if !stage::transient(new) || old == new || products.len() > MAX_UNITS {
++    let deferred = stage::transient(new);
++    if old == new || products.len() > MAX_UNITS
++        || (!deferred && env::var("SKYFORGE_RECYCLE_INPUTS").as_deref() != Ok("1"))
++    {
+         return guard;
+     }
+     // SerializedModule::from_file opens the name again on the coordinator
+@@ -73,6 +79,15 @@
+     {
+         return guard;
+     }
++    let recycle = if deferred {
++        None
++    } else if let Some(slot) =
++        stage::recycle::begin(tcx.sess, incr, crate::link::move_if_vacant)
++    {
++        Some(slot)
++    } else {
++        return guard;
++    };
+     let names = products
+         .items()
+         .map(|(_, wp)| wp.cgu_name.as_str())
+@@ -100,6 +115,7 @@
+         verify: env::var("SKYFORGE_VERIFY_BITCODE").as_deref() == Ok("1"),
+         slots,
+         _directory: directory,
++        recycle,
+     });
+     assert!(CURRENT.lock().unwrap().replace(plan.clone()).is_none());
+     SUBMIT.with(|s| assert!(s.replace(Some(plan)).is_none()));
+@@ -136,6 +152,14 @@
+             if !meta.is_file() || meta.file_attributes() & REPARSE_POINT != 0 {
+                 return None;
+             }
++            let file = if let Some(r) = &plan.recycle {
++                if !r.keep(from, to, Some(file)) {
++                    return None;
++                }
++                None
++            } else {
++                Some(file)
++            };
+             assert!(
+                 item.source.set(file).is_ok(),
+                 "duplicate bitcode submission"
+@@ -159,9 +183,13 @@
+                 c.new_incr_comp_session_dir.as_deref(),
+                 Some(p.new.as_path())
+             );
+-            assert!(stage::transient(&p.new));
++            assert!(p.recycle.is_some() || stage::transient(&p.new));
+         }
+         Self(plan)
++    }
++
++    pub(super) fn recycle(&self) -> Option<Arc<stage::recycle::Slot>> {
++        self.0.as_ref()?.recycle.clone()
+     }
+ 
+     pub(super) fn input(&self, wp: &WorkProduct, original: PathBuf) -> PathBuf {
+@@ -187,15 +215,18 @@
+ 
+ pub(super) fn finish(incr: Option<&IncrCompSession>) {
+     let mut count = 0usize;
++    let mut recycle = None;
+     if let Some(plan) = CURRENT.lock().unwrap().take() {
+         assert!(incr.is_some_and(|s| *s.new_session_directory == *plan.new));
+-        assert!(stage::transient(&plan.new));
++        recycle = plan.recycle.clone();
++        assert!(recycle.is_some() || stage::transient(&plan.new));
+         for slot in plan.slots.values() {
+             let used = slot.selected.load(Ordering::Relaxed);
+             assert_eq!(slot.source.get().is_some(), used, "unmatched bitcode input");
+-            count += usize::from(used);
+-        }
+-    }
++            count += usize::from(used && recycle.is_none());
++        }
++    }
++    stage::recycle::finish(recycle);
+     if env::var("SKYFORGE_BORROW_BITCODE").as_deref() == Ok("1")
+         && (env::var_os("SKYFORGE_TRACE").is_some()
+             || env::var_os("SKYFORGE_SESSION_TRACE").is_some())
+diff --git a/rustc_incremental/src/graph.rs b/rustc_incremental/src/graph.rs
+--- a/rustc_incremental/src/graph.rs
++++ b/rustc_incremental/src/graph.rs
+@@ -1,6 +1,8 @@
+ //! Experiment for the pinned compiler. Never write into a live incremental
+ //! session. Retain one file only as a scratch buffer when rustc collects it.
+ pub use crate::seed::direct_seed;
++#[path = "recycle.rs"]
++pub mod recycle;
+ use rustc_serialize::opaque::FileEncoder;
+ use rustc_session::{IncrCompSession, Session, config::OutputType};
+ use std::{
+@@ -368,6 +370,7 @@
+ pub(crate) fn published(sess: &Session, directory: &Path) {
+     if eligible(sess) {
+         let _ = counter(directory, true);
++        recycle::published(directory);
+     }
+ }
+ 
+diff --git a/rustc_incremental/src/persist/fs.rs b/rustc_incremental/src/persist/fs.rs
+--- a/rustc_incremental/src/persist/fs.rs
++++ b/rustc_incremental/src/persist/fs.rs
+@@ -294,6 +294,11 @@
+         return;
+     }
+ 
++    // A partial assembly must never become a selectable rustc session.
++    if crate::graph::recycle::incomplete(&incr_comp_session) {
++        return;
++    }
++
+     // The svh is always produced when incr. comp. is enabled.
+     let svh = svh.unwrap();
+ 
+@@ -776,6 +781,11 @@
+ 
+     // Delete all but the most recent of the candidates
+     deletion_candidates.all(|(path, lock)| {
+         crate::graph::retire(sess, &path);
++        if crate::graph::recycle::retire(&path) {
++            delete_session_dir_lock_file(sess, &lock_file_path(&path));
++            drop(lock);
++            return true;
++        }
+         debug!("garbage_collect_session_directories() - deleting `{}`", path.display());
+ 
+diff --git a/rustc_incremental/src/seed.rs b/rustc_incremental/src/seed.rs
+--- a/rustc_incremental/src/seed.rs
++++ b/rustc_incremental/src/seed.rs
+@@ -59,14 +59,14 @@
+     .then_some(())
+ }
+ 
+-fn base36(s: &str, len: usize) -> bool {
++pub(crate) fn base36(s: &str, len: usize) -> bool {
+     s.len() == len
+         && s.bytes()
+             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+         && u128::from_str_radix(s, 36).is_ok()
+ }
+ 
+-fn directory(path: &Path) -> Option<File> {
++pub(crate) fn directory(path: &Path) -> Option<File> {
+     let d = File::options()
+         // Attribute-only handles do not reserve this name against rename.
+         .read(true)
+@@ -78,7 +78,7 @@
+     (m.is_dir() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0).then_some(d)
+ }
+ 
+-fn local_ntfs(dir: &File) -> Option<()> {
++pub(crate) fn local_ntfs(dir: &File) -> Option<()> {
+     let handle = HANDLE(dir.as_raw_handle());
+     let mut path = [0; 1024];
+     // SAFETY: the handle and both bounded output slices live through the calls.
+diff --git a/rustc_interface/src/queries.rs b/rustc_interface/src/queries.rs
+--- a/rustc_interface/src/queries.rs
++++ b/rustc_interface/src/queries.rs
+@@ -125,7 +125,9 @@
+         let _timer = sess.timer("link");
+ 
+         let layout = sess.time("serialize_work_products", || {
+-            if incr_comp_session.as_ref().is_some_and(rustc_incremental::graph::deferred) {
++            if incr_comp_session.as_ref().is_some_and(|s| {
++                rustc_incremental::graph::deferred(s) || rustc_incremental::graph::recycle::incomplete(s)
++            }) {
+                 return None;
+             }
+             let hint = rustc_monomorphize::layout::capture(incr_comp_session.as_ref(), &work_products);
+diff --git a/rustc_interface/src/stage.rs b/rustc_interface/src/stage.rs
+--- a/rustc_interface/src/stage.rs
++++ b/rustc_interface/src/stage.rs
+@@ -6,6 +6,7 @@
+ use rustc_codegen_ssa::{CompiledModules, CrateInfo};
+ pub use rustc_incremental::graph::causes;
+ pub use rustc_incremental::graph::direct_seed;
++pub use rustc_incremental::graph::recycle;
+ pub use rustc_incremental::graph::transient;
+ use rustc_middle::dep_graph::WorkProductMap;
+ use rustc_session::{

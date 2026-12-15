@@ -242,6 +242,14 @@ def graph_read_test(root):
     build(13, "off", "1")
     if not build(14, "verify", "1")["graph_decoded"]:
         raise RuntimeError("graph did not recover after rejecting the query index")
+    for n, offset in enumerate((-37, -29, -21), 15):
+        with graph().open("r+b") as file:
+            file.seek(offset, 2)
+            file.write(b"\xff" * 8)
+        if build(n, "read", "1")["graph_decoded"]:
+            raise RuntimeError(f"accepted corrupt graph counts at {offset}")
+    if not build(18, "verify", "1")["graph_decoded"]:
+        raise RuntimeError("failed to recover from corrupt graph counts")
     print("Verified read-only graph bytes, guard fallback and invalidation")
 
 
@@ -406,6 +414,85 @@ pub fn wait(_: proc_macro::TokenStream, item: proc_macro::TokenStream) -> proc_m
             raise RuntimeError("invalid query footer did not recover")
     print("Verified query views, reader lifetime, writer fallback, invalidation, recovery and stock interchange")
 
+
+def external_inputs_test(root, *, sysroot_view=False, modules=False):
+    """Measure only eligible files. Keep normal path lookup, errors and execution."""
+    from scaling import TABLE_FIELDS, check_tables
+    work = root / "external-inputs"
+    work.mkdir()
+    env = benchmark.environment(STABLE)
+    exe = DEST / "skyforge-rustc.exe"
+    flags = ["--test", "--edition=2021", "read.rs", "-Cincremental=inc"]
+    (work / "read.rs").write_text(
+        '#[path="separate.rs"] mod input;\n#[test] fn check() { '
+        'assert_eq!(input::number().to_string(), std::env::var("CHECK_VALUE").unwrap()); }\n',
+        encoding="utf-8")
+    module = work / "separate.rs"
+
+    def build(n, mode, extra=(), error=None):
+        source = f'pub fn number() -> usize {{ {n} + include!("offset.in") }}\n'
+        module.write_bytes(source.encode())
+        (work / "offset.in").write_text(str(2 * n), encoding="ascii")
+        opts = dict(env, SKYFORGE_TRACE="1", SKYFORGE_SYSROOT_VIEW=mode,
+                    SKYFORGE_MODULE_PROFILE="1" if modules and mode != "off" else "0")
+        tool = "rustc" if mode == "stock" else exe
+        p = subprocess.run([tool, *flags, *extra], cwd=work, env=opts, timeout=90, capture_output=True, text=True)
+        if error:
+            if p.returncode != 1 or error not in p.stderr:
+                raise RuntimeError(p.stderr[-1600:])
+            return
+        if p.returncode:
+            raise RuntimeError(p.stderr[-1600:])
+        if not extra:
+            subprocess.run([work / "read.exe"], env=dict(env, CHECK_VALUE=str(3 * n)), cwd=work,
+                           check=True, capture_output=True, timeout=30)
+        trace = {}
+        for key, active, setting in (("sysroot_view", sysroot_view, mode), ("module_profile", modules, "1")):
+            sample = measurement(p.stderr, *TABLE_FIELDS[key])
+            if active and mode not in ("off", "stock"):
+                check_tables(key, [sample], 1, setting)
+                trace[key] = sample
+            elif sample is not None:
+                raise RuntimeError(f"unexpected {key} measurement")
+        if "module_profile" in trace:
+            s = trace["module_profile"]
+            if s["module_files"] != 1 or s["module_bytes"] != len(source):
+                raise RuntimeError(f"out-of-line module counted incorrectly: {s}")
+        return trace.get("sysroot_view")
+
+    build(1, "off")
+    control = build(2, "control")
+    verified = build(3, "verify")
+    direct = build(4, "read")
+    build(5, "stock")
+    if sysroot_view:
+        for view in (verified, direct):
+            if (not view["sysroot_read"] or view["sysroot_read"] != control["sysroot_files"]
+                    or view["sysroot_bytes"] != control["sysroot_bytes"]):
+                raise RuntimeError((view, control))
+        # Exercise conflicting writers only in a disposable metadata-only
+        # sysroot. No installed file is mutated, aliased or opened for writing.
+        target_lib = Path(benchmark.output(env, "rustc", "--print", "target-libdir"))
+        disposable = work / "sysroot"
+        libs = disposable / "lib/rustlib/x86_64-pc-windows-msvc/lib"
+        libs.mkdir(parents=True)
+        for path in target_lib.glob("lib*.rmeta"):
+            shutil.copyfile(path, libs / path.name)
+        core, = libs.glob("libcore-*.rmeta")
+        metadata = ["--emit=metadata", "--sysroot", disposable]
+        normal = build(6, "verify", metadata)
+        with core.open("r+b"):
+            busy = build(7, "verify", metadata)
+        if not normal["sysroot_read"] or busy["sysroot_fallback"] != normal["sysroot_fallback"] + 1:
+            raise RuntimeError((normal, busy))
+        with core.open("r+b") as broken:
+            broken.write(b"damaged")
+        build(8, "stock", metadata, "error")
+        build(8, "read", metadata, "error")
+        shutil.copyfile(target_lib / core.name, core)
+        if build(9, "read", metadata)["sysroot_fallback"]:
+            raise RuntimeError("failed to recover after replacing the private metadata file")
+    print(f"Verified out-of-line module edits, stock interchange, modules={modules}, sysroot={sysroot_view}")
 
 def metadata_test(root):
     """Exercise rustc fallback, same-path edits and the lifetime of the file guard."""
@@ -754,6 +841,13 @@ fn main() {
     checkpoint(60, 0)
     env.pop("SKYFORGE_CHECKPOINT_INTERVAL")
     checkpoint(61, 0)
+    env["SKYFORGE_CHECKPOINT_INTERVAL"] = "1"
+    checkpoint(161, 0)
+    published = completed()
+    checkpoint(162, 0)
+    if completed() == published:
+        raise RuntimeError("expected a complete checkpoint on every edit")
+    env.pop("SKYFORGE_CHECKPOINT_INTERVAL")
     print("Verified checkpoint refresh, immutable baselines, failed edits and busy or aliased counters")
 
     def save(n, expected, mode="verify", *, session=None, claimed=True):
@@ -2420,6 +2514,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bitcode", action="store_true", help="verify a driver built with --bitcode")
     parser.add_argument("--query-view", action="store_true", help="verify the guarded query cache adapter")
+    parser.add_argument("--sysroot-view", action="store_true", help="verify guarded standalone sysroot metadata")
+    parser.add_argument("--recycle-inputs", action="store_true", help="verify rotation of retired checkpoint inputs")
     parser.add_argument("--candidates", action="store_true", help="verify the late-resolution experiment")
     parser.add_argument("--owners", action="store_true", help="verify the owner hashing experiment")
     parser.add_argument("--expansion", action="store_true", help="verify the macro expansion experiment")
@@ -2427,6 +2523,12 @@ if __name__ == "__main__":
     parser.add_argument("--frontend", action="store_true", help="verify all four front-end experiments")
     parser.add_argument("--lazy-cursor", action="store_true", help="verify deferred nested parser snapshots")
     args = parser.parse_args()
+    if args.recycle_inputs and not args.bitcode:
+        parser.error("--recycle-inputs requires --bitcode")
+    if args.recycle_inputs:
+        from check_recycle import recycle_test
+        with tempfile.TemporaryDirectory(dir=ROOT / "target", prefix="recycle-test-") as tmp:
+            recycle_test(Path(tmp))
     with tempfile.TemporaryDirectory(dir=ROOT / "target", prefix="compiler-test-") as tmp:
         claim_test(Path(tmp))
         cleanup_test(Path(tmp))
@@ -2434,6 +2536,8 @@ if __name__ == "__main__":
         graph_read_test(Path(tmp))
         if args.query_view:
             query_view_test(Path(tmp))
+        if args.sysroot_view or args.frontend:
+            external_inputs_test(Path(tmp), sysroot_view=args.sysroot_view, modules=args.frontend)
         from check_seed import seed_test
         seed_test(Path(tmp))
         phase_test(Path(tmp))

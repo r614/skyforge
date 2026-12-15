@@ -133,8 +133,8 @@ def experiment(args):
             raise ValueError("incremental checkpoints require --stage-objects digest or journal")
         options["SKYFORGE_GRAPH_WRITES"] = args.graph_writes
     if getattr(args, "checkpoint_interval", None) is not None:
-        if args.graph_writes != "checkpoint" or args.checkpoint_interval not in (3, 6, 12):
-            raise ValueError("--checkpoint-interval requires --graph-writes checkpoint and 3, 6 or 12")
+        if args.graph_writes != "checkpoint" or args.checkpoint_interval not in CHECKPOINT_INTERVALS:
+            raise ValueError("--checkpoint-interval requires --graph-writes checkpoint and 1, 3, 6 or 12")
         options["SKYFORGE_CHECKPOINT_INTERVAL"] = str(args.checkpoint_interval)
     if getattr(args, "graph_delta", None):
         if args.graph_writes != "checkpoint":
@@ -162,6 +162,11 @@ def experiment(args):
         if args.graph_writes != "checkpoint" or args.object_batch in (None, "control"):
             raise ValueError("--borrow-bitcode requires checkpoint writes and a batched backend")
         options["SKYFORGE_BORROW_BITCODE"] = "1"
+    if getattr(args, "recycle_inputs", None):
+        if (not args.borrow_bitcode or args.object_batch != "retain" or args.stage_objects != "digest"
+                or args.cgu_groups):
+            raise ValueError("--recycle-inputs needs borrowed bitcode and retained digest staging without groups")
+        options["SKYFORGE_RECYCLE_INPUTS"] = "1"
     if getattr(args, "resume_checkpoint", False):
         if (args.graph_writes, args.stage_objects, args.object_batch) != ("checkpoint", "digest", "retain"):
             raise ValueError("--resume-checkpoint requires checkpoint writes and retained digest staging")
@@ -187,8 +192,8 @@ def launcher(options):
                 "SKYFORGE_PHASE_PROFILE", "SKYFORGE_METADATA_VIEW", "SKYFORGE_PHASE_LIMIT",
                 "SKYFORGE_RELEASE_GRAPH", "SKYFORGE_COMPACT_RESOLVER", "SKYFORGE_TRAIT_CANDIDATES",
                 "SKYFORGE_OWNER_HASH", "SKYFORGE_EXPANSION", "SKYFORGE_PARSER",
-                "SKYFORGE_BRIDGE", "SKYFORGE_DECODED", "SKYFORGE_CAPACITY",
                 "SKYFORGE_GRAPH_READ", "SKYFORGE_QUERY_VIEW"}
+    switches.update("SKYFORGE_" + feature.upper() for feature in TABLE_FIELDS)
     if switches.isdisjoint(options):
         return LAUNCHER
     from build_experiment import DEST
@@ -582,6 +587,8 @@ def worker(cfg):
                     if setting and case != "unchanged":
                         usage[feature] = [measurement(out, *fields) for out in outputs]
                         check_tables(feature, usage[feature], len(trees), setting)
+                if "recycle_inputs" in usage:
+                    check_recycled_inputs(usage)
                 if "SKYFORGE_PHASE_LIMIT" in cfg["options"] and case != "unchanged":
                     usage["phase_limits"] = [measurement(out, *LIMIT_FIELDS) for out in outputs]
                     check_limits(usage["phase_limits"], usage["durations_us"], cfg["options"]["SKYFORGE_PHASE_LIMIT"])
@@ -673,6 +680,12 @@ def check_resolvers(samples, count):
 
 
 TABLE_FIELDS = {
+    "recycle_inputs": ("recycle_claimed", "recycled_bitcode", "recycled_objects", "recycle_fallback",
+                       "recycle_discard", "recycle_merge_us", "recycle_missed", "recycle_moved"),
+    "sysroot_view": ("sysroot_files", "sysroot_read", "sysroot_verified", "sysroot_fallback",
+                     "sysroot_bytes", "sysroot_us", "sysroot_before", "sysroot_after"),
+    "module_profile": ("module_files", "module_bytes", "module_scan_us", "module_parse_us", "frontend_us",
+                       "module_scan_cycles", "module_parse_cycles", "frontend_cycles", "module_cycles_valid"),
     "bridge": ("bridge_runs", "bridge_spans", "bridge_span_reads", "bridge_streams",
                "bridge_stream_hits", "bridge_checked"),
     "decoded": ("decoded_roots", "decoded_tables", "decoded_filenames", "decoded_spans", "decoded_verified"),
@@ -680,7 +693,8 @@ TABLE_FIELDS = {
                  "pattern_hint", "pattern_entries", "block_hint", "block_entries"),
 }
 TABLE_MODES = {"bridge": ("spans", "streams", "both", "verify"), "decoded": ("roots", "spans", "both", "verify"),
-               "capacity": ("measure", "partial", "all", "large")}
+               "capacity": ("measure", "partial", "all", "large"), "sysroot_view": GRAPH_READ_MODES,
+               "module_profile": ("1",), "recycle_inputs": ("1",)}
 
 
 def check_tables(feature, samples, count, mode):
@@ -690,8 +704,27 @@ def check_tables(feature, samples, count, mode):
     for s in samples:
         if (not isinstance(s, dict) or set(s) != set(fields)
                 or any(type(v) is not int or v < 0 for v in s.values())):
-            raise ValueError(f"expected {feature} measurements, build with --frontend")
-        if feature == "bridge":
+            flag = ("--" + feature.replace("_", "-")
+                    if feature in ("sysroot_view", "recycle_inputs") else "--frontend")
+            raise ValueError(f"expected {feature} measurements, build with {flag}")
+        if feature == "recycle_inputs":
+            claimed, bitcode, objects, fallback, discard, micros, missed, moved = (s[k] for k in fields)
+            if (claimed > 1 or fallback > 1 or discard > claimed or max(bitcode, objects) > 4096
+                    or max(missed, moved) > 8192 or not claimed and (micros or missed or moved)
+                    or (bitcode or objects) and (not claimed or fallback or discard)):
+                raise ValueError("inconsistent recycled checkpoint inputs")
+        elif feature == "sysroot_view":
+            files, read, checked, fallback, size, micros, before, after = (s[k] for k in fields)
+            if (read + fallback != (0 if mode == "control" else files)
+                    or checked != (read if mode == "verify" else 0)
+                    or size < files or not files and (size or micros or before or after)):
+                raise ValueError("inconsistent sysroot measurements")
+        elif feature == "module_profile":
+            files, size, scan, parse, total, scan_cycles, parse_cycles, cycles, valid = (s[k] for k in fields)
+            if (scan + parse > total or scan_cycles + parse_cycles > cycles or valid > 1
+                    or not valid and cycles or not files and (size or scan or parse or scan_cycles or parse_cycles)):
+                raise ValueError("inconsistent external module profile")
+        elif feature == "bridge":
             runs, spans, reads, streams, hits, checked = (s[k] for k in fields)
             if (spans > 2048 * runs or (not runs and streams)
                     or (not spans and reads) or (not streams and hits)
@@ -840,6 +873,16 @@ def check_bitcode(row, count):
             raise ValueError("invalid bitcode measurement, build the experiment with --bitcode")
 
 
+def check_recycled_inputs(row):
+    # Skipping a failed checkpoint would unfairly reduce the measured
+    # cost. A successful restoration or an ordinary save is acceptable.
+    for step, batch, sample in zip(row["checkpoint_steps"], row["object_batches"],
+                                   row["recycle_inputs"], strict=True):
+        if (sample["recycle_discard"] or step and any(sample.values())
+                or sample["recycled_objects"] > (batch or {}).get("batched_cgus", 0)):
+            raise ValueError("invalid or incomplete checkpoint during input recycling")
+
+
 def object_counters(output):
     row = measurement(output, "batched_cgus", "batch_cgu_us")
     if row and row["batched_cgus"] == 0:
@@ -876,18 +919,21 @@ def check_slots(batches, histories):
             raise ValueError("retained linker inputs missing from the journal")
 
 
+CHECKPOINT_INTERVALS = (1, 3, 6, 12)
+
+
 def checkpoint_interval(options):
     if "SKYFORGE_CHECKPOINT_INTERVAL" not in options:
         return 3
     interval = options["SKYFORGE_CHECKPOINT_INTERVAL"]
-    if options.get("SKYFORGE_GRAPH_WRITES") != "checkpoint" or interval not in ("3", "6", "12"):
+    if options.get("SKYFORGE_GRAPH_WRITES") != "checkpoint" or interval not in tuple(map(str, CHECKPOINT_INTERVALS)):
         raise ValueError("invalid checkpoint interval")
     return int(interval)
 
 
 def checkpoint_step(output, period=3):
     item = measurement(output, "checkpoint_step")
-    if not item or period not in (3, 6, 12) or not 0 <= item["checkpoint_step"] < period:
+    if not item or period not in CHECKPOINT_INTERVALS or not 0 <= item["checkpoint_step"] < period:
         raise ValueError("missing or invalid checkpoint step")
     return item["checkpoint_step"]
 
@@ -1478,6 +1524,10 @@ def summaries(path):
                 raise ValueError(f"unexpected {feature} measurements in {path}: {key}")
             if required:
                 check_tables(feature, row[feature], count, setting)
+        if "recycle_inputs" in row:
+            if not borrow:
+                raise ValueError("recycling requires guarded bitcode inputs")
+            check_recycled_inputs(row)
         inputs = edited and row["mode"] == "session" and "SKYFORGE_INPUT_IO" in info.get("session_options", {})
         detailed = inputs and info["session_options"]["SKYFORGE_INPUT_IO"] == "detail"
         if inputs != ("input_costs" in row) or detailed != ("input_waits" in row):
@@ -1691,6 +1741,10 @@ def main():
                          help="test avoiding repeated decoding of dependency metadata")
     measure.add_argument("--capacity", choices=TABLE_MODES["capacity"],
                          help="measure resolver table sizes and test bounded allocation hints")
+    measure.add_argument("--sysroot-view", choices=GRAPH_READ_MODES,
+                         help="trace and test guarded read-only target standard library metadata")
+    measure.add_argument("--module-profile", action="store_const", const="1",
+                         help="measure external module scanning and parsing during expansion")
     measure.add_argument("--phase-profile", action="store_true",
                          help="record isolated compiler memory, CPU and wall clocks at phase boundaries")
     measure.add_argument("--input-io", action="store_true",
@@ -1721,8 +1775,8 @@ def main():
     for phase in (warm, measure):
         phase.add_argument("--graph-writes", choices=("control", "compare", "verify", "checkpoint"),
                            help="use the isolated Windows compiler from build_experiment.py")
-        phase.add_argument("--checkpoint-interval", type=int, choices=(3, 6, 12),
-                           help="maximum number of changes between full checkpoints (default 3)")
+        phase.add_argument("--checkpoint-interval", type=int, choices=CHECKPOINT_INTERVALS,
+                           help="changes between full checkpoints (1 saves every edit, default 3)")
         phase.add_argument("--graph-delta", choices=DELTA_MODES,
                            help="compare a complete checkpoint with a claimed retired graph")
         phase.add_argument("--spread-checkpoints", action="store_true",
@@ -1734,6 +1788,8 @@ def main():
                            help="batch copies of post-ThinLTO objects in the experimental driver")
         phase.add_argument("--borrow-bitcode", action="store_true",
                            help="use guarded pre-LTO inputs during deferrals (build_experiment.py --bitcode)")
+        phase.add_argument("--recycle-inputs", action="store_const", const="1",
+                           help="reuse verified retired inputs on full saves (build with --recycle-inputs)")
         phase.add_argument("--resume-checkpoint", action="store_true",
                            help="continue a retained checkpoint interval when restarting a session")
         phase.add_argument("--isolate-cgu", choices=("control", "one"),

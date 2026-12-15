@@ -95,6 +95,47 @@ class Scaling(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     scaling.check_tables(name, [row], 1, mode)
 
+    def test_standalone_metadata(self):
+        feature = "sysroot_view"
+        sample = dict(zip(scaling.TABLE_FIELDS[feature], [4, 3, 3, 1, 70000, 30, 2000, 2001], strict=True))
+        scaling.check_tables(feature, [sample], 1, "verify")
+        scaling.check_tables(feature, [dict(sample, sysroot_verified=0)], 1, "read")
+        for change in (dict(sysroot_read=4), dict(sysroot_verified=2), dict(sysroot_bytes=0),
+                       dict(sysroot_files=-1), dict(sysroot_fallback=True)):
+            with self.assertRaises(ValueError):
+                scaling.check_tables(feature, [dict(sample, **change)], 1, "verify")
+        with self.assertRaises(ValueError):
+            scaling.check_tables(feature, [sample], 1, "control")
+
+    def test_recycled_inputs_require_complete_checkpoints(self):
+        feature = "recycle_inputs"
+        fields = scaling.TABLE_FIELDS[feature]
+        sample = dict(zip(fields, [1, 65, 61, 0, 0, 100, 1, 8], strict=True))
+        empty = dict.fromkeys(fields, 0)
+        ordinary = dict(empty, recycle_fallback=1)
+        scaling.check_tables(feature, [sample, empty, ordinary], 3, "1")
+        row = dict(checkpoint_steps=[0, 1, 0], object_batches=[dict(batched_cgus=62)] * 3,
+                   recycle_inputs=[sample, empty, ordinary])
+        scaling.check_recycled_inputs(row)
+        for change in (dict(recycle_claimed=0), dict(recycle_fallback=1), dict(recycled_bitcode=4097),
+                       dict(recycle_discard=True), dict(recycle_missed=-1), dict(recycle_moved=8193)):
+            with self.assertRaises(ValueError):
+                scaling.check_tables(feature, [dict(sample, **change)], 1, "1")
+        discard = dict(empty, recycle_discard=1, recycle_claimed=1)
+        for bad in (dict(checkpoint_steps=[1, 1, 0]), dict(object_batches=[None] * 3),
+                    dict(recycle_inputs=[sample, empty, discard])):
+            with self.assertRaises(ValueError):
+                scaling.check_recycled_inputs(dict(row, **bad))
+
+    def test_external_module_costs(self):
+        feature = "module_profile"
+        sample = dict(zip(scaling.TABLE_FIELDS[feature], [2, 800, 3, 7, 15, 4, 9, 20, 1], strict=True))
+        scaling.check_tables(feature, [sample], 1, "1")
+        for change in (dict(module_files=0), dict(frontend_us=9), dict(module_cycles_valid=0),
+                       dict(frontend_cycles=12), dict(module_cycles_valid=True)):
+            with self.assertRaises(ValueError):
+                scaling.check_tables(feature, [dict(sample, **change)], 1, "1")
+
     def test_resolver_reservations_are_bounded(self):
         fields = scaling.TABLE_FIELDS["capacity"]
         row = dict(zip(fields, (1 << 21, 1 << 22, 1 << 18, 401000, 8192, 9000,
@@ -425,7 +466,7 @@ class Scaling(unittest.TestCase):
         for i in range(3):
             self.assertEqual(scaling.checkpoint_step(step + str(i)), i)
         self.assertEqual(scaling.checkpoint_interval({}), 3)
-        for period in (3, 6, 12):
+        for period in (1, 3, 6, 12):
             opts = dict(SKYFORGE_GRAPH_WRITES="checkpoint", SKYFORGE_CHECKPOINT_INTERVAL=str(period))
             self.assertEqual(scaling.checkpoint_interval(opts), period)
             self.assertEqual(scaling.checkpoint_step(step + str(period - 1), period), period - 1)
