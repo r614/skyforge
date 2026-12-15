@@ -36,11 +36,12 @@ def bench(args):
         if args.study == "function64":
             changes = ["--isolate-cgu", "one"]
             scaling.launcher({"SKYFORGE_CGU_ISOLATION": "one"})
-        elif args.study in ("module", "mixed", "feedback", "feedback64"):
-            changes = ["--cgu-groups", "feedback"]
-            if args.study in ("module", "mixed"):
-                changes.extend(["--edit-pattern", args.study])
-            scaling.launcher({"SKYFORGE_CGU_GROUPS": "feedback"})
+        elif args.study in ("module", "mixed", "pool", "feedback", "feedback64"):
+            groups = "pool" if args.study == "pool" else "feedback"
+            changes = ["--cgu-groups", groups]
+            if args.study in ("module", "mixed", "pool"):
+                changes.extend(["--edit-pattern", "mixed" if args.study == "mixed" else "module"])
+            scaling.launcher({"SKYFORGE_CGU_GROUPS": groups})
         else:
             raise ValueError("unknown study")
     if windows:
@@ -69,7 +70,16 @@ def bench(args):
         if changes and (not args.prepared or files):
             # Start each width from warm ordinary rustc placement. An earlier
             # width can leave both a grouping hint and a different last edit.
-            step("prime", "--count", str(width), "--batch", str(args.batch), *profile, *link)
+            warm = ["--count", str(width), "--batch", str(args.batch)]
+            if args.study == "pool":
+                # Record one layout during ordinary warm-up. The remaining
+                # sessions start with no local hint. No extra build is needed.
+                step("prime", *warm, "--modes", "cargo", "sccache")
+                step("prime", "--count", "1", "--modes", "session", "--cgu-groups", "pool", *link)
+                if width > 1:
+                    step("prime", *warm, "--start", "1", "--modes", "session", *link)
+            else:
+                step("prime", *warm, *profile, *link)
         path = results / f"warm-{width}.jsonl"
         with path.open("xb") as out:
             step("run", "--count", str(width), "--rounds", str(args.rounds),
@@ -95,7 +105,7 @@ if __name__ == "__main__":
     parser.add_argument("--batch", type=int, default=3, help="parallelism during priming only")
     parser.add_argument("--rounds", type=int, default=6)
     parser.add_argument("--first-edit", type=int, default=1)
-    parser.add_argument("--study", choices=("local", "module", "mixed", "feedback", "function64", "feedback64"),
+    parser.add_argument("--study", choices=("local", "module", "mixed", "pool", "feedback", "function64", "feedback64"),
                         default="local", help="ordinary edits, helper submodules, or experimental code placement")
     parser.add_argument("--incremental-link", action="store_true",
                         help="measure experimental MSVC linking in the Skyforge arm only")

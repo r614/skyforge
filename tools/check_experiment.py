@@ -7,6 +7,7 @@ import shutil
 import struct
 import subprocess
 import tempfile
+from threading import Barrier
 
 import benchmark
 from build_experiment import DEST, PATCHES
@@ -500,7 +501,8 @@ def group_test(root):
     count = 92
 
     def compile(value, *, second=1, heavy=False, renamed=False, mode="keep", reused=False, fail=False,
-                helper=None, extra=0, delta=(0, 0, 0), drop_first=False, direct=0, colocated=0):
+                helper=None, extra=0, delta=(0, 0, 0), drop_first=False, direct=0, colocated=0,
+                shared=0, published=0, bad_link=False):
         names = [f"m{i}" for i in range(count + extra)]
         if drop_first:
             names.pop(0)
@@ -538,7 +540,13 @@ def group_test(root):
         env = dict(base, SKYFORGE_CGU_GROUPS=mode, VALUE=str(expected))
         cmd = ["rustc" if mode == "stock" else driver, src, "--test", "--edition=2021", "-O",
                "-C", "codegen-units=8", "-C", f"incremental={inc}", "--out-dir", root]
+        if bad_link:
+            cmd.extend(["-C", f"linker={root / 'missing-linker.exe'}"])
         result = subprocess.run(cmd, env=env, cwd=root, capture_output=True, text=True)
+        if bad_link:
+            if result.returncode == 0 or "missing-linker.exe" not in result.stderr:
+                raise RuntimeError(result.stderr[-1800:])
+            return
         if fail:
             if result.returncode != 1 or "mismatched types" not in result.stderr:
                 raise RuntimeError(result.stderr[-1800:])
@@ -548,7 +556,7 @@ def group_test(root):
         subprocess.run([root / "groups.exe"], cwd=root, env=env, check=True, stdout=subprocess.PIPE)
         folder, = (p for p in inc.glob("*/s-*") if p.is_dir() and not p.name.endswith("-working"))
         objects = {p.name: hashlib.sha256(p.read_bytes()).digest() for p in folder.glob("*.o")}
-        named = mode in ("adapt", "focus", "caller", "feedback")
+        named = mode in ("adapt", "focus", "caller", "feedback", "pool")
         path = folder / ("skyforge-groups-v2.bin" if named else "skyforge-groups-v1.bin")
         metrics = group_counters(result.stderr)
         if len(objects) != 8:
@@ -564,6 +572,8 @@ def group_test(root):
                     raise RuntimeError("saved LLVM decision counts differ from the backend trace")
             if (not metrics or metrics["group_inputs"] < len(names) or metrics["group_count"] != 8
                     or metrics["plan_reused"] != int(reused) or path.stat().st_size != metrics["plan_bytes"]
+                    or metrics.get("layout_shared", 0) != shared
+                    or metrics.get("layout_published", 0) != published
                     or metrics.get("colocated_inputs", 0) != colocated
                     or (named and tuple(metrics[k] for k in ("added_inputs", "removed_inputs", "focused_module")) != delta)):
                 raise RuntimeError(f"unexpected grouping counters for value={value}: {metrics}")
@@ -686,6 +696,84 @@ def group_test(root):
     compile(58, mode="feedback", reused=True, delta=(0, 1, 0))
     compile(59, mode="stock")
     print("Verified group retention across MIR changes, input changes, corrupt layouts and stock rustc")
+
+    # Capture one successfully linked layout. All following incremental
+    # histories are independent, each warmed by the ordinary compiler.
+    home = root / "private-home"
+    home.mkdir()
+    base["CARGO_HOME"] = str(home)
+    pool = home / "skyforge/layouts-v1"
+    inc = root / "link-error"
+    compile(60, mode="pool", bad_link=True)
+    if list(pool.glob("*")):
+        raise RuntimeError("published a failed link")
+    inc = root / "origin"
+    compile(61, mode="stock")
+    initial, path = compile(62, mode="pool", published=1)
+    slot, = pool.glob("*.bin")
+    saved = path.read_bytes()
+    if slot.read_bytes() != saved or slot.samefile(path) or initial.keys() != stock.keys():
+        raise RuntimeError("unexpected shared layout or link to a private file")
+    inc = root / "receiver"
+    compile(63, mode="stock")
+    moved, _ = compile(64, mode="pool", heavy=True, reused=True, shared=1)
+    if moved.keys() != stock.keys():
+        raise RuntimeError("failed to use a compatible peer layout")
+    slot.write_bytes(saved[:11])
+    compile(65, mode="pool", reused=True)  # A valid private plan takes precedence.
+    inc = root / "partial"
+    compile(66, mode="stock")
+    fallback, _ = compile(67, mode="pool")
+    if fallback.keys() != stock.keys() or slot.read_bytes() != saved[:11]:
+        raise RuntimeError("partial hint should cause a miss without overwriting it")
+    inc = root / "different"
+    other, path = compile(68, mode="adapt", heavy=True)
+    if other.keys() == stock.keys():
+        raise RuntimeError("expected two distinct layouts")
+    # A structurally valid hint in the wrong slot must fail the receiver's
+    # independent work-product check. A pending writer must never block it.
+    slot.write_bytes(path.read_bytes())
+    pending = slot.with_suffix(".pending")
+    pending.write_bytes(b"in progress")
+    inc = root / "collision"
+    compile(69, mode="stock")
+    fallback, _ = compile(70, mode="pool")
+    if fallback.keys() != stock.keys() or pending.read_bytes() != b"in progress":
+        raise RuntimeError("a colliding slot or a pending publication affected placement")
+    pending.unlink()
+    compile(71, mode="pool", reused=True, published=1)
+    if slot.read_bytes() != saved:
+        raise RuntimeError("failed to replace a colliding slot")
+    print("Verified private precedence, cross-history grouping, failed links, partial and colliding slots")
+
+    # Publish the same plan from independent compilations with no previous
+    # pool. Each output must be usable even if another writer wins the slot.
+    home = root / "race-home"
+    home.mkdir()
+    race = Barrier(4)
+
+    def writer(i):
+        out = root / f"writer-{i}"
+        out.mkdir()
+        env = dict(base, CARGO_HOME=str(home), SKYFORGE_CGU_GROUPS="pool",
+                   VALUE=str(71 + sum(range(count))))
+        cmd = [driver, src, "--test", "--edition=2021", "-O", "-C", "codegen-units=8",
+               "-C", f"incremental={out / 'inc'}", "--out-dir", out]
+        race.wait(timeout=30)
+        result = subprocess.run(cmd, env=env, cwd=root, capture_output=True, text=True)
+        if result.returncode:
+            raise RuntimeError(result.stderr[-1800:])
+        subprocess.run([out / "groups.exe"], cwd=out, env=env, check=True, stdout=subprocess.PIPE)
+        return group_counters(result.stderr)
+
+    with ThreadPoolExecutor(max_workers=race.parties) as runners:
+        reports = list(runners.map(writer, range(race.parties)))
+    check_layouts(reports, race.parties, "pool")
+    files = list((home / "skyforge/layouts-v1").iterdir())
+    if (len(files) != 1 or files[0].name != slot.name or files[0].read_bytes() != saved
+            or sum(r.get("layout_published", 0) for r in reports) != 1):
+        raise RuntimeError("duplicate, incomplete or inconsistent concurrent publication")
+    print("Verified concurrent publications from four independent compilers")
 
 
 if __name__ == "__main__":

@@ -142,6 +142,14 @@ class Scaling(unittest.TestCase):
         self.assertIsNone(render_scaling.llvm_decisions({"layouts": [feedback]}, 2))
         self.assertEqual(render_scaling.llvm_decisions({"layouts": [feedback, feedback]}, 2),
                          {"lto_optimize": 28, "lto_copy": 36, "focused_module": 0, "colocated_inputs": 0})
+        pool = scaling.group_counters(line + "\nskyforge: measurements layout_shared=1"
+                                     + "\nskyforge: measurements layout_published=1")
+        self.assertEqual((pool["layout_shared"], pool["layout_published"]), (1, 1))
+        scaling.check_layouts([pool, feedback], 2, "pool")
+        for mode, bad in (("feedback", pool), ("pool", {**pool, "plan_reused": 0, "added_inputs": 0}),
+                          ("pool", {**pool, "layout_published": 2})):
+            with self.assertRaises(ValueError):
+                scaling.check_layouts([bad], 1, mode)
         for mode, bad in (("caller", feedback), ("feedback", {**sample, "lto_copy": 32}),
                           ("feedback", {**feedback, "lto_optimize": 15}),
                           ("feedback", {**feedback, "lto_copy": -1, "lto_optimize": 33})):
@@ -369,8 +377,12 @@ class Scaling(unittest.TestCase):
             self.assertEqual(render_scaling.compact(path)[0]["study"], "module")
             with self.assertRaises(ValueError):
                 render_scaling.render([control, path])
-            report = render_scaling.render([isolated, path, control, feedback], collection=True)
-            for key in ("local", "module", "function64", "feedback64"):
+            pool = path.with_name("pool.jsonl")
+            meta = dict(head, session_options={"SKYFORGE_CGU_GROUPS": "pool"})
+            pool.write_text("\n".join(map(json.dumps, [meta, *rows])), "utf-8")
+            self.assertEqual(render_scaling.compact(pool)[0]["study"], "pool")
+            report = render_scaling.render([isolated, path, control, feedback, pool], collection=True)
+            for key in ("local", "module", "pool", "function64", "feedback64"):
                 self.assertIn(f'"study":"{key}"', report)
             self.assertIn('id="repeats"', report)
             with self.assertRaises(ValueError):
@@ -381,7 +393,7 @@ class Scaling(unittest.TestCase):
                 render_scaling.render([control, path], collection=True)
 
     def test_canonical_study_commands(self):
-        for study in ("local", "module", "mixed", "feedback", "function64", "feedback64"):
+        for study in ("local", "module", "mixed", "pool", "feedback", "function64", "feedback64"):
             with self.subTest(study=study), tempfile.TemporaryDirectory() as tmp:
                 args = SimpleNamespace(study=study, project="cargo", root=Path(tmp), batch=1,
                                        widths=[3, 5], rounds=6, first_edit=100, prepared=False,
@@ -397,17 +409,28 @@ class Scaling(unittest.TestCase):
                 steps = [call.args[0][3:] for call in run.call_args_list]
                 prime = [s for s in steps if s[0] == "prime"]
                 timed = [s for s in steps if s[0] == "run"]
-                self.assertEqual(len(prime), 1 if study == "local" else 2)
+                self.assertEqual(len(prime), {"local": 1, "pool": 6}.get(study, 2))
+                if study == "pool":
+                    for width, start in (("3", 0), ("5", 3)):
+                        controls, donor, peers = prime[start:start + 3]
+                        self.assertEqual(controls[controls.index("--modes") + 1:][:2], ["cargo", "sccache"])
+                        self.assertEqual(donor[donor.index("--count") + 1], "1")
+                        self.assertEqual(donor[donor.index("--modes") + 1], "session")
+                        self.assertEqual(peers[peers.index("--count") + 1], width)
+                        self.assertEqual(peers[peers.index("--modes") + 1], "session")
+                        self.assertEqual(peers[peers.index("--start") + 1], "1")
                 self.assertEqual([s[s.index("--first-edit") + 1] for s in timed], ["100", "107"])
                 for s in prime + timed:
                     self.assertEqual("--codegen-units" in s, study in ("function64", "feedback64"))
                     self.assertEqual("--timeline" in s, s[0] == "run")
-                    self.assertEqual("--cgu-groups" in s, s[0] == "run" and study not in ("local", "function64"))
+                    donor = study == "pool" and s[0] == "prime" and s[s.index("--count") + 1] == "1"
+                    self.assertEqual("--cgu-groups" in s,
+                                     donor or (s[0] == "run" and study not in ("local", "function64")))
                     if "--cgu-groups" in s:
-                        self.assertEqual(s[s.index("--cgu-groups") + 1], "feedback")
-                    self.assertEqual("--edit-pattern" in s, s[0] == "run" and study in ("module", "mixed"))
+                        self.assertEqual(s[s.index("--cgu-groups") + 1], "pool" if study == "pool" else "feedback")
+                    self.assertEqual("--edit-pattern" in s, s[0] == "run" and study in ("module", "mixed", "pool"))
                     if "--edit-pattern" in s:
-                        self.assertEqual(s[s.index("--edit-pattern") + 1], study)
+                        self.assertEqual(s[s.index("--edit-pattern") + 1], "module" if study == "pool" else study)
                     self.assertEqual("--isolate-cgu" in s, s[0] == "run" and study == "function64")
 
     def test_resource_timeline(self):

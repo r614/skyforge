@@ -104,3 +104,32 @@ diff --git a/rustc_interface/src/util.rs b/rustc_interface/src/util.rs
                  invocation_temp,
                  sess.opts.unstable_opts.split_dwarf_out_dir.clone(),
                  sess.opts.cg.extra_filename.clone(),
+diff --git a/rustc_interface/src/queries.rs b/rustc_interface/src/queries.rs
+--- a/rustc_interface/src/queries.rs
++++ b/rustc_interface/src/queries.rs
+@@ -114,8 +114,10 @@
+-        sess.time("serialize_work_products", || {
++        let layout = sess.time("serialize_work_products", || {
++            let hint = rustc_monomorphize::layout::capture(incr_comp_session.as_ref(), &work_products);
+             rustc_incremental::save_work_product_index(
+                 sess,
+                 incr_comp_session.as_ref(),
+                 &self.dep_graph,
+                 work_products,
+-            )
++            );
++            hint
+         });
+@@ -172,6 +174,11 @@
+             self.crate_info,
+             self.metadata,
+             &self.output_filenames,
+-        )
++        );
++        if let Some(layout) = layout {
++            if sess.dcx().has_errors_or_delayed_bugs().is_none() {
++                layout.publish();
++            }
++        }
+     }
+ }

@@ -40,7 +40,7 @@ def patch(stage, env):
                        input=data, check=True, cwd=stage, env=isolated)
     for name in ("graph.rs", "spare.rs"):
         shutil.copyfile(PATCHES / name, stage / "rustc_incremental/src" / name)
-    for name in ("isolation.rs", "groups.rs"):
+    for name in ("isolation.rs", "groups.rs", "layout.rs"):
         shutil.copyfile(PATCHES / name, stage / "rustc_monomorphize/src" / name)
     shutil.copyfile(PATCHES / "stage.rs", stage / "rustc_interface/src/stage.rs")
     for name in ("batch.rs", "lowering.rs"):

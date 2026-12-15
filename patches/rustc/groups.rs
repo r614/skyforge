@@ -1,6 +1,7 @@
 //! Preserve a prior grouping of current modules across changes in MIR size.
 //! Never substitutes a previous item, query result, or native object.
 use super::*;
+use crate::layout::{self, NAMED};
 use rustc_middle::dep_graph::{DepNode, WorkProductId};
 use std::env;
 use std::fs::File;
@@ -9,7 +10,6 @@ use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 
 const FILE: &str = "skyforge-groups-v1.bin";
 const MAGIC: &[u8; 8] = b"SFGROUP1";
-const NAMED: &str = "skyforge-groups-v2.bin";
 const MAGIC_NAMED: &[u8; 8] = b"SFGROUP2";
 const CANDIDATE: &str = "skyforge-candidate-v1.bin";
 const COST: &str = "skyforge-lto-v1.bin";
@@ -33,6 +33,7 @@ struct Changes {
     removed: usize,
     focused: bool,
     colocated: usize,
+    shared: bool,
 }
 
 fn byte_len(inputs: usize, groups: usize, named: bool) -> usize {
@@ -47,6 +48,7 @@ fn read<'tcx>(
     units: &[CodegenUnit<'tcx>],
     cap: usize,
     named: bool,
+    pool: bool,
     callers: Option<&UsageMap<'tcx>>,
 ) -> Option<(Vec<Vec<u16>>, Changes)> {
     let old = tcx.incr_comp_session?.old_session_directory.as_ref()?;
@@ -54,29 +56,37 @@ fn read<'tcx>(
     if products.len() != cap {
         return None;
     }
-    let mut file = File::options()
+    let local = File::options()
         .read(true)
         .custom_flags(OPEN_REPARSE_POINT)
-        .open(old.join(if named { NAMED } else { FILE }))
-        .ok()?;
-    let meta = file.metadata().ok()?;
-    let len = usize::try_from(meta.len()).ok()?;
-    if !meta.is_file()
-        || meta.file_attributes() & REPARSE_POINT != 0
-        || len < 12
-        || len > byte_len(MAX_INPUTS, cap, named)
-    {
-        return None;
-    }
-    let mut bytes = vec![0; len];
-    file.read_exact(&mut bytes).ok()?;
+        .open(old.join(if named { NAMED } else { FILE }));
+    let (bytes, shared) = match local {
+        Ok(mut file) => {
+            let meta = file.metadata().ok()?;
+            let len = usize::try_from(meta.len()).ok()?;
+            if !meta.is_file()
+                || meta.file_attributes() & REPARSE_POINT != 0
+                || len < 12
+                || len > byte_len(MAX_INPUTS, cap, named)
+            {
+                return None;
+            }
+            let mut bytes = vec![0; len];
+            file.read_exact(&mut bytes).ok()?;
+            (bytes, false)
+        }
+        Err(e) if pool && e.kind() == std::io::ErrorKind::NotFound => {
+            (layout::lookup(products)?, true)
+        }
+        Err(_) => return None,
+    };
     let inputs = u16::from_le_bytes([bytes[8], bytes[9]]) as usize;
     if !bytes.starts_with(if named { MAGIC_NAMED } else { MAGIC })
         || inputs <= cap
         || inputs > MAX_INPUTS
         || (!named && inputs != units.len())
         || u16::from_le_bytes([bytes[10], bytes[11]]) as usize != cap
-        || len != byte_len(inputs, cap, named)
+        || bytes.len() != byte_len(inputs, cap, named)
     {
         return None;
     }
@@ -141,6 +151,7 @@ fn read<'tcx>(
     if named && previous != current {
         changes = align(&mut layout, units, &previous, &current, callers)?;
     }
+    changes.shared = shared;
     Some((layout, changes))
 }
 
@@ -372,7 +383,7 @@ pub(super) fn prepare<'tcx>(
     let mode = env::var("SKYFORGE_CGU_GROUPS").ok()?;
     let named = match mode.as_str() {
         "keep" | "record" => false,
-        "adapt" | "focus" | "caller" | "feedback" => true,
+        "adapt" | "focus" | "caller" | "feedback" | "pool" => true,
         _ => return None,
     };
     if cap < 2
@@ -410,13 +421,14 @@ pub(super) fn prepare<'tcx>(
     if mode == "record" {
         return Some(plan);
     }
-    let candidate = if mode == "feedback" {
+    let pool = mode == "pool";
+    let candidate = if mode == "feedback" || pool {
         feedback(tcx, units, cap)
     } else {
         None
     };
-    let callers = matches!(mode.as_str(), "caller" | "feedback").then_some(cx.usage_map);
-    let Some((mut layout, mut changes)) = read(tcx, units, cap, named, callers) else {
+    let callers = matches!(mode.as_str(), "caller" | "feedback" | "pool").then_some(cx.usage_map);
+    let Some((mut layout, mut changes)) = read(tcx, units, cap, named, pool, callers) else {
         return Some(plan);
     };
     if changes.added == 0 && changes.removed == 0 {
@@ -495,6 +507,9 @@ impl Plan {
                 if saved { expected } else { 0 }
             );
             if named {
+                if self.changes.shared {
+                    eprintln!("skyforge: measurements layout_shared=1");
+                }
                 eprintln!(
                     "skyforge: measurements added_inputs={} removed_inputs={} focused_module={}",
                     self.changes.added,

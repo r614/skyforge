@@ -99,7 +99,10 @@ fn batching() -> bool {
 }
 
 fn feedback() -> bool {
-    env::var("SKYFORGE_CGU_GROUPS").as_deref() == Ok("feedback")
+    matches!(
+        env::var("SKYFORGE_CGU_GROUPS").as_deref(),
+        Ok("feedback" | "pool")
+    )
 }
 
 pub(super) fn eligible(tcx: TyCtxt<'_>) -> bool {

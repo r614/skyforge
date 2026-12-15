@@ -809,6 +809,49 @@ used 95.80 CPU seconds over six edits in a separate three-worktree run.
 Both approaches change how rustc groups generated code. They remain
 experimental.
 
+### Sharing a layout across warm checkouts
+
+An ordinary warm checkout already has its own LLVM work products. What
+it lacks on the first structural edit is the old mapping from modules
+to codegen units. A [small placement hint](../patches/rustc/layout.rs)
+can supply that mapping. The experimental `--cgu-groups pool` mode
+applies the same feedback policy as above. It consults the shared
+directory only if the local layout file is missing.
+
+The compiler hashes the sorted names of the receiving checkout's
+previous work products to select one of 256 slots. It reconstructs all
+the proposed group names and requires an exact match with the receiving
+compiler's own previous products. It checks the membership of every
+module before adapting the layout to the **current** compilation.
+The hash only selects a file to try. Rustc checks its dependencies and
+LLVM chooses the actual copy jobs. No source, object, bitcode, or
+compiler query result crosses checkouts through this directory.
+
+The compiler holds the candidate in memory until the link succeeds.
+One writer can create the pending file for a slot. Other writers move
+on immediately. The winner rechecks for a matching publication before
+writing and renaming the file. A collision, damaged hint or abandoned
+pending file can cost future hits. Each slot holds at most one published
+file and one pending file, each bounded at 237,580 bytes. Use an
+absolute, trusted local `CARGO_HOME`. This experiment writes under
+`$CARGO_HOME/skyforge/layouts-v1` and needs no resident service.
+
+To try this on an x64 Windows test crate, first
+[build and check the experimental compiler](scaling.md#repeating-the-compiler-experiments).
+In a separate PowerShell session, run from the project root with the
+same Cargo home in each checkout. Adapt the path and package selection
+to your checkout.
+
+```powershell
+$env:SKYFORGE_CGU_GROUPS = 'pool'
+$env:CARGO_BUILD_INCREMENTAL = 'true'
+& C:\path\to\skyforge\target\experiment\release\skyforge.exe session test --release --locked --offline --no-run
+```
+
+The experiment requires the prepared toolchain. Its placement decisions
+can change optimization and code size. Keep the ordinary release build
+for final validation.
+
 ## Keeping Cargo warm
 
 The prepared Cargo now discards the default sparse registry's in-memory

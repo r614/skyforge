@@ -25,7 +25,8 @@ from rustc import STABLE
 from session_bench import CARGO, DRIVER, LAUNCHER, Meter, Session
 
 TARGETS = {"cargo": "a", "sccache": "b", "session": "c"}
-NAMED_LAYOUTS = ("adapt", "focus", "caller", "feedback")
+FEEDBACK_LAYOUTS = ("feedback", "pool")
+NAMED_LAYOUTS = ("adapt", "focus", "caller", *FEEDBACK_LAYOUTS)
 GROUP_LAYOUTS = ("record", "keep", *NAMED_LAYOUTS)
 
 
@@ -691,6 +692,8 @@ def group_counters(out):
         layout.update(changes)
     if layout:
         layout.update(measurement(out, "lto_optimize", "lto_copy") or {})
+        for field in ("layout_shared", "layout_published"):
+            layout.update(measurement(out, field) or {})
     return layout
 
 
@@ -712,15 +715,19 @@ def check_layouts(layouts, count, mode):
             raise ValueError("incomplete layout changes")
         if "lto_optimize" in sample or "lto_copy" in sample:
             optimized, copied = sample.get("lto_optimize", -1), sample.get("lto_copy", -1)
-            if mode != "feedback" or min(optimized, copied) < 0 or optimized + copied != groups:
+            if mode not in FEEDBACK_LAYOUTS or min(optimized, copied) < 0 or optimized + copied != groups:
                 raise ValueError("inconsistent LLVM decisions")
+        for field in ("layout_shared", "layout_published"):
+            if field in sample and (mode != "pool" or sample[field] != 1 or (
+                    field == "layout_shared" and not sample["plan_reused"])):
+                raise ValueError("invalid shared layout counter")
         if named:
             added, removed, focused = (sample[field] for field in fields)
             colocated = sample.get("colocated_inputs", 0)
             if (min(added, removed) < 0 or added + removed > 16 or focused not in (0, 1)
                     or not groups < inputs - added + removed <= 8192
-                    or (focused and (mode not in ("focus", "feedback") or added or removed))
-                    or not 0 <= colocated <= added or (colocated and mode not in ("caller", "feedback"))
+                    or (focused and (mode not in ("focus", *FEEDBACK_LAYOUTS) or added or removed))
+                    or not 0 <= colocated <= added or (colocated and mode not in ("caller", *FEEDBACK_LAYOUTS))
                     or ((added or removed or focused) and not sample["plan_reused"])):
                 raise ValueError("inconsistent layout changes")
 
@@ -825,6 +832,9 @@ def summaries(path):
                         for field in ("added_inputs", "removed_inputs", "focused_module"):
                             stats[field] = sum(c[field] for c in layouts)
                         stats["colocated_inputs"] = sum(c.get("colocated_inputs", 0) for c in layouts)
+                        if info["session_options"]["SKYFORGE_CGU_GROUPS"] == "pool":
+                            for key in ("layout_shared", "layout_published"):
+                                stats[key] = sum(c.get(key, 0) for c in layouts)
                         if layouts and all("lto_copy" in c for c in layouts):
                             for key in ("lto_optimize", "lto_copy"):
                                 stats[key] = sum(c[key] for c in layouts)
