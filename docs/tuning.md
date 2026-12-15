@@ -666,6 +666,36 @@ Run `--count 3 --modes session --cpu-profile --diagnose --edit-pattern module --
 with `--cgu-groups record --first-edit 6980` and then
 `--cgu-groups adapt --first-edit 6990`. Leave the codegen count unset.
 
+### Revisiting three modules
+
+When the input set is stable, `--cgu-groups focus` looks for a single
+initial unit with changed optimized MIR for local nongeneric function
+roots. It can separate that unit from a group. The other members move
+to a small merged group, provided its new estimated size would be at
+most twice the mean. This bounds growth as edits move around. The MIR
+signal is only a placement hint. It cannot authorize artifact reuse.
+
+In [13 diagnostic waves](results/windows/tuning/extract64-focus.jsonl)
+with 64 codegen units, three worktrees extracted and restored helpers.
+Each promoted a module on rounds 1, 3 and 5. Those first visits took
+13.15, 13.94 and 13.25 s. After visiting all three sites, no further
+movement was needed. From round 7 onward the compiler kept 60 objects
+when editing distance, 47 for duration and 58–60 for URL normalization.
+All 39 edited executables passed their checks.
+
+| Rounds | Total wall, s | Total job CPU, s | Total compiler CPU, s |
+| --- | ---: | ---: | ---: |
+| [Fixed groups](results/windows/tuning/group64-probe.jsonl), 1–7 | 87.91 | 539.58 | 481.77 |
+| Focus, 1–7 | 71.10 | 401.91 | 346.94 |
+| Focus, 7–13 | 54.25 | 244.81 | 192.69 |
+| Focus, 1–13 | 117.43 | 609.84 | 510.62 |
+
+The two seven-round windows overlap on round 7. The focus run took
+135.03 s including its opening command. Median peak private memory
+was 3.27 GiB on the edits. This comparison includes diagnostic overhead
+and the two settings were measured separately. Use
+`--count 3 --modes session --codegen-units 64 --cgu-groups focus --edit-pattern extract --rounds 13 --first-edit 7040 --cpu-profile --diagnose`.
+
 ## Keeping Cargo warm
 
 The prepared Cargo now discards the default sparse registry's in-memory
