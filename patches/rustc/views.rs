@@ -85,7 +85,7 @@ struct View {
 }
 
 #[allow(unsafe_code)]
-fn local_ntfs(file: &File) -> bool {
+pub(super) fn local_ntfs(file: &File) -> bool {
     let handle = HANDLE(file.as_raw_handle());
     let mut path = [0; 1024];
     let mut fs = [0; 32];

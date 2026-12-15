@@ -136,7 +136,7 @@ def experiment(args):
             raise ValueError(f"--stage-objects {args.stage_objects} needs a named --cgu-groups layout")
         options["SKYFORGE_OBJECT_STAGE"] = "1" if args.stage_objects == "directory" else args.stage_objects
     if args.object_batch:
-        if args.object_batch in ("fused", "scratch") and args.stage_objects != "digest":
+        if args.object_batch in ("fused", "scratch", "retain") and args.stage_objects != "digest":
             raise ValueError(f"--object-batch {args.object_batch} requires --stage-objects digest")
         options["SKYFORGE_BATCH_CGU"] = args.object_batch
     if args.isolate_cgu:
@@ -562,7 +562,20 @@ def object_counters(output):
         if not row or scratch["scratch_objects"] != row["batched_cgus"]:
             raise ValueError("inconsistent temporary object counts")
         row.update(scratch)
+    kept = measurement(output, "retained_objects", "new_aliases", "equal_aliases")
+    if kept:
+        if not row or scratch or not valid_aliases({**row, **kept}):
+            raise ValueError("inconsistent retained object counts")
+        row.update(kept)
     return row
+
+
+def valid_aliases(batch):
+    counts = [batch.get(k) for k in ("retained_objects", "new_aliases", "equal_aliases", "batched_cgus")]
+    if any(type(x) is not int or x < 0 for x in counts):
+        return False
+    retained, new, equal, total = counts
+    return new + equal <= retained < total
 
 
 def checkpoint_step(output):
@@ -973,6 +986,17 @@ def summaries(path):
                                  or not 0 < b["scratch_objects"] == b.get("batched_cgus")))
                 for b in batches):
             raise ValueError(f"unexpected temporary object counts in {path}: {key}")
+        retain = (edited and row["mode"] == "session"
+                  and info.get("session_options", {}).get("SKYFORGE_BATCH_CGU") == "retain")
+        if retain and len(batches) != count:
+            raise ValueError(f"missing retained object samples in {path}: {key}")
+        for batch in batches:
+            b = batch or {}
+            if retain:
+                if not valid_aliases(b):
+                    raise ValueError(f"invalid retained object counts in {path}: {key}")
+            elif any(k in b for k in ("new_aliases", "retained_objects", "equal_aliases")):
+                raise ValueError(f"unexpected retained object counts in {path}: {key}")
         view_mode = info.get("session_options", {}).get("SKYFORGE_METADATA_VIEW")
         views = edited and row["mode"] == "session" and view_mode is not None
         if views != ("metadata_views" in row):
@@ -1131,7 +1155,7 @@ def main():
         phase.add_argument("--stage-objects", nargs="?", const="directory",
                            choices=("directory", "tag", "group", "delta", "digest", "journal"),
                            help="reserve stable temporary names in the experimental MSVC driver")
-        phase.add_argument("--object-batch", choices=("control", "after", "overlap", "fused", "scratch"),
+        phase.add_argument("--object-batch", choices=("control", "after", "overlap", "fused", "scratch", "retain"),
                            help="batch copies of post-ThinLTO objects in the experimental driver")
         phase.add_argument("--isolate-cgu", choices=("control", "one"),
                            help="give one changed function a private unit in a full partition")

@@ -747,6 +747,54 @@ def object_test(root):
     compile(404, "scratch", **digest, step=1, missing_lib=True)
     compile(403, "scratch", **digest, step=2)
     compile(41, "stock")
+    pool = root / ".sf-objects-v1"
+    initial, _ = compile(501, "retain", **digest, step=0)
+    if not initial or initial.get("new_aliases", 0) < 32:
+        raise RuntimeError(f"did not pin expected linker inputs: {initial}")
+    saved = native_state()
+    aliases = {p.name: p.stat().st_ino for p in pool.iterdir()}
+    if len(aliases) != initial["new_aliases"] or len(aliases) > 512:
+        raise RuntimeError("unexpected retained input directory")
+    for number, step in [(502, 1), (501, 2), (503, 0)]:
+        counts, staged = compile(number, "retain", **digest, step=step)
+        if (not staged or counts["retained_objects"] - counts["new_aliases"] < 32
+                or (step and native_state() != saved) or list(root.glob("*.--*"))):
+            raise RuntimeError(f"failed retained-input check: {counts}")
+    if any((pool / k).stat().st_ino != inode for k, inode in aliases.items()):
+        raise RuntimeError("renamed or replaced a retained object")
+    # A matching name cannot authorize reuse. Break a link before writing
+    # so even this adversarial fixture leaves incremental inputs intact.
+    saved = native_state()
+    ids = {v[0] for v in saved.values()}
+    stale, same = [p for p in pool.iterdir() if p.stat().st_ino in ids][:2]
+    stale.unlink()
+    stale.write_bytes(b"unrelated occupant")
+    identical = same.read_bytes()
+    same.unlink()
+    same.write_bytes(identical)
+    compile(504, "retain", **digest, step=1, missing_lib=True)
+    checked, _ = compile(503, "retain", **digest, step=2)
+    if (stale.read_bytes() != b"unrelated occupant" or native_state() != saved
+            or same.read_bytes() != identical or checked["equal_aliases"] != 1):
+        raise RuntimeError("touched a replaced input or original native archive")
+    obstacle = pool / "unknown"
+    obstacle.write_bytes(b"other")
+    fallback, _ = compile(505, "retain", **digest, step=0)
+    if fallback["retained_objects"] or obstacle.read_bytes() != b"other":
+        raise RuntimeError("used an unrecognized retention directory")
+    pool.rename(root / "pool-test")
+    for limit, n, length in (("slots", 512, 0), ("bytes", 1, 64 << 20)):
+        pool.mkdir()
+        for i in range(n):
+            with (pool / f"-h{i:064x}.o").open("xb") as item:
+                item.truncate(length)
+        counts, _ = compile(506 if n > 1 else 507, "retain", **digest)
+        if (counts["retained_objects"] or len(list(pool.iterdir())) != n
+                or any(p.stat().st_size != length for p in pool.iterdir())):
+            raise RuntimeError(f"exceeded {limit} budget for retained objects")
+        pool.rename(root / f"full-{limit}")
+    compile(41, "stock")
+    print("Verified retained LINK inputs, collisions, failed links and immutable checkpoints")
     def tracked(n, step, history=None, *, missing_lib=False):
         return compile(n, "overlap", reserve="journal", step=step, history=history, missing_lib=missing_lib)
 

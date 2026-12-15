@@ -53,6 +53,11 @@ static COPY: Mutex<Option<Arc<Plan>>> = Mutex::new(None);
 
 const CHUNK: usize = 8;
 
+enum Prepared {
+    Temporary(PathBuf),
+    Kept(stage::kept::Input),
+}
+
 struct Plan {
     jobs: Vec<WorkProduct>,
     old: PathBuf,
@@ -65,7 +70,9 @@ struct Plan {
     error: OnceLock<io::Error>,
     fresh: std::collections::BTreeSet<String>,
     refreshed: std::collections::BTreeSet<String>,
-    direct: Option<Vec<OnceLock<PathBuf>>>,
+    direct: Option<Vec<OnceLock<Prepared>>>,
+    pool: Option<stage::kept::Pool>,
+    first: Option<usize>,
     scratch: bool,
 }
 
@@ -75,14 +82,26 @@ impl Plan {
         let source = self.old.join(name);
         if let Some(slots) = &self.direct {
             let (mut guard, digest) = stage::digest_name(&source, &wp.cgu_name)?;
-            let dest = self.outputs.temp_path_for_cgu(OutputType::Object, &digest);
-            if self.scratch {
-                scratch_input(&mut guard, &dest)?;
+            // Keep the first regular temporary available for the symbol
+            // and import library helpers that derive their paths from it.
+            let pin = self
+                .pool
+                .as_ref()
+                .filter(|_| self.first != Some(index))
+                .and_then(|pool| pool.pin(&guard, &source, &wp.cgu_name, &digest));
+            let ready = if let Some(pin) = pin {
+                Prepared::Kept(pin)
             } else {
-                copy(&source, &dest)?;
-            }
+                let dest = self.outputs.temp_path_for_cgu(OutputType::Object, &digest);
+                if self.scratch {
+                    scratch_input(&mut guard, &dest)?;
+                } else {
+                    copy(&source, &dest)?;
+                }
+                Prepared::Temporary(dest)
+            };
             drop(guard);
-            slots[index].set(dest).expect("duplicated copy job");
+            assert!(slots[index].set(ready).is_ok(), "duplicated copy job");
         } else {
             let dest = self
                 .outputs
@@ -128,7 +147,7 @@ impl Plan {
 fn batching() -> bool {
     matches!(
         env::var("SKYFORGE_BATCH_CGU").as_deref(),
-        Ok("after" | "overlap" | "fused" | "scratch")
+        Ok("after" | "overlap" | "fused" | "scratch" | "retain")
     )
 }
 
@@ -143,6 +162,8 @@ pub(super) fn eligible(tcx: TyCtxt<'_>) -> bool {
     let opts = &tcx.sess.opts;
     (batching() || (feedback() && tcx.sess.lto() == config::Lto::ThinLocal))
         && opts.test
+        && (env::var("SKYFORGE_BATCH_CGU").as_deref() != Ok("retain")
+            || opts.unstable_opts.link_native_libraries)
         && opts.incremental.is_some()
         && matches!(tcx.sess.lto(), config::Lto::ThinLocal | config::Lto::Thin)
         && !opts.cg.save_temps
@@ -227,6 +248,7 @@ pub(super) fn join(
     out: &OutputFilenames,
     info: &CrateInfo,
     inputs: &mut stage::DigestInputs,
+    kept: &mut stage::kept::Inputs,
 ) -> (CompiledModules, WorkProductMap) {
     let (mut modules, mut products) = item
         .downcast::<OngoingCodegen<Batch>>()
@@ -259,6 +281,9 @@ pub(super) fn join(
         // rustc_codegen_ssa after all copies and LLVM jobs have succeeded.
         inputs.fresh = plan.fresh;
         inputs.refreshed = plan.refreshed;
+        kept.pool = plan.pool;
+        let mut created = 0usize;
+        let mut compared = 0usize;
         let mut direct = plan.direct.map(Vec::into_iter);
         for wp in plan.jobs {
             let dest = if let Some(slots) = &mut direct {
@@ -267,18 +292,29 @@ pub(super) fn join(
                     .unwrap()
                     .into_inner()
                     .expect("unfinished object copy");
-                assert!(inputs
-                    .copied
-                    .insert(wp.cgu_name.clone(), alias.clone())
-                    .is_none());
-                alias
+                match alias {
+                    Prepared::Temporary(path) => {
+                        assert!(inputs
+                            .copied
+                            .insert(wp.cgu_name.clone(), path.clone())
+                            .is_none());
+                        Some(path)
+                    }
+                    Prepared::Kept(pin) => {
+                        created += usize::from(pin.new);
+                        compared += usize::from(pin.compared);
+                        assert!(kept.modules.insert(wp.cgu_name.clone(), pin).is_none());
+                        inputs.retained += 1;
+                        None
+                    }
+                }
             } else {
-                out.temp_path_for_cgu(OutputType::Object, &wp.cgu_name)
+                Some(out.temp_path_for_cgu(OutputType::Object, &wp.cgu_name))
             };
             modules.modules.push(CompiledModule {
                 name: wp.cgu_name.clone(),
                 kind: ModuleKind::Regular,
-                object: Some(dest),
+                object: dest,
                 global_asm_object: None,
                 dwarf_object: None,
                 bytecode: None,
@@ -293,6 +329,12 @@ pub(super) fn join(
         if env::var_os("SKYFORGE_TRACE").is_some()
             || env::var_os("SKYFORGE_SESSION_TRACE").is_some()
         {
+            if env::var("SKYFORGE_BATCH_CGU").as_deref() == Ok("retain") {
+                eprintln!(
+                    "skyforge: measurements retained_objects={} new_aliases={created} equal_aliases={compared}",
+                    inputs.retained
+                );
+            }
             if plan.scratch {
                 eprintln!("skyforge: measurements scratch_objects={count}");
             }
@@ -458,6 +500,16 @@ impl WriteBackendMethods for Batch {
             let digest = stage::digest_reserved();
             let direct = digest && env::var("SKYFORGE_OBJECT_STAGE").as_deref() == Ok("digest");
             let mode = env::var("SKYFORGE_BATCH_CGU");
+            let pool = (direct && mode.as_deref() == Ok("retain"))
+                .then(|| stage::kept::Pool::open(crate::views::local_ntfs))
+                .flatten();
+            let first = pool.as_ref().and_then(|_| {
+                copies
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, wp)| &wp.cgu_name)
+                    .map(|(i, _)| i)
+            });
             let p = Arc::new(Plan {
                 refreshed: if digest
                     && env::var("SKYFORGE_OBJECT_STAGE").as_deref() == Ok("journal")
@@ -469,8 +521,10 @@ impl WriteBackendMethods for Batch {
                 } else {
                     Default::default()
                 },
-                direct: (direct && matches!(mode.as_deref(), Ok("fused" | "scratch")))
+                direct: (direct && matches!(mode.as_deref(), Ok("fused" | "scratch" | "retain")))
                     .then(|| (0..copies.len()).map(|_| OnceLock::new()).collect()),
+                pool,
+                first,
                 scratch: direct && mode.as_deref() == Ok("scratch"),
                 fresh: if digest {
                     todo.iter().map(|m| m.name().to_owned()).collect()

@@ -1,4 +1,6 @@
-//! Recover temporary names when a linker diagnostic unwinds.
+//! Recover temporary names after a failed link and clean up the
+//! short-lived objects sent as verbatim arguments with retained inputs.
+use rustc_session::Session;
 use std::fs::File;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
@@ -17,7 +19,7 @@ pub(super) fn open(path: &Path, rights: u32) -> Option<File> {
         .ok()
 }
 
-fn identity(file: &File) -> Option<(u32, u64)> {
+pub(super) fn identity(file: &File) -> Option<(u32, u64)> {
     let m = file.metadata().ok()?;
     if !m.is_file() || m.file_attributes() & 0x400 != 0 {
         return None;
@@ -28,26 +30,45 @@ fn identity(file: &File) -> Option<(u32, u64)> {
 /// Attribute-only handles share deletion with rustc's own cleanup.
 /// Their lifetime prevents file IDs from being recycled during a link.
 #[derive(Default)]
-pub struct Pending(Vec<(PathBuf, File)>);
-
-impl Pending {
-    pub(super) fn track(&mut self, path: &Path) {
-        if let Some(file) = open(path, 0) {
-            self.0.push((path.to_owned(), file));
-        }
-    }
+pub struct Pending {
+    paths: Vec<(PathBuf, File)>,
+    missed: usize,
+    after_link: bool,
 }
 
-impl Drop for Pending {
-    fn drop(&mut self) {
-        if !std::thread::panicking() {
-            return;
+impl Pending {
+    pub(super) fn clean_after_link(&mut self) {
+        self.after_link = true;
+    }
+
+    pub(super) fn track(&mut self, path: &Path) {
+        if let Some(file) = open(path, 0) {
+            self.paths.push((path.to_owned(), file));
+        } else {
+            self.missed += 1;
         }
-        for (path, prior) in &self.0 {
-            let (Some(expected), Some(current)) = (identity(prior), open(path, DELETE.0)) else {
+    }
+
+    pub fn finish(mut self, sess: &Session) {
+        if self.after_link {
+            self.remove();
+            if self.missed != 0 {
+                sess.dcx().err(format!(
+                    "could not safely remove {} temporary linker inputs",
+                    self.missed
+                ));
+            }
+        }
+    }
+
+    fn remove(&mut self) {
+        for (path, prior) in self.paths.drain(..) {
+            let (Some(expected), Some(current)) = (identity(&prior), open(&path, DELETE.0)) else {
+                self.missed += 1;
                 continue;
             };
             if identity(&current) != Some(expected) {
+                self.missed += 1;
                 continue;
             }
             // Delete through the checked handle without another path lookup.
@@ -56,14 +77,23 @@ impl Drop for Pending {
             };
             // SAFETY: current and the initialized structure outlive the
             // synchronous call, with the matching class and byte count.
-            unsafe {
-                let _ = SetFileInformationByHandle(
+            let removed = unsafe {
+                SetFileInformationByHandle(
                     HANDLE(current.as_raw_handle()),
                     FileDispositionInfo,
                     (&raw const info).cast(),
                     size_of::<FILE_DISPOSITION_INFO>() as u32,
-                );
-            }
+                )
+            };
+            self.missed += usize::from(removed.is_err());
+        }
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.remove();
         }
     }
 }

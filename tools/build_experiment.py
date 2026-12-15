@@ -19,6 +19,11 @@ HOST = "x86_64-pc-windows-msvc"
 REV = "20ddd01716a87c0fcf06ae4752d85a4abc15bcdf"
 LLVM_BACKEND = "db5a883cf038c30af18de09151c86e295bfca022434f0f9c8f87c2d7bd005646"
 METADATA_LOADER = "cb11be9978528bdd6950b7c07c61a9ad914569cc0a20281cb7a564a7bae1881b"
+LINK_INPUTS = {
+    "base.rs": "2243d85f293c1caaf1cc91d4d2792f28bdb6491d7ab9ebbaf22a64309f1038bf",
+    "back/link.rs": "d9fd84376138d95ad87bd8e08f095dc4cb1ef62e44f9c27e2ea4ce4eb78e26ef",
+    "back/linker.rs": "1bfbc4295667556ffd37fd1e89796315f01f028757ca84f6b7a0853e1488879c",
+}
 CRATES = ("rustc_incremental", "rustc_monomorphize", "rustc_interface", "rustc_driver_impl")
 PATCHES = ROOT / "patches/rustc"
 DEST = ROOT / "target/experiment/release"
@@ -35,7 +40,7 @@ def patch(stage, env):
         if b"\r\n" in raw:
             path.write_bytes(raw.replace(b"\r\n", b"\n"))
     isolated = dict(env, GIT_CEILING_DIRECTORIES=str(stage.parent))
-    for name in ("compiler", "partition", "driver", "phases", "views", "gate"):
+    for name in ("compiler", "partition", "driver", "phases", "views", "gate", "kept"):
         data = (PATCHES / f"{name}.patch").read_bytes().replace(b"\r\n", b"\n")
         subprocess.run(["git", "-c", "core.autocrlf=false", "apply", "--no-index", "-"],
                        input=data, check=True, cwd=stage, env=isolated)
@@ -43,7 +48,7 @@ def patch(stage, env):
         shutil.copyfile(PATCHES / name, stage / "rustc_incremental/src" / name)
     for name in ("isolation.rs", "groups.rs", "layout.rs"):
         shutil.copyfile(PATCHES / name, stage / "rustc_monomorphize/src" / name)
-    for name in ("stage.rs", "cleanup.rs", "journal.rs", "receipt.rs", "phases.rs"):
+    for name in ("stage.rs", "cleanup.rs", "journal.rs", "receipt.rs", "phases.rs", "kept.rs"):
         shutil.copyfile(PATCHES / name, stage / "rustc_interface/src" / name)
     for name in ("batch.rs", "lowering.rs", "views.rs", "gate.rs"):
         shutil.copyfile(PATCHES / name, stage / "driver/src" / name)
@@ -69,6 +74,10 @@ def build(stage):
     metadata = compiler / "rustc_codegen_ssa/src/back/metadata.rs"
     if hashlib.sha256(metadata.read_text("utf-8").encode()).hexdigest() != METADATA_LOADER:
         raise RuntimeError("unknown rlib metadata extraction")
+    for name, expected in LINK_INPUTS.items():
+        source = compiler / "rustc_codegen_ssa/src" / name
+        if hashlib.sha256(source.read_text("utf-8").encode()).hexdigest() != expected:
+            raise RuntimeError(f"unknown linker object ordering in {name}")
     for name in CRATES:
         shutil.copytree(compiler / name, stage / name)
     patch(stage, env)

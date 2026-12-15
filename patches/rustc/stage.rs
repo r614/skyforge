@@ -15,6 +15,8 @@ use rustc_structures::CrateType;
 mod cleanup;
 #[path = "journal.rs"]
 mod journal;
+#[path = "kept.rs"]
+pub mod kept;
 pub use cleanup::Pending;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -120,6 +122,8 @@ pub fn reserve(config: &Config) {
 /// An absent plan requires hashing every input at the end of codegen.
 #[derive(Default)]
 pub struct DigestInputs {
+    /// Input names pinned and verified through the end of LINK.
+    pub retained: usize,
     /// Modules that LLVM actually optimized this invocation.
     pub fresh: BTreeSet<String>,
     /// Private LINK inputs created from unmodified cached objects.
@@ -175,15 +179,20 @@ fn native_hash(path: &Path, name: &str, ext: &str) -> io::Result<(fs::File, blak
     if !meta.is_file() || meta.file_attributes() & 0x400 != 0 {
         return Err(io::Error::other("expected a regular object"));
     }
+    let digest = hash_bytes(&mut input, meta.len(), name, ext)?;
+    Ok((input, digest))
+}
+
+fn hash_bytes(input: &mut fs::File, size: u64, name: &str, ext: &str) -> io::Result<blake3::Hash> {
     let mut hash = blake3::Hasher::new();
     hash.update(name.as_bytes()).update(&[0]);
     if ext != "o" {
         hash.update(ext.as_bytes()).update(&[0]);
     }
-    if io::copy(&mut input, &mut hash)? != meta.len() {
+    if io::copy(input, &mut hash)? != size {
         return Err(io::Error::other("incomplete native object"));
     }
-    Ok((input, hash.finalize()))
+    Ok(hash.finalize())
 }
 
 /// Keep the synthesized symbol list disjoint across link modes as well.
@@ -214,7 +223,7 @@ fn digest_inputs(
         OutFileName::Real(path) => path.metadata().and_then(|m| m.modified()).ok(),
         _ => None,
     };
-    let mut digested = 0;
+    let mut digested = names.retained;
     let mut generated = 0;
     let stage = current().expect("missing digest reservation");
     let mut compared = 0;

@@ -203,6 +203,16 @@ class Scaling(unittest.TestCase):
         for error in (scratch, line + scratch.replace("23", "24")):
             with self.assertRaises(ValueError):
                 scaling.object_counters(error)
+        args.object_batch = "retain"
+        self.assertEqual(scaling.experiment(args)["SKYFORGE_BATCH_CGU"], "retain")
+        kept = "skyforge: measurements retained_objects=22 new_aliases=16 equal_aliases=6"
+        self.assertEqual(scaling.object_counters(line + kept)["new_aliases"], 16)
+        for error in (kept, line + kept.replace("22", "23"), line + kept.replace("16", "17"),
+                      line + kept + "\n" + scratch):
+            with self.assertRaises(ValueError):
+                scaling.object_counters(error)
+        self.assertFalse(scaling.valid_aliases(dict(retained_objects=2, new_aliases=1,
+                                                   equal_aliases=True, batched_cgus=3)))
         args.object_batch = "fused"
         scaling.check_digest_inputs([None, dict(digested=52, generated=2)], 2)
         for case in ([], [dict(digested=1)], [dict(digested=0, generated=0)],
