@@ -1592,6 +1592,79 @@ took 13.02 s. [Ten slots](results/windows/tuning/pipe-all10.jsonl) took
 session now starts a broker with up to five link slots, subject to machine
 size and explicit overrides.
 
+### Limiting part of the compiler
+
+Ten worktrees started each command together. The experimental
+[driver](../patches/rustc/gate.rs) borrowed one of five linker slots for
+the selected phase of a warm test compilation. The normal compiler budget
+continued to apply. Expansion and analysis acquired the slot during
+compiler setup and released it at the corresponding callback. Backend
+held it from the beginning of codegen through the join. All three
+released it before requesting the normal linker slot. A one-slot test
+requires EOF on the first lease before granting another and also checks
+recovery after a compiler error.
+
+Both sets of six-wave measurements used read-only rlib mappings and
+[the same checkpoint and link policies](scaling.md#combining-read-only-metadata-checkpoints-and-incremental-links)
+as the preceding paired runs. The control in each set used the same
+driver without a phase limit. The table gives medians in seconds and GiB,
+then totals over all edits. Private WS counts sampled resident pages
+private to the processes. Commit counts sampled private bytes. The p95
+covers individual commands.
+
+| Edit | Phase limited | Wall | p95 | Job CPU | rustc CPU | Private WS | Commit | Total wall | Total CPU |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Module | [Backend](results/windows/tuning/limit256-module-backend.jsonl) | 10.26 | 10.81 | 93.25 | 82.11 | 5.72 | 7.51 | 60.38 | 550.22 |
+| Module | [Expansion](results/windows/tuning/limit256-module-expansion.jsonl) | 10.23 | 10.79 | 99.38 | 87.97 | 4.98 | 6.63 | 60.59 | 585.06 |
+| Module | [Analysis](results/windows/tuning/limit256-module-analysis.jsonl) | 11.72 | 31.70 | 96.07 | 85.27 | 4.40 | 6.04 | 88.19 | 572.22 |
+| Module | [Control](results/windows/tuning/limit256-module-control.jsonl) | 9.52 | 10.43 | 109.59 | 98.50 | 5.98 | 7.78 | 57.17 | 637.75 |
+| Function | [Backend](results/windows/tuning/limit256-single-backend.jsonl) | 8.54 | 9.54 | 72.09 | 57.48 | 5.69 | 7.38 | 51.51 | 431.30 |
+| Function | [Expansion](results/windows/tuning/limit256-single-expansion.jsonl) | 8.29 | 9.25 | 68.40 | 58.02 | 4.79 | 6.41 | 51.38 | 433.72 |
+| Function | [Analysis](results/windows/tuning/limit256-single-analysis.jsonl) | 9.44 | 10.15 | 67.18 | 56.71 | 4.29 | 5.88 | 57.79 | 427.34 |
+| Function | [Control](results/windows/tuning/limit256-single-control.jsonl) | 8.00 | 16.63 | 75.98 | 66.37 | 5.76 | 7.46 | 57.23 | 477.78 |
+
+On the module edit, the backend limit saved 13.7% of total CPU and cost
+5.6% of total time. Limiting expansion cut private resident memory by
+17% with a similar time cost. The analysis limit gave the smallest
+resident peak. Its fifth wave took 31.83 s, with two low-CPU periods
+totaling 18.75 s. The five longest waits for admission to analysis were
+about 3.3 s each during that wave. All had already finished waiting before
+the first [long pause](#long-pauses). The timeline does not identify what
+blocked progress.
+
+For a function edit the expansion limit cut total CPU by 9.2% and
+the median private resident peak by 17%. It cost 0.29 s on median wall
+time. Although it finished all six waves 5.85 s sooner, the control's
+16.64 s third wave accounts for that difference. Limiting analysis saved
+another 0.50 GiB of private resident memory at the cost of 1.15 s per
+wave. The control remains the default for latency.
+
+To reproduce, start with all ten worktrees on the module fixture, after
+[the combined trials](scaling.md#combining-read-only-metadata-checkpoints-and-incremental-links).
+Use the following sequence to include each transition in the opening
+command. The actual lease times are in `phase_limits`, in microseconds.
+
+```powershell
+$base = 'tools/scaling.py','run','--root','target/sf-scale','--count','10','--rounds','6',
+        '--modes','session','--timeline','--cpu-profile','--graph-writes','checkpoint',
+        '--incremental-link','--metadata-view','read'
+$first = 7876
+foreach ($edit in 'module','single') {
+    $workload = if ($edit -eq 'module') {
+        '--stage-objects','journal','--object-batch','overlap','--cgu-groups','pool','--edit-pattern','module'
+    } else {
+        '--stage-objects','digest','--object-batch','fused'
+    }
+    foreach ($phase in 'backend','expansion','analysis','control') {
+        $setting = @()
+        if ($phase -ne 'control') { $setting = '--phase-limit',$phase }
+        python @base @workload @setting --first-edit $first > "limit256-$edit-$phase.jsonl"
+        if ($LASTEXITCODE) { throw "Failed $edit $phase" }
+        $first += 7
+    }
+}
+```
+
 ## Sharing simultaneous registry checks
 
 Only sessions validating identical registry inputs at the same time can

@@ -139,41 +139,33 @@ The Python runner pins the compiler and public projects, records raw measurement
 
 ### Concurrent warm builds
 
-The [worktree benchmark](docs/scaling.md) runs Cargo, sccache and Skyforge
-on Cargo's own codebase at 3, 5 and 10 simultaneous worktrees. It times
-`cargo test --release --no-run` through linking and checks the resulting
-test programs separately.
+The [worktree benchmark](docs/scaling.md) starts 3, 5 or 10 warm builds
+of Cargo's own codebase together. It times `cargo test --release --no-run`
+through the last link, then checks the test programs separately.
 
-* On the Windows test machine, sessions cut median wall time by 16–18%
-  and peak private memory by 6–7%. Two long stalls made the ten-worktree
-  total slower than Cargo.
-* An [experimental compiler with periodic checkpoints](docs/scaling.md#periodic-checkpoints-with-compact-links)
-  finished the ten-way edit in 9.60 seconds versus 13.27 for Cargo and
-  13.70 for sccache. Across six repeats, it used 15.5% less CPU than
-  Cargo. Including the first command brought total wall time to a tie.
-* [Combining checkpoints with incremental links](docs/scaling.md#combining-incremental-links-with-periodic-checkpoints)
-  took 8.15 seconds at ten worktrees versus 13.72 for Cargo and 13.86
-  for sccache. Total CPU fell 24% over six edits to the same function.
-  Moving between functions can trigger full links. This development
-  setting changes linker optimizations and roughly triples image size.
-* With ten worktrees and [five compiler slots](docs/scaling.md#the-same-five-slots-on-ordinary-edits),
-  the experimental compiler used 41% less total CPU than unrestricted
-  Cargo and halved median peak private memory. Median wall time went
-  from 12.64 to 10.33 seconds.
-* [Read-only dependency metadata](docs/tuning.md#reserving-less-memory-for-dependency-metadata)
-  reduced Windows peak memory commitment from 10.55 to 7.80 GiB in a
-  ten-way Skyforge comparison. Both versions had a 7.18 GiB median
-  peak working set and took about 50 seconds over six edits.
-* When every worktree [added or removed a Rust module](docs/scaling.md#adding-or-removing-a-module),
-  an experimental compiler kept unrelated code in its previous codegen
-  units. At ten worktrees, median wall time fell from 40.26 to 10.68
-  seconds. With [incremental linking and the shared layout](docs/scaling.md#keeping-a-link-incremental-across-module-edits)
-  another run took 10.30 seconds versus 41.95 for Cargo and 41.28
-  for sccache. With [three compiler slots](docs/scaling.md#resource-cost-with-ten-simultaneous-requests)
-  Skyforge used 91% less total CPU than Cargo and finished 2.20× faster
-  on this workload. A [follow-up with checkpoints and read-only metadata](docs/scaling.md#combining-read-only-metadata-checkpoints-and-incremental-links)
-  took 9.65 seconds versus 40.70 for Cargo. Ordinary edits inside a
-  function saw smaller gains.
+These are median seconds for ten worktrees over six edits on Windows 11.
+Each row has its own unrestricted Cargo and sccache controls.
+
+| Change | Skyforge configuration | Cargo | sccache | Skyforge |
+| --- | --- | ---: | ---: | ---: |
+| One function | [Prepared session](docs/scaling.md#updated-measurements) | 15.77 | 15.78 | 13.20 |
+| One function | [Periodic checkpoints](docs/scaling.md#periodic-checkpoints-with-compact-links) | 13.27 | 13.70 | 9.60 |
+| One function | [Checkpoints and incremental linking](docs/scaling.md#combining-incremental-links-with-periodic-checkpoints) | 13.72 | 13.86 | 8.15 |
+| Add or remove a module | [Stable codegen groups and incremental linking](docs/scaling.md#keeping-a-link-incremental-across-module-edits) | 41.95 | 41.28 | 10.30 |
+
+Only the first row uses the regular prepared session. Two stalls made
+its six-wave total slower than Cargo. The remaining experiments require
+a separate compiler build. **Incremental MSVC linking is for development.**
+It changes linker optimizations and roughly triples the test executable's size.
+
+CPU and memory can matter more than the shortest build. With
+[five compiler slots](docs/scaling.md#the-same-five-slots-on-ordinary-edits)
+and ten simultaneous one-function edits, Skyforge used 41% less total
+CPU than Cargo and halved peak private memory. [Read-only metadata](docs/tuning.md#reserving-less-memory-for-dependency-metadata)
+reduced Skyforge's peak Windows commitment by 2.75 GiB in
+a separate ten-compiler trial with little change in resident memory.
+The [combined measurements](docs/scaling.md#combining-read-only-metadata-checkpoints-and-incremental-links)
+include opening costs and tail latencies.
 
 After [setting up the benchmark](docs/scaling.md#reproduce), run
 `python tools/bench_warm.py cargo --root target/sf-scale`.
