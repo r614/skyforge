@@ -6,6 +6,36 @@ use rustc_middle::{middle::resolve::AstOwner, ty::TyCtxt};
 use rustc_session::config::OutputType;
 use std::{env, time::Instant};
 
+/// Sample the completed analysis before code generation. Do not force a
+/// lowering query or consume an AST entry. Run only in diagnostic builds.
+pub(super) fn report(tcx: TyCtxt<'_>) {
+    if env::var_os("SKYFORGE_TRACE").is_none() {
+        return;
+    }
+    let nodes = tcx.index_ast(());
+    let mut holes = 0;
+    let mut owners = 0;
+    let mut resolutions = 0;
+    let mut scopes = 0;
+    for cell in nodes.iter() {
+        if cell.is_stolen() {
+            continue;
+        }
+        let entry = cell.borrow();
+        if matches!(entry.1, AstOwner::NonOwner) {
+            holes += 1;
+        } else {
+            owners += 1;
+        }
+        resolutions = resolutions.max(entry.0.partial_res_map.len());
+        scopes = scopes.max(entry.0.owners.len());
+    }
+    eprintln!(
+        "skyforge: measurements ast_slots={} ast_holes={holes} ast_owners={owners} partial_resolutions={resolutions} resolver_owners={scopes}",
+        nodes.len()
+    );
+}
+
 pub(super) fn prefetch(tcx: TyCtxt<'_>) {
     let opts = &tcx.sess.opts;
     if !opts.test

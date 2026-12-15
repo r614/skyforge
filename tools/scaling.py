@@ -1020,6 +1020,8 @@ def summaries(path):
         for batch in batches:
             b = batch or {}
             if retain:
+                if batch is None and row["scenario"] == "open":
+                    continue  # Changing compiler options may rebuild every unit.
                 if not valid_aliases(b):
                     raise ValueError(f"invalid retained object counts in {path}: {key}")
             elif any(k in b for k in ("new_aliases", "retained_objects", "equal_aliases")):

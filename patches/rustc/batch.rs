@@ -184,6 +184,7 @@ pub(super) fn eligible(tcx: TyCtxt<'_>) -> bool {
 #[allow(unsafe_code)]
 pub(super) fn start(tcx: TyCtxt<'_>) -> Box<dyn Any> {
     assert!(COPY.lock().unwrap().is_none());
+    crate::lowering::report(tcx);
     let boxed = Llvm::new();
     let raw = Box::into_raw(boxed).cast::<Llvm>();
     // SAFETY: build_experiment.py pins the compiler revision and checks
