@@ -16,6 +16,8 @@ use std::{
 
 #[path = "spare.rs"]
 mod spare;
+#[path = "window.rs"]
+mod window;
 const SPARE: &str = "skyforge-spare-graph-v2";
 const BLOCK: usize = 64 * 1024;
 const REPARSE_POINT: u32 = 0x400;
@@ -31,6 +33,19 @@ fn enabled(sess: &Session) -> bool {
         )
 }
 
+fn delta(sess: &Session) -> Option<window::Mode> {
+    if !sess.opts.test {
+        return None;
+    }
+    let mode = match env::var("SKYFORGE_GRAPH_DELTA").as_deref() {
+        Ok("stream") => window::Mode::Stream,
+        Ok("window") => window::Mode::Window,
+        Ok("verify") => window::Mode::Verify,
+        _ => return None,
+    };
+    eligible(sess).then_some(mode)
+}
+
 // Called with rustc's exclusive lock, immediately before rustc removes the
 // old directory. A racing compiler can use the spare only after the old
 // name (and any checkpoint links) have disappeared.
@@ -40,6 +55,8 @@ pub(crate) fn retire(sess: &Session, dir: &Path) {
         if plain(&file) {
             let _ = fs::hard_link(&file, dir.parent().unwrap().join(SPARE));
         }
+    } else if delta(sess).is_some() {
+        let _ = window::retire(dir);
     }
 }
 
@@ -49,6 +66,9 @@ fn plain(p: &Path) -> bool {
 }
 
 struct Writer {
+    // Drop any read-only view before releasing exclusive access to the
+    // scratch file, including on early errors and unwinding.
+    delta: Option<window::State>,
     file: File,
     buffer: Vec<u8>,
     old_len: u64,
@@ -59,7 +79,7 @@ struct Writer {
 }
 
 impl Writer {
-    fn claim(path: &Path) -> io::Result<Option<Self>> {
+    fn claim(path: &Path, mode: Option<window::Mode>) -> io::Result<Option<Self>> {
         let work = path.parent().unwrap();
         let spare = work.parent().unwrap().join(SPARE);
         if path.try_exists()? {
@@ -68,10 +88,22 @@ impl Writer {
                 "occupied graph stage",
             ));
         }
+        let mut delta = if let Some(mode) = mode {
+            let Some(state) = window::State::reserve(path, mode)? else {
+                return Ok(None);
+            };
+            Some(state)
+        } else {
+            None
+        };
         let Some((file, old_len)) = spare::claim(&spare, path) else {
             return Ok(None);
         };
+        if let Some(state) = &mut delta {
+            state.claimed(&file, path, old_len)?;
+        }
         Ok(Some(Self {
+            delta,
             file,
             old_len,
             buffer: vec![0; BLOCK],
@@ -83,6 +115,13 @@ impl Writer {
     }
 
     fn accept(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let bytes = if let Some(state) = &mut self.delta {
+            let consumed = state.accept(&mut self.file, &mut self.buffer, bytes)?;
+            self.position += consumed as u64;
+            &bytes[consumed..]
+        } else {
+            bytes
+        };
         for part in bytes.chunks(BLOCK) {
             let at = self.position;
             let len = part.len() as u64;
@@ -105,8 +144,17 @@ impl Writer {
         if let Some(e) = self.error.take() {
             return Err(e);
         }
+        if let Some(state) = &mut self.delta {
+            self.written += state.finish(&mut self.file, &self.buffer)?;
+        }
         if self.position < self.old_len {
             self.file.set_len(self.position)?;
+        }
+        if self.delta.is_some() {
+            let meta = self.file.metadata()?;
+            if meta.number_of_links() != Some(1) || meta.len() != self.position {
+                return Err(io::Error::other("lost private graph scratch"));
+            }
         }
         if let Some(reference) = &self.reference {
             self.file.rewind()?;
@@ -138,6 +186,9 @@ impl Writer {
                 self.written,
                 u8::from(self.reference.is_some())
             );
+            if let Some(state) = &self.delta {
+                state.report();
+            }
         }
         Ok(())
     }
@@ -276,6 +327,7 @@ fn counter(directory: &Path, publish: bool) -> Option<u8> {
         return None;
     }
     let mut step = 0;
+    let mut first = fresh;
     if !fresh {
         let len = usize::try_from(meta.len()).ok()?;
         if len != MAGIC.len() + 1 + session.len() + name.len() {
@@ -285,6 +337,7 @@ fn counter(directory: &Path, publish: bool) -> Option<u8> {
         file.read_exact(&mut bytes).ok()?;
         let (&count, saved) = bytes.strip_prefix(MAGIC)?.split_first()?;
         let (owner, previous) = saved.split_at(session.len());
+        first = owner != session;
         if !(1..=period).contains(&count) || !finalized(previous) {
             return None;
         }
@@ -294,6 +347,12 @@ fn counter(directory: &Path, publish: bool) -> Option<u8> {
             }
             step = count;
         }
+    }
+    // Limit the *first* interval only. Subsequent writes in the same
+    // session get the full budget. This never increases the maximum
+    // number of admissions and cannot authorize reading a checkpoint.
+    if publish && first && env::var("SKYFORGE_CHECKPOINT_SPREAD").as_deref() == Ok("1") {
+        step = (u64::from_le_bytes(session) % u64::from(period)) as u8;
     }
     file.rewind().ok()?;
     let record = [MAGIC, &[step + 1], &session, name].concat();
@@ -363,17 +422,23 @@ pub(crate) fn encoder(
             return Ok(sink);
         }
     }
-    if !enabled(sess) {
+    let mode = delta(sess);
+    if mode.is_none() && !enabled(sess) {
         return FileEncoder::new(path);
     }
     let mut slot = ACTIVE.lock().unwrap();
     assert!(slot.is_none());
-    let Some(mut writer) = Writer::claim(path)? else {
+    let Some(mut writer) = Writer::claim(path, mode)? else {
+        if mode.is_some() {
+            window::unavailable();
+        }
         return FileEncoder::new(path);
     };
     // The pinned serializer's flush callback receives every byte, including
     // the trailer. In verification mode we also keep the unmodified stream.
-    if env::var("SKYFORGE_GRAPH_WRITES").as_deref() == Ok("verify") {
+    if mode == Some(window::Mode::Verify)
+        || env::var("SKYFORGE_GRAPH_WRITES").as_deref() == Ok("verify")
+    {
         let reference = path.with_file_name("skyforge-reference.bin");
         File::create_new(&reference)?;
         writer.reference = Some(reference);

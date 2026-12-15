@@ -113,6 +113,27 @@ class Scaling(unittest.TestCase):
                     (tree / rotating.SPAN).write_bytes(b"another edit")
             self.assertEqual(state(), {**contents, rotating.SPAN: b"another edit"})
 
+    def test_delta_graph_writes(self):
+        absent = dict(delta_claimed=0, delta_views=0, delta_matched_bytes=0, delta_changed_bytes=0,
+                      delta_fallback=1)
+        stream = dict(absent, delta_claimed=1, delta_fallback=0,
+                      graph_bytes=12000, graph_written=2000, graph_verified=0)
+        window = dict(stream, delta_views=1, delta_matched_bytes=10000, delta_changed_bytes=2000)
+        verified = dict(window, graph_verified=1)
+        scaling.check_deltas([absent, None, stream], [0, 1, 0], "stream")
+        scaling.check_deltas([window], [0], "window")
+        scaling.check_deltas([verified], [0], "verify")
+        scaling.check_deltas([dict(window, delta_matched_bytes=500, delta_fallback=1)], [0], "window")
+        for sample in (stream, verified, None, dict(window, delta_views=0), dict(window, graph_written=1),
+                       dict(window, graph_bytes=100), dict(window, graph_verified=False), dict(window, extra=1),
+                       dict(absent, delta_claimed=1), dict(absent, delta_fallback=0)):
+            with self.assertRaises(ValueError):
+                scaling.check_deltas([sample], [0], "window")
+        for samples, steps, mode in (([absent], [1], "window"), ([], [0], "window"), ([], [], "bad"),
+                                     ([window], [0], "stream"), ([window], [0], "verify")):
+            with self.assertRaises(ValueError):
+                scaling.check_deltas(samples, steps, mode)
+
     def test_graph_reads(self):
         empty = dict.fromkeys(scaling.GRAPH_READ_FIELDS, 0)
         decoded = dict(empty, graph_read_bytes=9001, graph_decoded=1, graph_decode_us=52,

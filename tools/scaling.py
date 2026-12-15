@@ -133,6 +133,14 @@ def experiment(args):
         if args.graph_writes != "checkpoint" or args.checkpoint_interval not in (3, 6, 12):
             raise ValueError("--checkpoint-interval requires --graph-writes checkpoint and 3, 6 or 12")
         options["SKYFORGE_CHECKPOINT_INTERVAL"] = str(args.checkpoint_interval)
+    if getattr(args, "graph_delta", None):
+        if args.graph_writes != "checkpoint":
+            raise ValueError("--graph-delta requires --graph-writes checkpoint")
+        options["SKYFORGE_GRAPH_DELTA"] = args.graph_delta
+    if getattr(args, "spread_checkpoints", False):
+        if args.graph_writes != "checkpoint" or getattr(args, "resume_checkpoint", False):
+            raise ValueError("--spread-checkpoints requires new checkpoint sessions")
+        options["SKYFORGE_CHECKPOINT_SPREAD"] = "1"
     if args.stage_objects:
         if not args.incremental_link:
             raise ValueError("--stage-objects needs --incremental-link")
@@ -489,6 +497,9 @@ def worker(cfg):
                 if cfg["options"].get("SKYFORGE_GRAPH_WRITES") == "checkpoint" and case != "unchanged":
                     period = checkpoint_interval(cfg["options"])
                     usage["checkpoint_steps"] = [checkpoint_step(out, period) for out in outputs]
+                    if delta := cfg["options"].get("SKYFORGE_GRAPH_DELTA"):
+                        usage["graph_deltas"] = [delta_counters(out) for out in outputs]
+                        check_deltas(usage["graph_deltas"], usage["checkpoint_steps"], delta)
                 elif "SKYFORGE_GRAPH_WRITES" in cfg["options"] and case != "unchanged":
                     usage["graph_writes"] = [graph_counters(out) for out in outputs]
                 if "SKYFORGE_BATCH_CGU" in cfg["options"] and case != "unchanged":
@@ -741,6 +752,46 @@ def checkpoint_step(output, period=3):
     if not item or period not in (3, 6, 12) or not 0 <= item["checkpoint_step"] < period:
         raise ValueError("missing or invalid checkpoint step")
     return item["checkpoint_step"]
+
+
+DELTA_FIELDS = ("delta_claimed", "delta_views", "delta_matched_bytes", "delta_changed_bytes", "delta_fallback")
+DELTA_MODES = ("stream", "window", "verify")
+
+
+def delta_counters(output):
+    delta = measurement(output, *DELTA_FIELDS)
+    encoded = graph_counters(output)
+    if delta is None and encoded is None:
+        return None
+    return {**(delta or {}), **(encoded or {})}
+
+
+def check_deltas(samples, steps, mode):
+    if mode not in DELTA_MODES or not isinstance(samples, list) or len(steps) != len(samples):
+        raise ValueError("invalid delta samples")
+    for sample, step in zip(samples, steps):
+        if step:
+            if sample is not None:
+                raise ValueError("delta counters on a deferred step")
+            continue
+        if (not isinstance(sample, dict) or not set(DELTA_FIELDS).issubset(sample)
+                or any(type(v) is not int or v < 0 for v in sample.values())):
+            raise ValueError("missing delta measurements")
+        claimed, views, same, changed, fallback = (sample[k] for k in DELTA_FIELDS)
+        if not claimed:
+            if sample.keys() != set(DELTA_FIELDS) or (views, same, changed, fallback) != (0, 0, 0, 1):
+                raise ValueError("invalid scratch rejection")
+            continue
+        fields = ("graph_bytes", "graph_written", "graph_verified")
+        if sample.keys() != set(DELTA_FIELDS + fields):
+            raise ValueError("missing delta encoder counts")
+        size, written, verified = (sample[k] for k in fields)
+        if (claimed != 1 or fallback > 1 or verified != int(mode == "verify")
+                or size == 0 or changed > written or written + same > size
+                or views > 0 and mode == "stream" or not views and (same or changed)
+                or mode == "stream" and fallback
+                or mode != "stream" and not fallback and (same + changed != size or written != changed)):
+            raise ValueError("inconsistent delta measurements")
 
 
 def graph_counters(output):
@@ -1150,6 +1201,11 @@ def summaries(path):
         if (should_record != ("checkpoint_steps" in row) or (should_record and len(steps) != count)
                 or any(type(s) is not int or not 0 <= s < period for s in steps)):
             raise ValueError(f"unexpected checkpoint data in {path}: {key}")
+        delta = info.get("session_options", {}).get("SKYFORGE_GRAPH_DELTA")
+        if (should_record and delta is not None) != ("graph_deltas" in row):
+            raise ValueError(f"unexpected graph delta data in {path}: {key}")
+        if should_record and delta is not None:
+            check_deltas(row["graph_deltas"], steps, delta)
         digest = (edited and row["mode"] == "session"
                   and info.get("session_options", {}).get("SKYFORGE_OBJECT_STAGE") == "digest")
         if digest != ("digest_inputs" in row):
@@ -1443,6 +1499,10 @@ def main():
                            help="use the isolated Windows compiler from build_experiment.py")
         phase.add_argument("--checkpoint-interval", type=int, choices=(3, 6, 12),
                            help="maximum number of changes between full checkpoints (default 3)")
+        phase.add_argument("--graph-delta", choices=DELTA_MODES,
+                           help="compare a complete checkpoint with a claimed retired graph")
+        phase.add_argument("--spread-checkpoints", action="store_true",
+                           help="shorten the initial deferral by a session-specific offset")
         phase.add_argument("--stage-objects", nargs="?", const="directory",
                            choices=("directory", "tag", "group", "delta", "digest", "journal"),
                            help="reserve stable temporary names in the experimental MSVC driver")

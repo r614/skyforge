@@ -369,7 +369,7 @@ def check(root):
     second.mkdir()
 
     def compile(tree, number, mode="verify", *, count=130, fail=False, reader=None,
-                missing_lib=False, keep_dead=False):
+                missing_lib=False, keep_dead=False, delta=None):
         token = f"{tree.name}-{number}"
         (tree / "data").write_text(token, encoding="ascii")
         code = "\n".join(f"pub fn f{i}() -> u32 {{ {i + number} }}" for i in range(count))
@@ -413,7 +413,13 @@ fn reads_own_inputs() {
         if "1 passed" not in done.stdout:
             raise RuntimeError(done.stdout)
         if mode == "checkpoint":
-            return measurement(result.stderr, "checkpoint_step")["checkpoint_step"]
+            step = measurement(result.stderr, "checkpoint_step")["checkpoint_step"]
+            if delta is not None:
+                from scaling import check_deltas, delta_counters
+                sample = delta_counters(result.stderr)
+                check_deltas([sample], [step], env["SKYFORGE_GRAPH_DELTA"])
+                delta.append(sample)
+            return step
         return graph_counters(result.stderr)
 
     def require(row, verified):
@@ -580,6 +586,63 @@ fn main() {
     env.pop("SKYFORGE_CHECKPOINT_INTERVAL")
     checkpoint(61, 0)
     print("Verified checkpoint refresh, immutable baselines, failed edits and busy or aliased counters")
+
+    def save(n, expected, mode="verify", *, session=None, claimed=True):
+        env["SKYFORGE_GRAPH_DELTA"] = mode
+        if session is not None:
+            env["SKYFORGE_CHECKPOINT_SESSION"] = f"{session:016x}"
+        samples = []
+        step = compile(first, n, "checkpoint", delta=samples)
+        row, = samples
+        if (step != expected or (not step and row["delta_claimed"] != claimed)
+                or list(folder.glob("*/skyforge-reference.bin"))):
+            raise RuntimeError(f"unexpected checkpoint {n}: {step} / {row}")
+        return row
+
+    spare.unlink(missing_ok=True)
+    save(62, 0, session=1, claimed=False)
+    if not spare.is_file() or spare.stat().st_nlink != 1:
+        raise RuntimeError("no private graph retired")
+    previous, = completed()
+    state = contents()
+    save(63, 1)
+    save(64, 2)
+    if completed() != [previous] or contents() != state:
+        raise RuntimeError("deferred delta changed the prior session")
+    row = save(65, 0)
+    if not row["delta_views"] or not row["delta_matched_bytes"]:
+        raise RuntimeError(f"no graph matches on a small edit: {row}")
+    spare.unlink()
+    spare.write_bytes(bytes(300_000))
+    if not save(66, 0, session=2)["delta_fallback"]:
+        raise RuntimeError("dense changes escaped the bounded delta buffer")
+    spare.unlink()
+    spare.write_bytes(b"short")
+    if not save(67, 0, session=3)["delta_fallback"]:
+        raise RuntimeError("short scratch avoided growth fallback")
+    with spare.open("ab") as output:
+        output.write(bytes(600_000))
+    save(68, 0, session=4)
+    save(69, 0, mode="stream", session=5)
+    with spare.open("rb") as handle:
+        before = handle.read()
+        save(70, 0, session=6, claimed=False)
+        if spare.read_bytes() != before:
+            raise RuntimeError("a busy scratch file changed")
+    spare.unlink()
+    os.link(original, spare)
+    save(71, 0, session=7, claimed=False)
+    if original.read_bytes() != b"never mutate another link":
+        raise RuntimeError("aliased delta target changed")
+    spare.unlink()
+    # The first save consumes one additional admission for session 10.
+    # Subsequent full checkpoints resume the unshortened period.
+    env["SKYFORGE_CHECKPOINT_SPREAD"] = "1"
+    save(72, 0, session=10, claimed=False)
+    for n, step in enumerate((2, 0, 1, 2, 0), 73):
+        save(n, step)
+    compile(first, 78, "stock")
+    print("Verified bounded graph windows, fallbacks, byte equality, deferral and staggered saves")
 
 
 @contextmanager
