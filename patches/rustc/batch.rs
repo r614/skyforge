@@ -19,7 +19,7 @@ use rustc_codegen_ssa::{
 };
 use rustc_data_structures::profiling::SelfProfilerRef;
 use rustc_errors::DiagCtxtHandle;
-use rustc_interface::stage;
+use rustc_interface::{phases, stage};
 use rustc_middle::{
     dep_graph::{WorkProduct, WorkProductId, WorkProductMap},
     ty::TyCtxt,
@@ -99,10 +99,12 @@ impl Plan {
     // Reserve disjoint chunks without locking or creating any new threads.
     // Only the first IO error is needed to fail the entire compilation.
     fn run(&self) {
+        let timer = phases::task();
+        let mut completed = 0;
         loop {
             let start = self.next.fetch_add(CHUNK, Ordering::Relaxed);
             if start >= self.jobs.len() || self.error.get().is_some() {
-                return;
+                break;
             }
             let slice = &self.jobs[start..self.jobs.len().min(start + CHUNK)];
             for (offset, wp) in slice.iter().enumerate() {
@@ -112,7 +114,9 @@ impl Plan {
                 }
             }
             self.done.fetch_add(slice.len(), Ordering::Relaxed);
+            completed += slice.len();
         }
+        phases::finish(timer, "materialize", completed);
     }
 }
 
@@ -372,7 +376,9 @@ impl WriteBackendMethods for Batch {
                 },
             })
             .collect();
+        let timer = phases::task();
         let (todo, mut copies) = Llvm::run_thin_lto(c, prof, dcx, symbols, libs, inputs);
+        phases::finish(timer, "select", todo.len() + copies.len());
         // Observe the real LLVM decision before any changes to scheduling.
         // The files leave the working directory only if rustc publishes it.
         if feedback() {
@@ -499,7 +505,9 @@ impl WriteBackendMethods for Batch {
             shared: original.shared.clone(),
             idx: original.idx,
         };
+        let timer = phases::task();
         let done = Llvm::optimize_and_codegen_thin(c, p, e, f, module);
+        phases::finish(timer, "optimize", 1);
         if let Some(plan) = &thin.shared.data {
             plan.run();
         }

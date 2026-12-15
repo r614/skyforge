@@ -486,6 +486,11 @@ def worker(cfg):
                 if "SKYFORGE_PHASE_PROFILE" in cfg["options"] and case != "unchanged":
                     import phase_costs
                     usage["compiler_phases"] = [phase_costs.parse(out) for out in outputs]
+                    if "object_batches" in usage:
+                        tasks = [phase_costs.parse_tasks(out) for out in outputs]
+                        if any(tasks):
+                            usage["backend_tasks"] = tasks
+                            phase_costs.check_tasks(usage)
                 if "SKYFORGE_METADATA_VIEW" in cfg["options"] and case != "unchanged":
                     usage["metadata_views"] = [measurement(out, *VIEW_FIELDS) for out in outputs]
                     check_views(usage["metadata_views"], len(trees), cfg["options"]["SKYFORGE_METADATA_VIEW"])
@@ -950,6 +955,10 @@ def summaries(path):
         if profiled:
             import phase_costs
             phase_costs.check(row["compiler_phases"], count)
+        if "backend_tasks" in row:
+            if not profiled or "object_batches" not in row:
+                raise ValueError(f"unexpected backend task data in {path}: {key}")
+            phase_costs.check_tasks(row)
         view_mode = info.get("session_options", {}).get("SKYFORGE_METADATA_VIEW")
         views = edited and row["mode"] == "session" and view_mode is not None
         if views != ("metadata_views" in row):

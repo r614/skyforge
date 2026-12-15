@@ -33,6 +33,58 @@ fn micros(t: FILETIME) -> u64 {
     (u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime)) / 10
 }
 
+pub struct Task {
+    us: u128,
+    thread: u32,
+    user: u64,
+    kernel: u64,
+}
+
+/// Sample each worker on its own thread, once per group of native copies.
+#[allow(unsafe_code)]
+pub fn task() -> Option<Task> {
+    if !ACTIVE.load(Ordering::Relaxed) {
+        return None;
+    }
+    let us = CLOCK.get()?.elapsed().as_micros();
+    let [mut created, mut exited, mut kernel, mut user] = [FILETIME::default(); 4];
+    // SAFETY: the pseudo-handle refers to this thread and the four
+    // initialized outputs are valid and disjoint for the call.
+    let thread = unsafe {
+        GetThreadTimes(
+            GetCurrentThread(),
+            &mut created,
+            &mut exited,
+            &mut kernel,
+            &mut user,
+        )
+        .ok()?;
+        GetCurrentThreadId()
+    };
+    Some(Task {
+        us,
+        thread,
+        user: micros(user),
+        kernel: micros(kernel),
+    })
+}
+
+pub fn finish(start: Option<Task>, kind: &str, units: usize) {
+    let Some(a) = start else { return };
+    let Some(b) = task() else { return };
+    if units == 0 || a.thread != b.thread {
+        return;
+    }
+    eprintln!(
+        "skyforge: task {kind} thread={} units={units} start={} end={} user={} kernel={}",
+        a.thread,
+        a.us,
+        b.us,
+        b.user - a.user,
+        b.kernel - a.kernel
+    );
+}
+
 /// Report cumulative counters. Process time includes concurrent LLVM
 /// threads, while the calling thread can be waiting for the backend.
 #[allow(unsafe_code)]

@@ -12,6 +12,10 @@ FIELDS = ("us", "user", "kernel", "thread", "core", "local_user", "local_kernel"
           "private", "resident", "faults")
 PREFIX = "skyforge: phase "
 COUNTERS = re.compile(" ".join(f"{name}=([0-9]+)" for name in FIELDS))
+TASK_FIELDS = ("thread", "units", "start", "end", "user", "kernel")
+TASK_PREFIX = "skyforge: task "
+TASK_COUNTERS = re.compile(" ".join(f"{name}=([0-9]+)" for name in TASK_FIELDS))
+TASKS = ("select", "optimize", "materialize")
 
 
 def parse(output):
@@ -48,6 +52,61 @@ def check(profiles, count):
             previous = row
 
 
+def parse_tasks(output):
+    tasks = []
+    for line in output.splitlines():
+        if line.startswith(TASK_PREFIX):
+            kind, _, values = line[len(TASK_PREFIX):].partition(" ")
+            match = TASK_COUNTERS.fullmatch(values)
+            if kind not in TASKS or not match:
+                raise ValueError(f"invalid backend task {kind}")
+            tasks.append(dict(zip(TASK_FIELDS, map(int, match.groups())), kind=kind))
+    return tasks
+
+
+def check_tasks(wave):
+    groups = wave["backend_tasks"]
+    profiles = wave["compiler_phases"]
+    batches = wave["object_batches"]
+    if any(len(x) != len(profiles) for x in (groups, batches)):
+        raise ValueError("missing backend profiles")
+    for tasks, marks, batch in zip(groups, profiles, batches):
+        last = {}
+        units = dict.fromkeys(TASKS, 0)
+        for t in tasks:
+            if (set(t) != set(TASK_FIELDS) | {"kind"} or t["kind"] not in TASKS
+                    or any(type(t[k]) is not int or t[k] < 0 for k in TASK_FIELDS)
+                    or not t["units"] or t["end"] < t["start"]
+                    or t["start"] < last.get(t["thread"], marks["parsed"]["us"])
+                    or t["end"] > marks["joined"]["us"]):
+                raise ValueError("invalid backend task interval")
+            last[t["thread"]] = t["end"]
+            units[t["kind"]] += t["units"]
+        if batch and (units["materialize"] != batch["batched_cgus"]
+                      or units["select"] != units["materialize"] + units["optimize"]):
+            raise ValueError("inconsistent ThinLTO task counts")
+
+
+def backend(rows):
+    """Task CPU is for calling threads. Wall spans may overlap across workers."""
+    if not all(r.get("backend_tasks") and all(r.get("object_batches", [])) for r in rows):
+        raise ValueError("expected --phase-profile with active object batching on every edit")
+    for kind in TASKS:
+        cpu, kernel, spans, counts = [], [], [], []
+        for r in rows:
+            total = system = 0
+            for group in r["backend_tasks"]:
+                tasks = [t for t in group if t["kind"] == kind]
+                total += sum(t["user"] + t["kernel"] for t in tasks)
+                system += sum(t["kernel"] for t in tasks)
+                counts.append(sum(t["units"] for t in tasks))
+                spans.append(max(t["end"] for t in tasks) - min(t["start"] for t in tasks) if tasks else 0)
+            cpu.append(total)
+            kernel.append(system)
+        yield dict(kind=kind, units=median(counts), compiler_span_s=median(spans)/1e6,
+                   caller_s=median(cpu)/1e6, kernel_s=median(kernel)/1e6)
+
+
 def intervals(rows):
     """Each snapshot is local to one compiler. Only CPU is additive across processes."""
     for left, right in zip(MARKS, MARKS[1:]):
@@ -68,19 +127,21 @@ def intervals(rows):
                    end_private_mib=median(private), faults=median(faults))
 
 
-def report(path):
+def report(path, *, tasks=False):
     import scaling
     list(scaling.summaries(path))
     info, *rows = map(json.loads, path.read_text("utf-8-sig").splitlines())
     edits = [r for r in rows if r["mode"] == "session" and r["scenario"] == "edit"]
     if not edits or not all("compiler_phases" in r for r in edits):
         raise ValueError("expected a run with --phase-profile")
-    for result in intervals(edits):
+    for result in (backend(edits) if tasks else intervals(edits)):
         yield dict(worktrees=info["agents"], waves=len(edits), **result)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("path", type=Path)
-    for item in report(parser.parse_args().path):
+    parser.add_argument("--backend", action="store_true", help="attribute ThinLTO selection, optimization and copies")
+    args = parser.parse_args()
+    for item in report(args.path, tasks=args.backend):
         print(json.dumps(item))

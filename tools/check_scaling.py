@@ -468,6 +468,26 @@ with subprocess.Popen([sys.executable, "-c", "data=bytearray(8388608);print(1,fl
         with self.assertRaises(ValueError):
             phase_costs.check([p], 2)
 
+    def test_thinlto_tasks(self):
+        import phase_costs as ph
+        tasks = ph.parse_tasks(
+            "skyforge: task select thread=7 units=8 start=0 end=1000 user=200 kernel=100\n"
+            "skyforge: task optimize thread=8 units=1 start=1000 end=3000 user=1000 kernel=0\n"
+            "skyforge: task materialize thread=7 units=4 start=1000 end=2000 user=300 kernel=200\n"
+            "skyforge: task materialize thread=8 units=3 start=3000 end=5000 user=300 kernel=400\n")
+        marks = dict(parsed=dict(us=0), joined=dict(us=5000))
+        row = dict(compiler_phases=[marks, marks], backend_tasks=[tasks, tasks],
+                   object_batches=[dict(batched_cgus=7)] * 2)
+        ph.check_tasks(row)
+        self.assertEqual(list(ph.backend([row]))[-1],
+                         dict(kind="materialize", units=7, compiler_span_s=0.004, caller_s=0.0024, kernel_s=0.0012))
+        for bad in ([], tasks[:-1], [*tasks, tasks[0]], [*tasks[:-1], dict(tasks[-1], start=2000)],
+                    [dict(tasks[0], units=10), *tasks[1:]], [*tasks[:-1], dict(tasks[-1], end=5001)]):
+            with self.assertRaises(ValueError):
+                ph.check_tasks(dict(row, backend_tasks=[tasks, bad]))
+        with self.assertRaises(ValueError):
+            ph.parse_tasks("skyforge: task optimize unknown")
+
     def test_process_windows(self):
         row = dict(process_spans_us=[
             ("link", 800000, 900000, 50000), ("rustc/probe", 1, 20, 0),
