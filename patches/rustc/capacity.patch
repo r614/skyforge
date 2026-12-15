@@ -1,0 +1,40 @@
+--- a/rustc_resolve/src/lib.rs
++++ b/rustc_resolve/src/lib.rs
+@@ -82,6 +82,7 @@
+ use crate::ref_mut::{CmCell, CmRef, CmRefCell};
+ 
+ mod build_reduced_graph;
++mod capacity;
+ mod check_unused;
+ mod def_collector;
+ mod diagnostics;
+@@ -1382,6 +1383,7 @@
+ 
+     /// Resolutions for nodes that have a single resolution.
+     partial_res_map: NodeMap<PartialRes> = Default::default(),
++    skyforge_hint: Option<capacity::Hint> = None,
+     /// An import will be inserted into this map if it has been used.
+     import_use_map: FxHashMap<Import<'ra>, Used> = default::fx_hash_map(),
+ 
+@@ -1970,6 +1972,9 @@
+     }
+ 
+     pub fn into_outputs(self) -> ResolverOutputs<'tcx> {
++        if let Some(hint) = &self.skyforge_hint {
++            hint.report(&self);
++        }
+         let proc_macros = self.proc_macros;
+         let expn_that_defined = self.expn_that_defined;
+         let extern_crate_map = self.extern_crate_map;
+--- a/rustc_resolve/src/def_collector.rs
++++ b/rustc_resolve/src/def_collector.rs
+@@ -28,6 +28,9 @@
+     debug!("new fragment to visit with invocation_parent: {invocation_parent:?}");
+     debug_assert_eq!(resolver.current_owner.id, DUMMY_NODE_ID);
+     with_owner(resolver, invocation_parent.owner, |r| {
++        if parent_scope.expansion == crate::LocalExpnId::ROOT {
++            crate::capacity::hint(r);
++        }
+         let mut visitor = DefCollector { r, invocation_parent, parent_scope };
+         fragment.visit_with(&mut visitor);
+         visitor.parent_scope.macro_rules

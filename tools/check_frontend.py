@@ -176,6 +176,64 @@ fn check() {
     print("Verified duplicate crate aliases, versioned dependencies, foreign spans and diagnostics")
 
 
+def test_capacity(root):
+    from scaling import TABLE_FIELDS, check_tables, measurement
+
+    work = root / "capacity"
+    work.mkdir()
+    env = benchmark.environment(STABLE)
+    src = work / "case.rs"
+    # Exercise a root fragment large enough to trigger real reservations,
+    # closures, patterns, path resolution and nested macro expansion.
+    body = """
+#![allow(dead_code)]
+mod nested { pub fn value() -> usize { 7 } }
+macro_rules! read { () => { nested::value() }; }
+"""
+    body += "".join(f"""
+fn f{i}(input: Option<usize>) -> usize {{
+    let offset = input.map(|x| x + {i});
+    match offset {{ Some(n) => n + nested::value(), None => read!() }}
+}}
+""" for i in range(700))
+    test = """
+#[test]
+fn check() {
+    assert_eq!(f0(None), 7);
+    assert_eq!(f699(Some(ARG)), std::env::var("EXPECTED").unwrap().parse::<usize>().unwrap());
+}
+"""
+    flags = ["-Cdebuginfo=0"]
+    for n, mode in enumerate(("stock", "measure", "partial", "all", "large", "control", "stock")):
+        src.write_text(body + test.replace("ARG", str(n)), encoding="utf-8")
+        result = _compile(work, env, "capacity", mode, flags)
+        if result.returncode:
+            raise RuntimeError(f"capacity {mode}: {result.stderr[-1600:]}")
+        sample = measurement(result.stderr, *TABLE_FIELDS["capacity"])
+        if mode in ("stock", "control"):
+            if sample is not None:
+                raise RuntimeError("unexpected allocation experiment")
+        else:
+            check_tables("capacity", [sample], 1, mode)
+            if (sample["partial_entries"] < 700 or (mode != "measure" and not sample["partial_hint"])
+                    or (mode in ("all", "large") and not sample["owner_hint"])):
+                raise RuntimeError(f"missing active resolver table: {sample}")
+        output = subprocess.check_output([work / "case.exe", "--exact", "check"], cwd=work,
+                                         env=dict(env, EXPECTED=str(n + 706)), text=True)
+        if "1 passed" not in output:
+            raise RuntimeError(output)
+    src.write_text(body + test.replace("ARG", "unresolved"), encoding="utf-8")
+    for mode in ("stock", "partial", "all", "large"):
+        result = _compile(work, env, "capacity", mode, flags)
+        records = (json.loads(s) for s in result.stderr.splitlines() if s.startswith("{"))
+        errors = [d["rendered"] for d in records if d.get("level") == "error"]
+        if mode == "stock":
+            reference = errors
+        if result.returncode != 1 or errors != reference or not any("E0425" in e for e in errors):
+            raise RuntimeError(f"capacity diagnostic mismatch, {mode}: {errors}")
+    print("Verified pre-sized resolver tables, edits, compiler interchange and missing-name diagnostics")
+
+
 def test_combined(root, *, lazy=False):
     """Exercise the two-input attribute bridge and recovery with all frontend patches on."""
     work = root / "combined"

@@ -1006,6 +1006,59 @@ python @bench @ten --first-edit 8855 --parser lazy
 python @bench @ten --first-edit 8862 --parser cursor
 ```
 
+#### Reserving space for name resolution
+
+An isolated `--frontend` build can pre-size four empty lookup tables as
+rustc begins collecting definitions for the crate root. It uses the
+number of syntax identifiers already assigned. It never traverses the
+source to estimate a count, replaces a nonempty table, skips a resolution
+or changes how many entries are inserted. The default makes no reservation.
+
+On Cargo, 303,619 identifiers had been assigned by this point. The count
+reached 808,489 after expansion. The [small pilot](results/windows/tuning/reserve256-measure1.jsonl)
+tested an initial estimate of one partial resolution per four identifiers,
+[first on its own](results/windows/tuning/reserve256-partial1.jsonl) and
+[then with smaller tables](results/windows/tuning/reserve256-all1.jsonl).
+Neither reduced total page faults in two one-checkout edits. The larger
+trial requested 262,144 partial resolutions, 16,384 owners, 32,768
+pattern spans and 4,096 blocks, with a cap on each estimate. Each of
+the 240 measured compilers finished with exactly 415,835, 15,874,
+31,876 and 4,203 entries respectively. Map capacity can exceed a hint.
+
+In two blocks per variant, ten checkouts ran six edits each. The table
+pools twelve waves per row. Fault counts are Windows Job or summed
+compiler process observations, including soft faults. CPU and total
+wall time are sums over the edited waves. All other figures are medians.
+
+| Allocation | Faults through expansion | Whole Job faults | Wave s | Peak private resident GiB | Total wall s | Job CPU s | Compiler CPU s |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| [Control](results/windows/tuning/reserve256-base10.jsonl) and [repeat](results/windows/tuning/reserve256-close10.jsonl) | 1,381,134 | 2,739,876 | 6.71 | 5.28 | 94.75 | 805.03 | 698.48 |
+| [Large hints](results/windows/tuning/reserve256-large10.jsonl) and [repeat](results/windows/tuning/reserve256-repeat10.jsonl) | 1,347,800 | 2,727,977 | 6.58 | 5.32 | 82.22 | 801.69 | 695.56 |
+
+The expansion interval starts after root parsing. Part of the drop
+moved to analysis, where faults rose from 585,789 to 598,130. The final
+control's third edit took 18.57 s. Its first five external linkers all
+finished at 18.01 s after about 11.62 s each, and its next five finished
+within 0.27 s of starting. This long pause accounts for much of the
+difference in wall totals. The small CPU change and higher observed peak
+do not justify enabling this experiment by default.
+
+Use the `$bench` arguments and isolated `--frontend` driver above.
+`tools/check_experiment.py --bitcode --frontend` also checks changing
+source, generated code, missing-name diagnostics and stock interchange.
+
+```powershell
+$pilot = '--count','1','--rounds','2','--batch-driver','--input-waits'
+python @bench @pilot --first-edit 8993 --capacity measure
+python @bench @pilot --first-edit 8996 --capacity partial
+python @bench @pilot --first-edit 8999 --capacity all
+$wide = '--count','10','--rounds','6','--batch-driver','--input-waits'
+python @bench @wide --first-edit 9003 --capacity measure
+python @bench @wide --first-edit 9010 --capacity large
+python @bench @wide --first-edit 9017 --capacity large
+python @bench @wide --first-edit 9024 --capacity measure
+```
+
 ### Opening a baseline in a different checkout
 
 The normal sharing wrapper creates a private history before invoking

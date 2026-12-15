@@ -95,6 +95,19 @@ class Scaling(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     scaling.check_tables(name, [row], 1, mode)
 
+    def test_resolver_reservations_are_bounded(self):
+        fields = scaling.TABLE_FIELDS["capacity"]
+        row = dict(zip(fields, (1 << 21, 1 << 22, 1 << 18, 401000, 8192, 9000,
+                                32768, 27200, 8192, 4125), strict=True))
+        scaling.check_tables("capacity", [row], 1, "all")
+        for change in (dict(partial_hint=1 << 19), dict(initial_nodes=10), dict(block_hint=True),
+                       dict(owner_hint=-1), dict(final_nodes=42), dict(pattern_hint=65536)):
+            with self.assertRaises(ValueError):
+                scaling.check_tables("capacity", [dict(row, **change)], 1, "all")
+        for mode in ("measure", "partial", "unknown"):
+            with self.assertRaises(ValueError):
+                scaling.check_tables("capacity", [row], 1, mode)
+
     def test_crate_hashes(self):
         from dependency_hashes import changed, decode
         base = "example-0123456789abcdef"

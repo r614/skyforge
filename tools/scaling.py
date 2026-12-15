@@ -187,7 +187,7 @@ def launcher(options):
                 "SKYFORGE_PHASE_PROFILE", "SKYFORGE_METADATA_VIEW", "SKYFORGE_PHASE_LIMIT",
                 "SKYFORGE_RELEASE_GRAPH", "SKYFORGE_COMPACT_RESOLVER", "SKYFORGE_TRAIT_CANDIDATES",
                 "SKYFORGE_OWNER_HASH", "SKYFORGE_EXPANSION", "SKYFORGE_PARSER",
-                "SKYFORGE_BRIDGE", "SKYFORGE_DECODED"}
+                "SKYFORGE_BRIDGE", "SKYFORGE_DECODED", "SKYFORGE_CAPACITY"}
     if switches.isdisjoint(options):
         return LAUNCHER
     from build_experiment import DEST
@@ -656,8 +656,11 @@ TABLE_FIELDS = {
     "bridge": ("bridge_runs", "bridge_spans", "bridge_span_reads", "bridge_streams",
                "bridge_stream_hits", "bridge_checked"),
     "decoded": ("decoded_roots", "decoded_tables", "decoded_filenames", "decoded_spans", "decoded_verified"),
+    "capacity": ("initial_nodes", "final_nodes", "partial_hint", "partial_entries", "owner_hint", "owner_entries",
+                 "pattern_hint", "pattern_entries", "block_hint", "block_entries"),
 }
-TABLE_MODES = {"bridge": ("spans", "streams", "both", "verify"), "decoded": ("roots", "spans", "both", "verify")}
+TABLE_MODES = {"bridge": ("spans", "streams", "both", "verify"), "decoded": ("roots", "spans", "both", "verify"),
+               "capacity": ("measure", "partial", "all", "large")}
 
 
 def check_tables(feature, samples, count, mode):
@@ -675,6 +678,16 @@ def check_tables(feature, samples, count, mode):
                     or (mode == "streams" and spans) or (mode == "spans" and streams)
                     or checked != (reads + hits if mode == "verify" else 0)):
                 raise ValueError("inconsistent macro bridge measurements")
+        elif feature == "capacity":
+            nodes = min(s["initial_nodes"], 1 << 20) if s["initial_nodes"] >= 16384 else 0
+            partial = nodes // 4 if mode != "measure" else 0
+            more = nodes if mode == "all" else 0
+            largest = min(nodes, 1 << 18)
+            hints = ((largest, largest // 16, largest // 8, largest // 64) if mode == "large"
+                     else (partial, more // 128, more // 32, more // 128))
+            if (s["final_nodes"] < s["initial_nodes"]
+                    or any(s[k] not in (0, limit) for k, limit in zip(fields[2::2], hints, strict=True))):
+                raise ValueError("inconsistent resolver allocation measurements")
         else:
             roots, tables, filenames, spans, checked = (s[k] for k in fields)
             if ((mode == "spans" and (roots or tables or filenames)) or (mode == "roots" and spans)
@@ -1641,6 +1654,8 @@ def main():
                          help="test compact proc macro span and token stream storage")
     measure.add_argument("--decoded", choices=TABLE_MODES["decoded"],
                          help="test avoiding repeated decoding of dependency metadata")
+    measure.add_argument("--capacity", choices=TABLE_MODES["capacity"],
+                         help="measure resolver table sizes and test bounded allocation hints")
     measure.add_argument("--phase-profile", action="store_true",
                          help="record isolated compiler memory, CPU and wall clocks at phase boundaries")
     measure.add_argument("--input-io", action="store_true",

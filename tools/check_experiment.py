@@ -2282,7 +2282,8 @@ if __name__ == "__main__":
         if args.parser or args.frontend or args.lazy_cursor:
             parser_test(Path(tmp), lazy=args.lazy_cursor)
         if args.frontend:
-            from check_frontend import test_bridge, test_combined, test_decoded
+            from check_frontend import test_bridge, test_capacity, test_combined, test_decoded
+            test_capacity(Path(tmp))
             test_bridge(Path(tmp))
             test_decoded(Path(tmp))
             test_combined(Path(tmp), lazy=args.lazy_cursor)

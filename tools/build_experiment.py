@@ -33,6 +33,7 @@ BITCODE_INPUTS = {
     "rustc_fs_util/src/lib.rs": "e16b3ad2da269b017f172688c6357deab3c34caa51e2c74369a9d6035fa85bea",
 }
 RESOLUTION_INPUTS = {
+    "def_collector.rs": "101d7dd083397adb544474475f7952f74a5005337755b6d34e50b8faa527eade",
     "late.rs": "8c1dc36415c6ccd6e52353fd264121e3bad8998f8e25df1a6eb5e57eaf9ab363",
     "lib.rs": "d1e39b5d5fe11d9c82b7b4f4e5dae3ff6da617c88d98f77fe4496e9b54e1df81",
     "ident.rs": "9f8e9e2fe6d172a25746b48c60a220d2d90a0f97c510edeaa4073c18985ef40e",
@@ -123,7 +124,8 @@ def patch(stage, env, *, owners=False, candidates=False, expansion=False, parser
         patches.append("lazy_cursor")
         shutil.copyfile(PATCHES / "lazy_cursor.rs", stage / "rustc_parse/src/parser/lazy_cursor.rs")
     if frontend:
-        patches.extend(["bridge", "decoded"])
+        patches.extend(["bridge", "decoded", "capacity"])
+        shutil.copyfile(PATCHES / "capacity.rs", stage / "rustc_resolve/src/capacity.rs")
         shutil.copyfile(PATCHES / "bridge.rs", stage / "rustc_proc_macro/src/bridge/skyforge.rs")
         shutil.copyfile(PATCHES / "decoded.rs", stage / "rustc_metadata/src/decoded.rs")
     if candidates:
@@ -209,7 +211,7 @@ def build(stage, *, bitcode=False, candidates=False, owners=False, expansion=Fal
         for name, expected in OWNER_INPUTS.items():
             if hashlib.sha256((compiler / name).read_text("utf-8").encode()).hexdigest() != expected:
                 raise RuntimeError(f"unexpected HIR fingerprint implementation in {name}")
-    if candidates:
+    if candidates or frontend:
         for name, expected in RESOLUTION_INPUTS.items():
             source = compiler / "rustc_resolve/src" / name
             if hashlib.sha256(source.read_text("utf-8").encode()).hexdigest() != expected:
