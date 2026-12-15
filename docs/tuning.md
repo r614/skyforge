@@ -259,7 +259,7 @@ to LINK. Never retimestamp an immutable hardlink to avoid such a copy.
 On the ten-way function edits, the two policies took 7.27 and 6.41 s
 per median wave respectively. Job CPU across six waves was nearly
 identical at 385.64 and 386.45 s. Including the opening build gives
-57.83 and 61.46 s. The median object spans were 91 and 56 ms.
+57.83 and 61.45 s. The median object spans were 91 and 56 ms.
 These comparisons include run-to-run variation.
 
 With the same operations counted for the module edit, limiting concurrency
@@ -2000,6 +2000,64 @@ first token. The compiler still inherits the jobserver.
 
 The main gain was memory. The five-way after series also included a 22.92 s
 wave. There is no convincing wall-time change from this comparison alone.
+
+### Validating the driver and preparing fresh units
+
+At ten worktrees I changed how Cargo reads the compiler binary to validate
+the saved graph and when it prepares diagnostics for fresh units. Each
+series used retained objects, the same input counters, six function edits
+and six unchanged waves. Times are seconds. Only the CPU and six-wave wall
+columns are totals over the edited waves. Memory is the median peak of the
+sum of private working sets in an edited wave.
+
+| Option | Opening | Median edit | Unchanged | Six edits | Job CPU | Cargo CPU | rustc CPU | LINK CPU | GiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [First control](results/windows/tuning/inputs256-retained10.jsonl) | 13.72 | 7.27 | 0.70 | 44.11 | 385.64 | 27.88 | 336.73 | 18.30 | 5.42 |
+| [Stream validation](results/windows/tuning/inputs256-stream10.jsonl) | 12.28 | 6.36 | 0.71 | 39.59 | 386.92 | 27.83 | 338.84 | 18.14 | 5.42 |
+| [Both](results/windows/tuning/inputs256-cargo10.jsonl) | 11.82 | 6.19 | 0.64 | 39.18 | 383.53 | 26.00 | 334.97 | 18.78 | 5.44 |
+| [Defer setup](results/windows/tuning/inputs256-fresh10.jsonl) | 11.81 | 6.26 | 0.64 | 38.91 | 379.73 | 25.33 | 332.42 | 18.66 | 5.41 |
+| [Repeat control](results/windows/tuning/inputs256-repeat10.jsonl) | 11.58 | 6.39 | 0.73 | 39.66 | 386.11 | 29.75 | 334.97 | 18.69 | 5.39 |
+
+The first control included edits of 8.21 and 8.87 seconds. The repeat had
+almost the same total CPU but finished 4.45 seconds sooner. The clearer
+signal is less Cargo CPU and lower unchanged latency with deferred setup.
+The smaller differences in edit medians are within the observed variation.
+Every series hashed 837.96 MiB of linker inputs and made zero private
+object copies during its six edits.
+
+### Restarting a session
+
+A separate three-worktree trial reused the checkpoint **schedule** only
+when rustc found the same finalized directory and period. Cargo still
+validated its inputs. The old linker's private journal was never adopted.
+Each of four trials per option opened three sessions, handled one edit
+and an unchanged build per tree and exited. The starting point on disk was warm.
+
+| Option | Four opening walls (s) | Median opening CPU (s) | Median edit (s) | Median edit CPU (s) | Median edit peak private resident GiB |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Restart | [5.63](results/windows/tuning/restart256-1.jsonl), [5.48](results/windows/tuning/restart256-2.jsonl), [5.54](results/windows/tuning/restart256-3.jsonl), [5.46](results/windows/tuning/restart256-4.jsonl) | 16.56 | 3.69 | 11.91 | 1.65 |
+| Resume | [5.53](results/windows/tuning/resume256-1.jsonl), [4.97](results/windows/tuning/resume256-2.jsonl), [5.04](results/windows/tuning/resume256-3.jsonl), [5.62](results/windows/tuning/resume256-4.jsonl) | 15.04 | 3.65 | 11.64 | 1.62 |
+
+Opening latency depended on where the next complete write fell. The
+medians were 5.51 and 5.29 seconds. This short run does not establish
+a durable improvement across repeated checkpoint cycles.
+
+Use the `$inputs` array from [the copy comparison](#direct-counts-on-the-cargo-fixture)
+and redirect each command's stdout separately.
+
+```powershell
+$retain = '--stage-objects','digest','--object-batch','retain'
+python @inputs @retain --count 10 --first-edit 8563 --stream-driver
+python @inputs @retain --count 10 --first-edit 8570 --stream-driver --fresh-units
+python @inputs @retain --count 10 --first-edit 8577 --fresh-units
+python @inputs @retain --count 10 --first-edit 8584
+foreach ($first in 8591,8593,8595,8597) {
+    python @inputs @retain --count 3 --rounds 1 --first-edit $first
+}
+foreach ($first in 8599,8601,8603,8605) {
+    python @inputs @retain --count 3 --rounds 1 --first-edit $first --resume-checkpoint
+}
+```
 
 ## Windows allocator
 
