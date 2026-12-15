@@ -1,0 +1,26 @@
+diff --git a/driver/src/main.rs b/driver/src/main.rs
+--- a/driver/src/main.rs
++++ b/driver/src/main.rs
+@@ -446,6 +446,22 @@
+     if link.is_some() {
+         args.remove(1);
+     }
++    if let Some(key) = args.get(1).and_then(|v| v.strip_prefix("--skyforge-seed=")) {
++        // Restoring a semantic checkpoint could populate the private
++        // directory before rustc gets to validate its destination.
++        if link.is_some() || env::var_os("SKYFORGE_SEMANTIC_DIR").is_some() {
++            eprintln!("skyforge: conflicting baseline sources");
++            return ExitCode::FAILURE;
++        }
++        if key.len() != 16
++            || !key.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
++        {
++            eprintln!("skyforge: invalid baseline key");
++            return ExitCode::FAILURE;
++        }
++        rustc_interface::stage::direct_seed(u64::from_str_radix(key, 16).unwrap());
++        args.remove(1);
++    }
+     compile(&args, link, native, false).0
+ }
+ 

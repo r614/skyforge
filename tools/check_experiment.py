@@ -171,6 +171,73 @@ def phase_test(root):
     print("Verified optional phase limits under a single link slot and recovery after a diagnostic")
 
 
+def graph_read_test(root):
+    """Compare the guarded graph mapping with the pinned compiler and exercise fallback."""
+    from scaling import GRAPH_READ_FIELDS, check_graph_reads
+    work = root / "graph-reads"
+    work.mkdir()
+    env = benchmark.environment(STABLE)
+    env.update(SKYFORGE_TRACE="1")
+    exe = DEST / "skyforge-rustc.exe"
+    args = ["read.rs", "--test", "--edition=2021", "-Cincremental=inc"]
+
+    def build(value, mode, opt="0"):
+        (work / "read.rs").write_text(
+            '#[test] fn value() { assert_eq!(std::env::var("EXPECTED").unwrap(), '
+            f'{value}.to_string()); }}', encoding="utf-8")
+        result = subprocess.run([exe, *args, f"-Copt-level={opt}"], cwd=work,
+                                env=dict(env, SKYFORGE_GRAPH_READ=mode), text=True, capture_output=True)
+        if result.returncode:
+            raise RuntimeError(result.stderr[-1800:])
+        data = measurement(result.stderr, *GRAPH_READ_FIELDS)
+        if mode != "off":
+            check_graph_reads([data], 1, mode)
+        elif data is not None:
+            raise RuntimeError("reported graph mapping without opting in")
+        subprocess.run([work / "read.exe"], cwd=work, env=dict(env, EXPECTED=str(value)),
+                       capture_output=True, check=True, timeout=30)
+        return data
+
+    def graph():
+        graph, = (work / "inc").glob("*/s-*/dep-graph.bin")
+        return graph
+
+    cold = build(3, "read")
+    if cold["graph_read_bytes"] or cold["graph_decoded"]:
+        raise RuntimeError("graph loaded on a cold build")
+    build(4, "off")
+    for n, mode in enumerate(("control", "verify", "read"), 5):
+        size = graph().stat().st_size
+        current = build(n, mode)
+        if (current["graph_read_bytes"] != size or not current["graph_decoded"]
+                or bool(current["graph_read_only"]) != (mode != "control")):
+            raise RuntimeError(f"unexpected graph mapping in {mode}: {current}")
+
+    # Deny the new read-only reservation while still permitting rustc's
+    # cleanup of its previous session. Never write during compilation.
+    import _winapi
+    handle = _winapi.CreateFile(str(graph()), 0xC0000000, 7, 0, 3, 0, 0)
+    try:
+        busy = build(8, "verify")
+    finally:
+        _winapi.CloseHandle(handle)
+    if not busy["graph_read_fallback"] or not busy["graph_decoded"]:
+        raise RuntimeError(f"graph writer failed to trigger ordinary mapping: {busy}")
+    if not build(9, "verify")["graph_read_verified"]:
+        raise RuntimeError("did not recover after a writer")
+    changed = build(10, "read", "1")
+    if changed["graph_decoded"]:
+        raise RuntimeError("accepted incompatible compiler settings")
+    with graph().open("r+b") as file:
+        file.write(b"corrupt")
+    invalid = build(11, "verify", "1")
+    if invalid["graph_decoded"] or invalid["graph_read_bytes"]:
+        raise RuntimeError("accepted incompatible graph header")
+    if not build(12, "verify", "1")["graph_decoded"]:
+        raise RuntimeError("invalid graph did not recover")
+    print("Verified read-only graph bytes, guard fallback and invalidation")
+
+
 def metadata_test(root):
     """Exercise rustc fallback, same-path edits and the lifetime of the file guard."""
     from scaling import metadata_counters, check_views
@@ -1954,6 +2021,9 @@ if __name__ == "__main__":
         claim_test(Path(tmp))
         cleanup_test(Path(tmp))
         metadata_test(Path(tmp))
+        graph_read_test(Path(tmp))
+        from check_seed import seed_test
+        seed_test(Path(tmp))
         phase_test(Path(tmp))
         check(Path(tmp))
         object_test(Path(tmp), bitcode=args.bitcode)

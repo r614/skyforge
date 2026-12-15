@@ -524,6 +524,9 @@ def worker(cfg):
                 if "SKYFORGE_METADATA_VIEW" in cfg["options"] and case != "unchanged":
                     usage["metadata_views"] = [metadata_counters(out) for out in outputs]
                     check_views(usage["metadata_views"], len(trees), cfg["options"]["SKYFORGE_METADATA_VIEW"])
+                if "SKYFORGE_GRAPH_READ" in cfg["options"] and case != "unchanged":
+                    usage["graph_reads"] = [measurement(out, *GRAPH_READ_FIELDS) for out in outputs]
+                    check_graph_reads(usage["graph_reads"], len(trees), cfg["options"]["SKYFORGE_GRAPH_READ"])
                 if "SKYFORGE_RELEASE_GRAPH" in cfg["options"] and case != "unchanged":
                     usage["early_graphs"] = sum(measurement(out, "early_graph") == {"early_graph": 1}
                                                 for out in outputs)
@@ -574,8 +577,28 @@ def measurement(output, *fields):
 VIEW_FIELDS = ("mapped_rlibs", "verified_rlibs", "fallback_rlibs", "archive_bytes", "section_bytes")
 REUSE_FIELDS = ("view_hits", "view_misses", "view_hit_bytes")
 METADATA_MODES = ("read", "verify", "reuse", "check-reuse")
+GRAPH_READ_FIELDS = ("graph_read_bytes", "graph_read_only", "graph_read_verified", "graph_read_fallback",
+                     "graph_decoded", "graph_decode_us", "graph_before_private", "graph_mapped_private")
+GRAPH_READ_MODES = ("control", "read", "verify")
 LIMIT_FIELDS = ("limited_phase", "phase_wait_us", "phase_hold_us")
 PHASE_LIMITS = {"expansion": 1, "analysis": 2, "backend": 3}
+
+
+def check_graph_reads(samples, count, mode):
+    if mode not in GRAPH_READ_MODES or not isinstance(samples, list) or len(samples) != count:
+        raise ValueError("missing graph read measurements")
+    for sample in samples:
+        if (not isinstance(sample, dict) or sample.keys() != set(GRAPH_READ_FIELDS)
+                or any(type(v) is not int or v < 0 for v in sample.values())):
+            raise ValueError("missing graph read measurements, update the experimental driver")
+        size, direct, checked, fallback, decoded, micros, before, mapped = (
+            sample[k] for k in GRAPH_READ_FIELDS)
+        if (direct + fallback > 1 or decoded > 1 or checked != int(mode == "verify" and direct)
+                or mode == "control" and (direct or fallback)
+                or mode != "control" and size and not (direct or fallback)
+                or not size and (direct or decoded or mapped)
+                or micros and not decoded):
+            raise ValueError("inconsistent graph read measurements")
 
 
 def check_limits(observations, durations, phase):
@@ -823,6 +846,8 @@ def run(args):
         options["SKYFORGE_OWNER_HASH"] = args.owner_hash
     if args.metadata_view:
         options["SKYFORGE_METADATA_VIEW"] = args.metadata_view
+    if getattr(args, "graph_read", None):
+        options["SKYFORGE_GRAPH_READ"] = args.graph_read
     if args.phase_limit:
         options["SKYFORGE_PHASE_LIMIT"] = args.phase_limit
     if options and "session" not in args.modes:
@@ -1221,6 +1246,12 @@ def summaries(path):
             raise ValueError(f"unexpected metadata view data in {path}: {key}")
         if views:
             check_views(row["metadata_views"], count, view_mode)
+        graph_mode = info.get("session_options", {}).get("SKYFORGE_GRAPH_READ")
+        reads = edited and row["mode"] == "session" and graph_mode is not None
+        if reads != ("graph_reads" in row):
+            raise ValueError(f"unexpected graph reading data in {path}: {key}")
+        if reads:
+            check_graph_reads(row["graph_reads"], count, graph_mode)
         limit = info.get("session_options", {}).get("SKYFORGE_PHASE_LIMIT")
         limited = edited and row["mode"] == "session" and limit is not None
         if limited != ("phase_limits" in row):
@@ -1392,6 +1423,8 @@ def main():
                          help="drop the incremental dependency graph when leaving the compiler context")
     measure.add_argument("--compact-resolver", action="store_true",
                          help="keep name resolution data only in AST slots that own syntax")
+    measure.add_argument("--graph-read", choices=GRAPH_READ_MODES,
+                         help="profile stock or guarded read-only dependency graph mapping")
     measure.add_argument("--metadata-view", choices=METADATA_MODES,
                          help="map guarded NTFS rlibs read-only, optionally comparing every slice with rustc")
     measure.add_argument("--phase-limit", choices=PHASE_LIMITS,

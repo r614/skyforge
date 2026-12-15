@@ -45,12 +45,25 @@ OWNER_INPUTS = {
     "rustc_data_structures/src/stable_hash.rs": "2f3dcaed121b363cfe0102b35aaf52a7579c2ed0408a4921f5c466a2f94676a1",
     "rustc_middle/src/ty/context.rs": "7b484894e3e22aedd8a9152ec10eec544ff37be9a242c346cd37473c2edc2381",
 }
+GRAPH_INPUTS = {
+    **BITCODE_INPUTS,
+    "rustc_incremental/src/lib.rs": "55f5fd90cbf3d24edc795584bd406d3d16a09ffe5887240d0aec35e2cfb2f6c9",
+    "rustc_incremental/src/persist/save.rs": "95a5588156719d1dc53057387d9709fdbb9aa64fc19cec21f832b0b7ac07cc69",
+    "rustc_incremental/src/persist/work_product.rs": "9d180f2bbaaa3e1b990ad6818db7f85c5e5694c6f64bd534e2cc1a3ddf449604",
+    "rustc_data_structures/src/flock.rs": "adec3c882aa1ffb8aab1b67497b5c3355321e864b597a52ada92ffe8781d0d09",
+    "rustc_incremental/src/persist/mod.rs": "da14d53d197b984b5ca30e8ab241157d8e2019d3a09d43ed666798d61709def8",
+    "rustc_incremental/src/persist/file_format.rs": "8a1b82607d27b73f42880daad329cc30fea409dff241716e028b7e68cff4c60a",
+    "rustc_incremental/src/persist/load.rs": "278fc1ce4fa12808fae43c26c27d3716e9878569d035a44bfbcfd269de576f7d",
+    "rustc_incremental/src/persist/fs.rs": "1dc74c91eb99c0fc45c286dface74273d9bf55dbd55e0418b9f88cf68bc36773",
+    "rustc_middle/src/dep_graph/serialized.rs": "db3a06862e8930f1e34734cf7dfff3436cb0884f7ebd3c9f025fde1601ac1b1b",
+    "rustc_data_structures/src/memmap.rs": "4fd879fa3478d72256df6bcec9466716c33d3baf31d28b551b873fef267656cf",
+}
 CRATES = ("rustc_incremental", "rustc_monomorphize", "rustc_ast_lowering", "rustc_interface", "rustc_driver_impl")
 PATCHES = ROOT / "patches/rustc"
 DEST = ROOT / "target/experiment/release"
 
 
-def patch(stage, env, *, owners=False):
+def patch(stage, env, *, owners=False, candidates=False):
     shutil.copytree(ROOT / "driver/src", stage / "driver/src")
     (stage / "src").mkdir()
     shutil.copyfile(ROOT / "src/protocol.rs", stage / "src/protocol.rs")
@@ -61,8 +74,12 @@ def patch(stage, env, *, owners=False):
         if b"\r\n" in raw:
             path.write_bytes(raw.replace(b"\r\n", b"\n"))
     isolated = dict(env, GIT_CEILING_DIRECTORIES=str(stage.parent))
-    patches = ["compiler", "partition", "driver", "phases", "views", "gate", "kept", "release", "resolver"]
-    if (stage / "rustc_resolve").is_dir():
+    patches = ["compiler", "partition", "driver", "phases", "views", "gate", "kept", "release", "resolver",
+               "reading", "seed", "seed_driver"]
+    for name in ("graph.rs", "spare.rs", "seed.rs"):
+        (stage / "rustc_incremental/src" / name).write_bytes((PATCHES / name).read_bytes().replace(b"\r\n", b"\n"))
+    shutil.copyfile(PATCHES / "reading.rs", stage / "rustc_incremental/src/persist/reading.rs")
+    if candidates:
         patches.append("candidates")
     if owners:
         patches.append("owner")
@@ -71,8 +88,6 @@ def patch(stage, env, *, owners=False):
         data = (PATCHES / f"{name}.patch").read_bytes().replace(b"\r\n", b"\n")
         subprocess.run(["git", "-c", "core.autocrlf=false", "apply", "--no-index", "-"],
                        input=data, check=True, cwd=stage, env=isolated)
-    for name in ("graph.rs", "spare.rs"):
-        shutil.copyfile(PATCHES / name, stage / "rustc_incremental/src" / name)
     for name in ("isolation.rs", "groups.rs", "layout.rs"):
         shutil.copyfile(PATCHES / name, stage / "rustc_monomorphize/src" / name)
     for name in ("stage.rs", "cleanup.rs", "journal.rs", "receipt.rs", "phases.rs", "kept.rs"):
@@ -117,15 +132,15 @@ def build(stage, *, bitcode=False, candidates=False, owners=False):
     metadata = compiler / "rustc_codegen_ssa/src/back/metadata.rs"
     if hashlib.sha256(metadata.read_text("utf-8").encode()).hexdigest() != METADATA_LOADER:
         raise RuntimeError("unknown rlib metadata extraction")
+    for name, expected in GRAPH_INPUTS.items():
+        if hashlib.sha256((compiler / name).read_text("utf-8").encode()).hexdigest() != expected:
+            raise RuntimeError(f"unexpected dependency graph reader in {name}")
     for name, expected in LINK_INPUTS.items():
         source = compiler / "rustc_codegen_ssa/src" / name
         if hashlib.sha256(source.read_text("utf-8").encode()).hexdigest() != expected:
             raise RuntimeError(f"unknown linker object ordering in {name}")
     if bitcode:
         check_target(stage, BIN / "skyforge-cargo.exe", env)
-        for name, expected in BITCODE_INPUTS.items():
-            if hashlib.sha256((compiler / name).read_text("utf-8").encode()).hexdigest() != expected:
-                raise RuntimeError(f"unexpected pre-LTO implementation in {name}")
     crates = list(CRATES)
     if owners:
         for name, expected in OWNER_INPUTS.items():
@@ -139,7 +154,7 @@ def build(stage, *, bitcode=False, candidates=False, owners=False):
         crates.insert(crates.index("rustc_interface"), "rustc_resolve")
     for name in crates:
         shutil.copytree(compiler / name, stage / name)
-    patch(stage, env, owners=owners)
+    patch(stage, env, owners=owners, candidates=candidates)
     cfg = dict(env, CFG_RELEASE=STABLE, CFG_VERSION=version.splitlines()[0].removeprefix("rustc "),
                CFG_VER_DATE=fields["commit-date"], CFG_VER_HASH=REV, CFG_RELEASE_CHANNEL="stable",
                RUSTC_INSTALL_BINDIR="bin", CFG_DEFAULT_CODEGEN_BACKEND="llvm",
@@ -170,7 +185,7 @@ def build(stage, *, bitcode=False, candidates=False, owners=False):
         deps = [name.replace("-", "_") for name in manifest["dependencies"]]
         if crate == "rustc_driver_impl":
             deps.extend(["windows", "ctrlc"])
-        if crate == "rustc_interface":
+        if crate in ("rustc_interface", "rustc_incremental"):
             deps.append("windows")
         args = []
         for dep in deps:
@@ -208,6 +223,7 @@ def build(stage, *, bitcode=False, candidates=False, owners=False):
     shutil.copytree(runtime, DEST / runtime.name, dirs_exist_ok=True)
     exe.replace(DEST / exe.name)
     launcher.replace(DEST / launcher.name)
+    (DEST / "skyforge-seed-v1").touch()
     print(DEST / exe.name)
 
 
@@ -220,4 +236,4 @@ if __name__ == "__main__":
     parser.add_argument("--owners", action="store_true", help="compile the HIR owner fingerprint experiment")
     options = parser.parse_args()
     with tempfile.TemporaryDirectory(dir=ROOT / "target", prefix="compiler-") as temp:
-        build(Path(temp), bitcode=options.bitcode, candidates=options.candidates, owners=options.owners)
+        build(Path(temp), **vars(options))

@@ -113,6 +113,28 @@ class Scaling(unittest.TestCase):
                     (tree / rotating.SPAN).write_bytes(b"another edit")
             self.assertEqual(state(), {**contents, rotating.SPAN: b"another edit"})
 
+    def test_graph_reads(self):
+        empty = dict.fromkeys(scaling.GRAPH_READ_FIELDS, 0)
+        decoded = dict(empty, graph_read_bytes=9001, graph_decoded=1, graph_decode_us=52,
+                       graph_before_private=8, graph_mapped_private=7)
+        direct = dict(decoded, graph_read_only=1)
+        verified = dict(direct, graph_read_verified=1)
+        retry = dict(decoded, graph_read_fallback=1)
+        scaling.check_graph_reads([decoded, empty], 2, "control")
+        scaling.check_graph_reads([direct, retry], 2, "read")
+        scaling.check_graph_reads([verified, retry], 2, "verify")
+        for sample, mode in ((direct, "verify"), (retry, "control"), (decoded, "read"),
+                             (verified, "read"), (direct, "control"), (None, "control"),
+                             (dict(direct, graph_read_fallback=1), "read"),
+                             (dict(empty, graph_decoded=1), "control"),
+                             (dict(empty, graph_read_only=False), "control"),
+                             (dict(empty, graph_decode_us=2), "control"),
+                             (dict(empty, extra=1), "control"), (empty, "bad")):
+            with self.assertRaises(ValueError):
+                scaling.check_graph_reads([sample], 1, mode)
+        with self.assertRaises(ValueError):
+            scaling.check_graph_reads([empty], 2, "read")
+
     def test_owner_counts(self):
         valid = dict(owners_hashed=7, spans_direct=12, spans_fallback=2, hashes_verified=7)
         scaling.check_owners([valid], 1, "verify")

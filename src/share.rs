@@ -297,6 +297,24 @@ fn has_seed(dir: &Path) -> bool {
     })
 }
 
+// The pilot opens its previous session in place. Don't send an existing
+// junction (even an apparently warm private tree) to either compiler path.
+// The driver subsequently pins the destination to close ordinary races.
+#[cfg(windows)]
+fn seed_path(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    path.is_absolute()
+        && path.ancestors().all(|dir| {
+            if dir.file_name().is_none() {
+                return dir.parent().is_none();
+            }
+            match dir.symlink_metadata() {
+                Ok(m) => m.is_dir() && m.file_attributes() & 0x400 == 0,
+                Err(e) => e.kind() == io::ErrorKind::NotFound,
+            }
+        })
+}
+
 impl Plan {
     pub fn prepare(compiler: &OsStr, args: &[OsString]) -> io::Result<Option<Self>> {
         // Only redirect existing Cargo-supplied incremental flags on local
@@ -374,6 +392,12 @@ impl Plan {
         let owner = fingerprint((&repo.root, &args[idx]));
         let dir = unit.join(format!("tree-{owner:016x}"));
         let baseline = unit.join(format!("base-{:016x}", fingerprint(&repo.roots)));
+        #[cfg(windows)]
+        if variable("SKYFORGE_DIRECT_SEED").as_deref() == Some(OsStr::new("1"))
+            && (!seed_path(&dir) || !seed_path(&baseline))
+        {
+            return Ok(None);
+        }
         let mut changed = args.to_vec();
         // Absolute --out-dir can invalidate every CGU even when rustc
         // accepts the dep graph. Keep the exact same output location.
@@ -410,15 +434,62 @@ impl Plan {
         }))
     }
 
+    // The isolated driver can use an existing baseline as rustc's old
+    // session, skipping the initial filesystem fork. The token names only
+    // a sibling of this private unit, never a user-supplied source path.
+    #[cfg(windows)]
+    fn direct_seed(&self, compiler: &OsStr) -> Option<OsString> {
+        if variable("SKYFORGE_DIRECT_SEED").as_deref() != Some(OsStr::new("1"))
+            || env::var_os("SKYFORGE_SEMANTIC_DIR").is_some()
+            || env::var_os("SKYFORGE_MSVC_INCREMENTAL").is_some()
+            || env::current_exe()
+                .ok()?
+                .with_file_name("skyforge-rustc.exe")
+                != Path::new(compiler)
+            || !Path::new(compiler)
+                .with_file_name("skyforge-seed-v1")
+                .is_file()
+            || !self.args.iter().any(|a| a == "--test")
+            || !self.args.iter().any(|a| a == "--emit=dep-info,link")
+            || self.args.iter().any(|a| {
+                let a = a.to_string_lossy();
+                let codegen = a.strip_prefix("-C").unwrap_or(&a);
+                a.starts_with("--target")
+                    || a.starts_with("-Z")
+                    || (a.starts_with("--emit") && a != "--emit=dep-info,link")
+                    || a == "-o"
+                    || codegen.starts_with("save-temps")
+                    || codegen.starts_with("linker")
+                    || codegen.starts_with("lto")
+            })
+        {
+            return None;
+        }
+        let key = self.baseline.file_name()?.to_str()?.strip_prefix("base-")?;
+        fs::create_dir(&self.dir).ok()?;
+        Some(format!("--skyforge-seed={key}").into())
+    }
+
+    #[cfg(not(windows))]
+    fn direct_seed(&self, _: &OsStr) -> Option<OsString> {
+        None
+    }
+
     // Recheck after acquiring the lease. An earlier producer may just have
-    // published. No rustc invocation ever points into a published baseline.
-    pub fn admit(&mut self) {
+    // published. The compiler always writes to a private directory.
+    pub fn admit(&mut self, compiler: &OsStr) -> Option<OsString> {
+        let mut seed = None;
         let mut source = "private";
         if !self.dir.is_dir() {
             if self.baseline.is_dir() {
-                source = "baseline";
-                if let Err(e) = fork(&self.baseline, &self.dir) {
-                    eprintln!("skyforge: seed unavailable ({e}), using private history");
+                seed = self.direct_seed(compiler);
+                if seed.is_some() {
+                    source = "direct";
+                } else {
+                    source = "baseline";
+                    if let Err(e) = fork(&self.baseline, &self.dir) {
+                        eprintln!("skyforge: seed unavailable ({e}), using private history");
+                    }
                 }
             } else if let Ok(stage) = staging(&self.baseline) {
                 self.dir = stage;
@@ -430,7 +501,7 @@ impl Plan {
         incr.push(&self.dir);
         self.args[self.idx] = incr;
         if variable("SKYFORGE_TRACE").is_some() {
-            let state = if has_seed(&self.dir) {
+            let state = if seed.is_some() || has_seed(&self.dir) {
                 "candidate"
             } else {
                 "cold"
@@ -441,6 +512,7 @@ impl Plan {
                 crate::trace_tag()
             );
         }
+        seed
     }
 
     pub fn finish(&self, success: bool) {

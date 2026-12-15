@@ -1,0 +1,114 @@
+diff --git a/rustc_incremental/src/lib.rs b/rustc_incremental/src/lib.rs
+--- a/rustc_incremental/src/lib.rs
++++ b/rustc_incremental/src/lib.rs
+@@ -12,6 +12,7 @@
+ mod assert_dep_graph;
+ mod diagnostics;
+ mod persist;
++mod seed;
+ 
+ pub use persist::{
+     copy_cgu_workproduct_to_incr_comp_cache_dir, finalize_session_directory, in_incr_comp_dir_sess,
+diff --git a/rustc_incremental/src/graph.rs b/rustc_incremental/src/graph.rs
+--- a/rustc_incremental/src/graph.rs
++++ b/rustc_incremental/src/graph.rs
+@@ -1,5 +1,6 @@
+ //! Experiment for the pinned compiler. Never write into a live incremental
+ //! session. Retain one file only as a scratch buffer when rustc collects it.
++pub use crate::seed::direct_seed;
+ use rustc_serialize::opaque::FileEncoder;
+ use rustc_session::{IncrCompSession, Session, config::OutputType};
+ use std::{
+@@ -350,6 +351,9 @@
+     warm: Option<&IncrCompSession>,
+ ) -> io::Result<FileEncoder<'static>> {
+     if let Some(incr) = warm
++        // The admission counter is next to the previous session. Never
++        // update a producer's counter or defer the first private checkpoint.
++        && !crate::seed::external(incr)
+         && !NEEDS_BASELINE.load(Ordering::Relaxed)
+         && eligible(sess)
+     {
+diff --git a/rustc_incremental/src/persist/fs.rs b/rustc_incremental/src/persist/fs.rs
+--- a/rustc_incremental/src/persist/fs.rs
++++ b/rustc_incremental/src/persist/fs.rs
+@@ -232,6 +232,7 @@
+     // {incr-comp-dir}/{crate-name-and-disambiguator}
+     let crate_dir = crate_path(sess, crate_name, stable_crate_id);
+     debug!("crate-dir: {}", crate_dir.display());
++    crate::seed::prepare(sess, &crate_dir);
+     create_dir(sess, &crate_dir, "crate");
+ 
+     // Hack: canonicalize the path *after creating the directory*
+@@ -258,7 +259,8 @@
+ 
+     // Find a suitable source directory to copy from. Ignore those that we
+     // have already tried before.
+-    let old_source_directory = find_source_directory(sess, &crate_dir);
++    let old_source_directory = find_source_directory(sess, &crate_dir)
++        .or_else(|| crate::seed::select(sess, &crate_dir, &new_session_dir));
+ 
+     let old_session_directory = if let Some(old_source_directory) = old_source_directory {
+         debug!("attempting to use: {}", old_source_directory.display());
+@@ -365,6 +367,12 @@
+ }
+ 
+ pub(crate) fn invalidate_old_session_dir(sess: &Session, incr_comp_session: &mut IncrCompSession) {
++    if crate::seed::external(incr_comp_session) {
++        // A stale or incompatible baseline belongs to the producer. Drop
++        // its shared lock without attempting an exclusive lock or deletion.
++        incr_comp_session.old_session_directory = None;
++        return;
++    }
+     if let Some(old_incr_comp_session_dir) = incr_comp_session.old_session_directory.take() {
+         // Another compiler can be reading the same cache under a shared lock.
+         // Skip deletion rather than invalidating that compiler's work products.
+diff --git a/rustc_incremental/src/persist/load.rs b/rustc_incremental/src/persist/load.rs
+--- a/rustc_incremental/src/persist/load.rs
++++ b/rustc_incremental/src/persist/load.rs
+@@ -51,6 +51,7 @@
+         return LoadResult::DataOutOfDate;
+     };
+ 
++    let external = crate::seed::external(incr_comp_session);
+     if let Ok(OpenFile { mmap, start_pos }) =
+         file_format::open_incremental_file(sess, &work_products_path)
+     {
+@@ -62,7 +63,20 @@
+         let work_products: Vec<SerializedWorkProduct> =
+             Decodable::decode(&mut work_product_decoder);
+ 
++        if external && work_products.is_empty() {
++            return LoadResult::DataOutOfDate;
++        }
+         for swp in work_products {
++            if external {
++                // The pinned inventory already established existence. Check
++                // every decoded name before rustc can use it in a path.
++                if !crate::seed::product(swp.id, &swp.work_product)
++                    || prev_work_products.insert(swp.id, swp.work_product).is_some()
++                {
++                    return LoadResult::DataOutOfDate;
++                }
++                continue;
++            }
+             let all_files_exist = swp.work_product.saved_files.items().all(|(_, path)| {
+                 let exists = in_old_incr_comp_dir_sess(incr_comp_session, path).unwrap().exists();
+                 if !exists && sess.opts.unstable_opts.incremental_info {
+@@ -79,6 +93,8 @@
+                 return LoadResult::DataOutOfDate;
+             }
+         }
++    } else if external {
++        return LoadResult::DataOutOfDate;
+     }
+ 
+     let _prof_timer = sess.prof.generic_activity("incr_comp_load_dep_graph");
+@@ -191,6 +207,7 @@
+     let mut incr_comp_session = prepare_session_directory(sess, crate_name, stable_crate_id);
+     // Try to load the previous session's dep graph and work products.
+     let load_result = load_dep_graph(sess, &incr_comp_session);
++    crate::seed::report(&incr_comp_session, matches!(&load_result, LoadResult::Ok { .. }));
+ 
+     sess.time("incr_comp_garbage_collect_session_directories", || {
+         if let Err(e) = garbage_collect_session_directories(sess, &incr_comp_session) {

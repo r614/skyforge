@@ -307,8 +307,8 @@ fn wrapper(compiler: &OsStr, original: &[OsString]) -> io::Result<ExitCode> {
     let admission = start.map(|s| s.elapsed());
     // Keep a rewritten response file alive until the compiler exits.
     let _response = if let Some(p) = &mut plan {
-        p.admit();
-        match args::Response::append(&mut cmd, &p.args, expanded.is_some()) {
+        let seed = p.admit(cmd.get_program());
+        match args::Response::append(&mut cmd, &p.args, expanded.is_some(), seed.as_deref()) {
             Ok(file) => file,
             Err(e) => {
                 p.finish(false);

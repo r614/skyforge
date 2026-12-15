@@ -1,0 +1,79 @@
+diff --git a/rustc_incremental/src/persist/mod.rs b/rustc_incremental/src/persist/mod.rs
+--- a/rustc_incremental/src/persist/mod.rs
++++ b/rustc_incremental/src/persist/mod.rs
+@@ -7,6 +7,7 @@
+ mod file_format;
+ mod fs;
+ mod load;
++mod reading;
+ mod save;
+ mod work_product;
+ 
+diff --git a/rustc_incremental/src/persist/file_format.rs b/rustc_incremental/src/persist/file_format.rs
+--- a/rustc_incremental/src/persist/file_format.rs
++++ b/rustc_incremental/src/persist/file_format.rs
+@@ -80,9 +80,9 @@
+     }
+ }
+ 
+-pub(crate) struct OpenFile {
++pub(crate) struct OpenFile<M = Mmap> {
+     /// A read-only mmap view of the file contents.
+-    pub(crate) mmap: Mmap,
++    pub(crate) mmap: M,
+     /// File position to start reading normal data from, just after the end of the file header.
+     pub(crate) start_pos: usize,
+ }
+@@ -129,7 +129,17 @@
+     // There is no way to prevent another process from modifying this file.
+     let mmap = unsafe { Mmap::map(file) }?;
+ 
+-    let mut file = io::Cursor::new(&*mmap);
++    check_header(sess, path, mmap)
++}
++
++// Use exactly the same header checks for either dep-graph mapping.
++// Query results and work products always take the original path.
++pub(super) fn check_header<M: AsRef<[u8]>>(
++    sess: &Session,
++    path: &Path,
++    mmap: M,
++) -> Result<OpenFile<M>, OpenFileError> {
++    let mut file = io::Cursor::new(mmap.as_ref());
+ 
+     // Check FILE_MAGIC
+     {
+diff --git a/rustc_incremental/src/persist/load.rs b/rustc_incremental/src/persist/load.rs
+--- a/rustc_incremental/src/persist/load.rs
++++ b/rustc_incremental/src/persist/load.rs
+@@ -35,6 +35,7 @@
+ fn load_dep_graph(sess: &Session, incr_comp_session: &IncrCompSession) -> LoadResult {
+     assert!(sess.opts.incremental.is_some());
+ 
++    let mut reader = super::reading::Reader::new(sess);
+     let _timer = sess.prof.generic_activity("incr_comp_prepare_load_dep_graph");
+ 
+     // Calling `sess.incr_comp_session_dir()` will panic if `sess.opts.incremental.is_none()`.
+@@ -82,11 +83,11 @@
+ 
+     let _prof_timer = sess.prof.generic_activity("incr_comp_load_dep_graph");
+ 
+-    match file_format::open_incremental_file(sess, &path) {
++    match reader.open(sess, &path) {
+         Err(OpenFileError::NotFoundOrHeaderMismatch) => LoadResult::DataOutOfDate,
+         Err(OpenFileError::IoError { err }) => LoadResult::IoError { path: path.to_owned(), err },
+         Ok(OpenFile { mmap, start_pos }) => {
+-            let Ok(mut decoder) = MemDecoder::new(&mmap, start_pos) else {
++            let Ok(mut decoder) = MemDecoder::new(mmap.as_ref(), start_pos) else {
+                 sess.dcx().emit_warn(diagnostics::CorruptFile { path: &path });
+                 return LoadResult::DataOutOfDate;
+             };
+@@ -106,7 +107,7 @@
+                 return LoadResult::DataOutOfDate;
+             }
+ 
+-            let prev_graph = SerializedDepGraph::decode(&mut decoder, &sess.prof);
++            let prev_graph = reader.decode(|| SerializedDepGraph::decode(&mut decoder, &sess.prof));
+ 
+             LoadResult::Ok { prev_graph, prev_work_products }
+         }
