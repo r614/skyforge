@@ -147,13 +147,18 @@ fn artifact(name: &OsStr) -> bool {
 // query-cache header. Refuse the entire candidate if one of its three
 // serialized inputs lacks the pinned header or end marker. These checks
 // detect obvious truncation and version mismatch, not arbitrary corruption.
-fn serialized(path: &Path, query: bool) -> io::Result<()> {
+fn serialized(path: &Path, name: &OsStr) -> io::Result<()> {
     const HEADER: &[u8] = b"RSIC\0\0\x1e1.100.1 (20ddd0171 2026-11-25)";
     let mut input = pin(path)?;
     let mut header = [0; HEADER.len()];
     input.read_exact(&mut header)?;
     require(header.as_slice() == HEADER)?;
-    require(frame::valid(input, HEADER.len() as u64, query)?)
+    let start = HEADER.len() as u64;
+    if name == "dep-graph.bin" {
+        require(frame::graph(input, start)?)
+    } else {
+        require(frame::valid(input, start, name == "query-cache.bin")?)
+    }
 }
 
 // rustc's work-product list does not include the separate bitcode files.
@@ -190,7 +195,7 @@ fn inventory(dir: &Path) -> io::Result<()> {
             continue;
         }
         if METADATA.iter().any(|file| name == *file) || name == "work-products.bin" {
-            serialized(&entry.path(), name == "query-cache.bin")?;
+            serialized(&entry.path(), &name)?;
             work |= name == "work-products.bin";
             continue;
         }

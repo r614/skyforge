@@ -210,7 +210,7 @@ pub fn pause(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
         verify(9, orphans=1)
     for fault in ("missing-bc", "bad-key", "incomplete-key", "empty-object", "duplicate-key",
                   "bad-query", "query-trailer", "query-offset", "query-tag", "query-size",
-                  "graph-version", "bad-products"):
+                  "graph-version", "bad-products", "graph-slots", "graph-nodes", "graph-edges"):
         damaged = root / fault
         donor = damaged / unit.name / base.name
         shutil.copytree(base, donor)
@@ -247,6 +247,10 @@ pub fn pause(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
             with (folder / "dep-graph.bin").open("r+b") as file:
                 file.seek(7)
                 file.write(b"X")
+        elif fault.startswith("graph-"):
+            with (folder / "dep-graph.bin").open("r+b") as file:
+                file.seek({"graph-slots": -37, "graph-nodes": -29, "graph-edges": -21}[fault], 2)
+                file.write(b"\xff" * 8)
         elif fault == "bad-products":
             (folder / "work-products.bin").write_bytes(b"RSIC")
         else:

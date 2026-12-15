@@ -3,8 +3,34 @@
 // a tag mismatch. This does not authenticate the payload or its indices.
 use std::io::{self, Read, Seek, SeekFrom};
 
+const END: &[u8] = b"rust-end-file";
+
+// The graph decoder sizes its allocations using three untrusted counts
+// before reading a single node. Bound them using the pinned encoding.
+pub fn graph(mut input: impl Read + Seek, start: u64) -> io::Result<bool> {
+    let mut counts = [[0; 8]; 3];
+    let limit = input.seek(SeekFrom::End(-((24 + END.len()) as i64)))?;
+    let Some(bytes) = limit.checked_sub(start).and_then(|n| n.checked_sub(8)) else {
+        return Ok(false);
+    };
+    for value in &mut counts {
+        input.read_exact(value)?;
+    }
+    let mut marker = [0; END.len()];
+    input.read_exact(&mut marker)?;
+    let [slots, nodes, edges] = counts.map(u64::from_le_bytes);
+    // Hash64 precedes the body. Each node has a 38-byte header, every
+    // edge takes at least one byte and indices are reserved 256 at a time.
+    // Unused indices are possible after parallel compilation.
+    Ok(marker == END
+        && slots <= u64::from(u32::MAX)
+        && nodes <= slots
+        && slots <= nodes * 256
+        && edges <= bytes
+        && nodes * 38 <= bytes - edges)
+}
+
 pub fn valid(mut input: impl Read + Seek, start: u64, query: bool) -> io::Result<bool> {
-    const END: &[u8] = b"rust-end-file";
     let end = input.seek(SeekFrom::End(-(END.len() as i64)))?;
     let mut marker = [0; END.len()];
     input.read_exact(&mut marker)?;
@@ -62,6 +88,22 @@ fn length_matches(distance: u64, tail: [u8; 10]) -> bool {
         return true;
     }
     false
+}
+
+#[cfg(test)]
+#[test]
+fn graph_counts_allow_sparse_indices_but_require_room_for_the_edges() {
+    fn accepts(counts: [u64; 3]) -> bool {
+        let mut file = vec![0; 8 + 2 * 38 + 7];
+        file.extend(counts.into_iter().flat_map(u64::to_le_bytes));
+        file.extend(END);
+        graph(io::Cursor::new(file), 0).unwrap()
+    }
+    assert!(accepts([257, 2, 7]));
+    assert!(!accepts([257, 2, 8]));
+    assert!(!accepts([1, 2, 0]));
+    assert!(!accepts([513, 2, 0]));
+    assert!(!accepts([u64::MAX; 3]));
 }
 
 #[cfg(test)]

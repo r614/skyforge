@@ -1685,8 +1685,12 @@ After the timings above, both borrowing modes gained bounded reads of
 the three serialized files before use and publication. Check the compiler
 header, end marker and the location, tag and encoded size of the
 [query footer](https://github.com/rust-lang/rust/blob/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/compiler/rustc_middle/src/query/on_disk_cache.rs#L154-L167).
-`tools/check_borrow.py` exercises damaged offsets, tags, versions, end
-markers and incomplete sets. A rejected donor stays untouched. This
+Before allocating the graph, check that its node and edge counts fit
+the serialized bytes and that its index capacity fits the pinned
+[chunk allocator](https://github.com/rust-lang/rust/blob/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/compiler/rustc_middle/src/dep_graph/serialized.rs).
+`tools/check_borrow.py` exercises damaged offsets, tags, versions, graph
+dimensions, end markers and incomplete sets. A rejected donor stays
+untouched. This
 guard is for first-use borrowing. It cannot fix stock rustc's handling of
 its own private cache. The checks do not authenticate contents or detect
 arbitrary corruption inside a correctly framed file. Use trusted stores.
