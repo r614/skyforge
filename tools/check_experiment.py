@@ -4,6 +4,7 @@ import hashlib
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import tempfile
 
@@ -498,7 +499,7 @@ def group_test(root):
     inc = root / "layout"
     count = 92
 
-    def compile(value, *, heavy=False, renamed=False, mode="keep", reused=False, fail=False,
+    def compile(value, *, second=1, heavy=False, renamed=False, mode="keep", reused=False, fail=False,
                 helper=None, extra=0, delta=(0, 0, 0), drop_first=False, direct=0, colocated=0):
         names = [f"m{i}" for i in range(count + extra)]
         if drop_first:
@@ -516,7 +517,8 @@ def group_test(root):
                 code += f"#[inline(never)] pub fn helper({arg}) -> u32 {{ super::copy({expr}) }}"
             code += "#[inline(never)] pub fn f() -> u32 {"
             code += "let copy = std::hint::black_box(super::copy::<u32> as fn(u32) -> u32);"
-            code += f"let x = copy(0x{(i or value):04x}u32);"
+            literal = value if i == 0 else second if i == 1 else i
+            code += f"let x = copy(0x{literal:04x}u32);"
             if i < direct:
                 code += f"let x = x + super::{names[-1]}::f();"
             if i < callers:
@@ -531,7 +533,7 @@ def group_test(root):
         if fail:
             code += 'const BROKEN: u32 = "rejected";'
         src.write_bytes(code.encode())
-        expected = value + sum(range(len(tested))) + steps + callers * (5 if helper == "abi" else 3)
+        expected = value + second - 1 + sum(range(len(tested))) + steps + callers * (5 if helper == "abi" else 3)
         expected += direct * (len(names) - 1)
         env = dict(base, SKYFORGE_CGU_GROUPS=mode, VALUE=str(expected))
         cmd = ["rustc" if mode == "stock" else driver, src, "--test", "--edition=2021", "-O",
@@ -546,7 +548,7 @@ def group_test(root):
         subprocess.run([root / "groups.exe"], cwd=root, env=env, check=True, stdout=subprocess.PIPE)
         folder, = (p for p in inc.glob("*/s-*") if p.is_dir() and not p.name.endswith("-working"))
         objects = {p.name: hashlib.sha256(p.read_bytes()).digest() for p in folder.glob("*.o")}
-        named = mode in ("adapt", "focus", "caller")
+        named = mode in ("adapt", "focus", "caller", "feedback")
         path = folder / ("skyforge-groups-v2.bin" if named else "skyforge-groups-v1.bin")
         metrics = group_counters(result.stderr)
         if len(objects) != 8:
@@ -556,6 +558,10 @@ def group_test(root):
                 raise RuntimeError("found grouping metadata on a stock build")
         else:
             check_layouts([metrics], 1, mode)
+            if mode == "feedback":
+                costs = (folder / "skyforge-lto-v1.bin").read_bytes()
+                if costs != struct.pack("<II", metrics["lto_optimize"], metrics["lto_copy"]):
+                    raise RuntimeError("saved LLVM decision counts differ from the backend trace")
             if (not metrics or metrics["group_inputs"] < len(names) or metrics["group_count"] != 8
                     or metrics["plan_reused"] != int(reused) or path.stat().st_size != metrics["plan_bytes"]
                     or metrics.get("colocated_inputs", 0) != colocated
@@ -645,6 +651,40 @@ def group_test(root):
     compile(44, mode="caller", reused=True, delta=(0, 1, 0))
     compile(45, mode="caller", extra=1, direct=2, reused=True, delta=(1, 0, 0))
     compile(46, mode="stock")
+    first, path = compile(1, mode="feedback")
+    if first != stock:
+        raise RuntimeError("observing LLVM changed the ordinary native objects")
+    name = (path.parent / "skyforge-candidate-v1.bin").read_bytes()
+    if len(name) != 25:
+        raise RuntimeError("missing repeated-edit candidate")
+
+    def replace_hint(filename, data):
+        hint = path.parent / filename
+        if hint.resolve() != hint or hint.stat().st_nlink != 1:
+            raise RuntimeError("unexpected feedback file")
+        hint.write_bytes(data)
+
+    high, low = struct.pack("<II", 2, 6), struct.pack("<II", 1, 7)
+    for value in (1, 47):
+        # Two genuine switches, m0 -> m1 -> m0, neither a repeat.
+        replace_hint("skyforge-lto-v1.bin", high)
+        current, path = compile(value, second=17, mode="feedback", reused=True)
+        if current.keys() != first.keys():
+            raise RuntimeError("moved a different module after an expensive edit")
+    hints = [(name, low), (name[:-1], high), (b"!" * 25, high), (name, high[:-1]),
+             (name, high + b"!"), (name, b"\xff" * 8), (name, struct.pack("<II", 3, 6)), (name, high)]
+    for i, (candidate, cost) in enumerate(hints):
+        # Replace only the two small hints in this test's private directory.
+        replace_hint("skyforge-candidate-v1.bin", candidate)
+        replace_hint("skyforge-lto-v1.bin", cost)
+        promote = candidate == name and cost == high
+        current, path = compile(48 + i, second=17, mode="feedback", reused=True, delta=(0, 0, int(promote)))
+        if current.keys() != (focused if promote else first).keys():
+            raise RuntimeError("feedback changed an unexpected group")
+    compile(56, mode="feedback", fail=True)
+    compile(57, mode="feedback", extra=1, direct=1, colocated=1, reused=True, delta=(1, 0, 0))
+    compile(58, mode="feedback", reused=True, delta=(0, 1, 0))
+    compile(59, mode="stock")
     print("Verified group retention across MIR changes, input changes, corrupt layouts and stock rustc")
 
 

@@ -135,6 +135,14 @@ class Scaling(unittest.TestCase):
             scaling.check_layouts([{**aligned, "colocated_inputs": 2}], 1, "caller")
         focused = {**sample, "added_inputs": 0, "focused_module": 1}
         scaling.check_layouts([focused], 1, "focus")
+        feedback = scaling.group_counters(line + "\nskyforge: measurements lto_optimize=14 lto_copy=18")
+        self.assertEqual((feedback["lto_optimize"], feedback["lto_copy"]), (14, 18))
+        scaling.check_layouts([feedback, focused, aligned], 3, "feedback")
+        for mode, bad in (("caller", feedback), ("feedback", {**sample, "lto_copy": 32}),
+                          ("feedback", {**feedback, "lto_optimize": 15}),
+                          ("feedback", {**feedback, "lto_copy": -1, "lto_optimize": 33})):
+            with self.assertRaises(ValueError):
+                scaling.check_layouts([bad], 1, mode)
         for mode, bad in (("adapt", focused), ("keep", sample), ("adapt", {**sample, "plan_reused": 0}),
                           ("focus", {**sample, "focused_module": 1}), ("adapt", {**sample, "removed_inputs": 16}),
                           ("adapt", {**sample, "plan_bytes": 276}), ("adapt", {**sample, "removed_inputs": -1})):

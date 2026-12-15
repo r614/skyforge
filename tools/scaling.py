@@ -25,7 +25,7 @@ from rustc import STABLE
 from session_bench import CARGO, DRIVER, LAUNCHER, Meter, Session
 
 TARGETS = {"cargo": "a", "sccache": "b", "session": "c"}
-NAMED_LAYOUTS = ("adapt", "focus", "caller")
+NAMED_LAYOUTS = ("adapt", "focus", "caller", "feedback")
 GROUP_LAYOUTS = ("record", "keep", *NAMED_LAYOUTS)
 
 
@@ -689,6 +689,8 @@ def group_counters(out):
         if layout is None:
             raise ValueError("changes without a codegen layout")
         layout.update(changes)
+    if layout:
+        layout.update(measurement(out, "lto_optimize", "lto_copy") or {})
     return layout
 
 
@@ -708,13 +710,17 @@ def check_layouts(layouts, count, mode):
         fields = ("added_inputs", "removed_inputs", "focused_module")
         if any((field in sample) != named for field in fields):
             raise ValueError("incomplete layout changes")
+        if "lto_optimize" in sample or "lto_copy" in sample:
+            optimized, copied = sample.get("lto_optimize", -1), sample.get("lto_copy", -1)
+            if mode != "feedback" or min(optimized, copied) < 0 or optimized + copied != groups:
+                raise ValueError("inconsistent LLVM decisions")
         if named:
             added, removed, focused = (sample[field] for field in fields)
             colocated = sample.get("colocated_inputs", 0)
             if (min(added, removed) < 0 or added + removed > 16 or focused not in (0, 1)
                     or not groups < inputs - added + removed <= 8192
-                    or (focused and (mode != "focus" or added or removed))
-                    or not 0 <= colocated <= added or (colocated and mode != "caller")
+                    or (focused and (mode not in ("focus", "feedback") or added or removed))
+                    or not 0 <= colocated <= added or (colocated and mode not in ("caller", "feedback"))
                     or ((added or removed or focused) and not sample["plan_reused"])):
                 raise ValueError("inconsistent layout changes")
 
@@ -819,6 +825,9 @@ def summaries(path):
                         for field in ("added_inputs", "removed_inputs", "focused_module"):
                             stats[field] = sum(c[field] for c in layouts)
                         stats["colocated_inputs"] = sum(c.get("colocated_inputs", 0) for c in layouts)
+                        if layouts and all("lto_copy" in c for c in layouts):
+                            for key in ("lto_optimize", "lto_copy"):
+                                stats[key] = sum(c[key] for c in layouts)
                 probes = [compiler_cpu(r) for r in group]
                 if all(probes):
                     for start, end in zip(CPU_MARKS, CPU_MARKS[1:]):

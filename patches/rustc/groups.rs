@@ -11,6 +11,8 @@ const FILE: &str = "skyforge-groups-v1.bin";
 const MAGIC: &[u8; 8] = b"SFGROUP1";
 const NAMED: &str = "skyforge-groups-v2.bin";
 const MAGIC_NAMED: &[u8; 8] = b"SFGROUP2";
+const CANDIDATE: &str = "skyforge-candidate-v1.bin";
+const COST: &str = "skyforge-lto-v1.bin";
 // The pinned compiler uses base-36 fixed-width names for its 128-bit hashes.
 const NAME: usize = 25;
 const MAX_INPUTS: usize = 8192;
@@ -260,10 +262,7 @@ fn caller_group<'tcx>(
     (combined <= 2 * total.div_ceil(groups.len())).then_some(parent)
 }
 
-// On a local edit, separate a single changed source module from a
-// combined group. Leave the rest of the grouping alone except for
-// one recipient. Use only ordinary compiler inputs for the decision.
-fn focus(tcx: TyCtxt<'_>, units: &[CodegenUnit<'_>], groups: &mut [Vec<u16>]) -> bool {
+fn changed_module(tcx: TyCtxt<'_>, units: &[CodegenUnit<'_>]) -> Option<u16> {
     let mut changed = None;
     for (index, unit) in units.iter().enumerate() {
         if unit.items().iter().any(|(&item, data)| {
@@ -284,12 +283,54 @@ fn focus(tcx: TyCtxt<'_>, units: &[CodegenUnit<'_>], groups: &mut [Vec<u16>]) ->
                 && matches!(tcx.def_kind(id), DefKind::Fn | DefKind::AssocFn)
         }) {
             if changed.is_some() {
-                return false;
+                return None;
             }
             changed = Some(index as u16);
         }
     }
-    let Some(id) = changed else { return false };
+    changed
+}
+
+// Both observations belong to the same finalized rustc session. They
+// only inform placement. Neither can make a query or an object reusable.
+fn observation<const N: usize>(path: std::path::PathBuf) -> Option<[u8; N]> {
+    let mut file = File::options()
+        .read(true)
+        .custom_flags(OPEN_REPARSE_POINT)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.file_attributes() & REPARSE_POINT != 0 || meta.len() != N as u64 {
+        return None;
+    }
+    let mut bytes = [0; N];
+    file.read_exact(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+// Wait for a repeated edit to the *same* source module and evidence
+// that LLVM selected at least a quarter of the units for optimization.
+// This avoids moving code just because a module was touched once.
+fn feedback(tcx: TyCtxt<'_>, units: &[CodegenUnit<'_>], cap: usize) -> Option<u16> {
+    let session = tcx.incr_comp_session?;
+    let old = session.old_session_directory.as_ref()?;
+    let id = changed_module(tcx, units)?;
+    let name = units[id as usize].name();
+    let bytes = name.as_str().as_bytes();
+    File::create_new(session.new_session_directory.join(CANDIDATE))
+        .and_then(|mut f| f.write_all(bytes))
+        .ok()?;
+    if observation::<NAME>(old.join(CANDIDATE))? != bytes {
+        return None;
+    }
+    let costs = observation::<8>(old.join(COST))?;
+    let optimized = u32::from_le_bytes(costs[..4].try_into().unwrap()) as usize;
+    let copied = u32::from_le_bytes(costs[4..].try_into().unwrap()) as usize;
+    (optimized + copied == cap && optimized >= cap.div_ceil(4).max(2)).then_some(id)
+}
+
+// Move one module out of a combined group. Only one other group changes.
+fn focus(id: u16, units: &[CodegenUnit<'_>], groups: &mut [Vec<u16>]) -> bool {
     let Some(from) = groups.iter().position(|g| g.len() > 1 && g.contains(&id)) else {
         return false;
     };
@@ -331,7 +372,7 @@ pub(super) fn prepare<'tcx>(
     let mode = env::var("SKYFORGE_CGU_GROUPS").ok()?;
     let named = match mode.as_str() {
         "keep" | "record" => false,
-        "adapt" | "focus" | "caller" => true,
+        "adapt" | "focus" | "caller" | "feedback" => true,
         _ => return None,
     };
     if cap < 2
@@ -369,12 +410,22 @@ pub(super) fn prepare<'tcx>(
     if mode == "record" {
         return Some(plan);
     }
-    let callers = (mode == "caller").then_some(cx.usage_map);
+    let candidate = if mode == "feedback" {
+        feedback(tcx, units, cap)
+    } else {
+        None
+    };
+    let callers = matches!(mode.as_str(), "caller" | "feedback").then_some(cx.usage_map);
     let Some((mut layout, mut changes)) = read(tcx, units, cap, named, callers) else {
         return Some(plan);
     };
-    if mode == "focus" && changes.added == 0 && changes.removed == 0 {
-        changes.focused = focus(tcx, units, &mut layout);
+    if changes.added == 0 && changes.removed == 0 {
+        let selected = if mode == "focus" {
+            changed_module(tcx, units)
+        } else {
+            candidate
+        };
+        changes.focused = selected.is_some_and(|id| focus(id, units, &mut layout));
     }
 
     // Keep all of today's initial groups intact. Concatenating in the

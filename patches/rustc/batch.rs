@@ -91,12 +91,21 @@ impl Plan {
     }
 }
 
-pub(super) fn eligible(tcx: TyCtxt<'_>) -> bool {
-    let opts = &tcx.sess.opts;
+fn batching() -> bool {
     matches!(
         env::var("SKYFORGE_BATCH_CGU").as_deref(),
         Ok("after" | "overlap")
-    ) && opts.test
+    )
+}
+
+fn feedback() -> bool {
+    env::var("SKYFORGE_CGU_GROUPS").as_deref() == Ok("feedback")
+}
+
+pub(super) fn eligible(tcx: TyCtxt<'_>) -> bool {
+    let opts = &tcx.sess.opts;
+    (batching() || (feedback() && tcx.sess.lto() == config::Lto::ThinLocal))
+        && opts.test
         && opts.incremental.is_some()
         && matches!(tcx.sess.lto(), config::Lto::ThinLocal | config::Lto::Thin)
         && !opts.cg.save_temps
@@ -308,11 +317,33 @@ impl WriteBackendMethods for Batch {
             })
             .collect();
         let (todo, mut copies) = Llvm::run_thin_lto(c, prof, dcx, symbols, libs, inputs);
+        // Observe the real LLVM decision before any changes to scheduling.
+        // The files leave the working directory only if rustc publishes it.
+        if feedback() {
+            use std::io::Write;
+            if let (Some(dir), Ok(opt), Ok(copy)) = (
+                &c.new_incr_comp_session_dir,
+                u32::try_from(todo.len()),
+                u32::try_from(copies.len()),
+            ) {
+                let mut counts = [0; 8];
+                counts[..4].copy_from_slice(&opt.to_le_bytes());
+                counts[4..].copy_from_slice(&copy.to_le_bytes());
+                let _ = fs::File::create_new(dir.join("skyforge-lto-v1.bin"))
+                    .and_then(|mut file| file.write_all(&counts));
+                if env::var_os("SKYFORGE_TRACE").is_some()
+                    || env::var_os("SKYFORGE_SESSION_TRACE").is_some()
+                {
+                    eprintln!("skyforge: measurements lto_optimize={opt} lto_copy={copy}");
+                }
+            }
+        }
         // Only the single native-object shape has an exact reconstruction.
         // Hand uncommon cases (asm, split DWARF, extra outputs) back unchanged.
         let cfg = &c.module_config;
         let mut plan = None;
-        if copies.len() >= CHUNK
+        if batching()
+            && copies.len() >= CHUNK
             && c.old_incr_comp_session_dir.is_some()
             && c.new_incr_comp_session_dir.is_some()
             && !cfg.emit_ir

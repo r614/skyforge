@@ -752,6 +752,37 @@ was 3.27 GiB on the edits. This comparison includes diagnostic overhead
 and the two settings were measured separately. Use
 `--count 3 --modes session --codegen-units 64 --cgu-groups focus --edit-pattern extract --rounds 13 --first-edit 7040 --cpu-profile --diagnose`.
 
+### Deciding when to separate an edited module
+
+On one worktree with 64 units, a literal change in edit distance kept
+37 native objects with [retained groups](results/windows/tuning/single64-caller.jsonl).
+After [separating that module](results/windows/tuning/single64-focus.jsonl)
+it kept 62. Both counts held on all three subsequent edits. The switch
+itself kept only 32 objects and took 10.28 s, including session startup.
+These are consecutive diagnostic trials. Start after the one-function
+trial, use `--count 1 --modes session --codegen-units 64 --rounds 3
+--cpu-profile --diagnose`, then run with `--cgu-groups caller --first-edit 7150`
+and `--cgu-groups focus --first-edit 7160` in that order.
+
+The experimental `--cgu-groups feedback` mode keeps the caller rule for
+added modules. When the module set is unchanged, it waits for another
+edit to the same module. A move also requires the previous local ThinLTO
+pass to have selected at least a quarter of the units for optimization,
+with a minimum of two. The one-quarter threshold is a trial setting.
+The size and membership checks above still apply.
+
+The [compiler](../patches/rustc/groups.rs) can record one 25-byte module
+name when optimized MIR changes in a single source module. The
+[LLVM adapter](../patches/rustc/batch.rs) writes two four-byte counts
+after LLVM selects optimization and copy jobs. Those 33 bytes exclude
+the grouping plan and filesystem overhead. Both hints live in rustc's
+private working directory and follow its usual publication process.
+Missing or malformed observations prevent a move. An incorrect but
+plausible observation can affect placement. Only rustc and LLVM decide
+which objects are valid. The checks include mismatched module names,
+truncation, invalid counts, actual changes to a second module, a failed
+compile and comparison with stock native objects.
+
 ## Keeping Cargo warm
 
 The prepared Cargo now discards the default sparse registry's in-memory
