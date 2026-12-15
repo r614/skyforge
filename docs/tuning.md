@@ -783,6 +783,32 @@ which objects are valid. The checks include mismatched module names,
 truncation, invalid counts, actual changes to a second module, a failed
 compile and comparison with stock native objects.
 
+In a [three-worktree trace](results/windows/tuning/feedback64-probe.jsonl)
+with 64 units, LLVM chose to optimize 27 units and copy 37 on entry,
+optimize 32 and copy 32 during the move, then optimize two and copy 62.
+The number of copied objects matched the count of preserved file
+identities for each of the twelve compiles. Use `--count 3 --codegen-units
+64 --modes session` on prime and run, with `--batch 1` on prime and
+`--cgu-groups feedback --cpu-profile --diagnose --rounds 3 --first-edit
+7170` on run.
+
+With the pass timers off and [all three modes warmed again](results/windows/tuning/feedback64-wide3.jsonl),
+we measured the cost of waiting to see the first expensive edit.
+
+| Three worktrees | Opening, s | Edit 1, s | Edits 2–6, median s | Entry and six edits, s | Six edits CPU, s | Median peak private, GiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Cargo | 11.07 | 11.07 | 10.89 | 76.77 | 606.45 | 3.38 |
+| sccache | 11.39 | 10.98 | 10.88 | 76.81 | 603.11 | 3.40 |
+| Skyforge with feedback | 12.64 | 12.76 | 4.72 | 49.12 | 169.17 | 3.27 |
+
+All three Skyforge compilers moved the module on edit one. The session
+recovered that cost by edit two. In this six-edit sequence, knowing in
+advance that the same function would be edited repeatedly was useful.
+[Immediate isolation](scaling.md#isolating-a-function-with-64-codegen-units)
+used 95.80 CPU seconds over six edits in a separate three-worktree run.
+Both approaches change how rustc groups generated code. They remain
+experimental.
+
 ## Keeping Cargo warm
 
 The prepared Cargo now discards the default sparse registry's in-memory

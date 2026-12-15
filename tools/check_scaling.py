@@ -138,6 +138,10 @@ class Scaling(unittest.TestCase):
         feedback = scaling.group_counters(line + "\nskyforge: measurements lto_optimize=14 lto_copy=18")
         self.assertEqual((feedback["lto_optimize"], feedback["lto_copy"]), (14, 18))
         scaling.check_layouts([feedback, focused, aligned], 3, "feedback")
+        self.assertIsNone(render_scaling.llvm_decisions({"layouts": [feedback, None]}, 2))
+        self.assertIsNone(render_scaling.llvm_decisions({"layouts": [feedback]}, 2))
+        self.assertEqual(render_scaling.llvm_decisions({"layouts": [feedback, feedback]}, 2),
+                         {"lto_optimize": 28, "lto_copy": 36, "focused_module": 0, "colocated_inputs": 0})
         for mode, bad in (("caller", feedback), ("feedback", {**sample, "lto_copy": 32}),
                           ("feedback", {**feedback, "lto_optimize": 15}),
                           ("feedback", {**feedback, "lto_copy": -1, "lto_optimize": 33})):
@@ -341,6 +345,12 @@ class Scaling(unittest.TestCase):
     def test_experimental_reports(self):
         control = BASE / "warm-3.jsonl"
         isolated = BASE / "tuning/unit64-matched.jsonl"
+        feedback = BASE / "tuning/feedback64-wide3.jsonl"
+        opts, waves, _ = render_scaling.compact(feedback)
+        self.assertEqual(opts["study"], "feedback64")
+        decisions, = (row["llvm"] for row in waves if "llvm" in row)
+        self.assertEqual([d["lto_copy"] for d in decisions], [96] + [186] * 5)
+        self.assertEqual([d["focused_module"] for d in decisions], [3] + [0] * 5)
         config, rows, _ = render_scaling.compact(isolated)
         self.assertEqual(config["study"], "function64")
         self.assertEqual(set(row["linkage"] for row in rows), {"compact"})
@@ -359,8 +369,8 @@ class Scaling(unittest.TestCase):
             self.assertEqual(render_scaling.compact(path)[0]["study"], "module")
             with self.assertRaises(ValueError):
                 render_scaling.render([control, path])
-            report = render_scaling.render([isolated, path, control], collection=True)
-            for key in ("local", "module", "function64"):
+            report = render_scaling.render([isolated, path, control, feedback], collection=True)
+            for key in ("local", "module", "function64", "feedback64"):
                 self.assertIn(f'"study":"{key}"', report)
             self.assertIn('id="repeats"', report)
             with self.assertRaises(ValueError):
@@ -371,7 +381,7 @@ class Scaling(unittest.TestCase):
                 render_scaling.render([control, path], collection=True)
 
     def test_canonical_study_commands(self):
-        for study in ("local", "module", "mixed", "function64"):
+        for study in ("local", "module", "mixed", "feedback", "function64", "feedback64"):
             with self.subTest(study=study), tempfile.TemporaryDirectory() as tmp:
                 args = SimpleNamespace(study=study, project="cargo", root=Path(tmp), batch=1,
                                        widths=[3, 5], rounds=6, first_edit=100, prepared=False,
@@ -390,10 +400,13 @@ class Scaling(unittest.TestCase):
                 self.assertEqual(len(prime), 1 if study == "local" else 2)
                 self.assertEqual([s[s.index("--first-edit") + 1] for s in timed], ["100", "107"])
                 for s in prime + timed:
-                    self.assertEqual("--codegen-units" in s, study == "function64")
+                    self.assertEqual("--codegen-units" in s, study in ("function64", "feedback64"))
                     self.assertEqual("--timeline" in s, s[0] == "run")
-                    self.assertEqual("--cgu-groups" in s, s[0] == "run" and study in ("module", "mixed"))
+                    self.assertEqual("--cgu-groups" in s, s[0] == "run" and study not in ("local", "function64"))
                     if "--cgu-groups" in s:
+                        self.assertEqual(s[s.index("--cgu-groups") + 1], "feedback")
+                    self.assertEqual("--edit-pattern" in s, s[0] == "run" and study in ("module", "mixed"))
+                    if "--edit-pattern" in s:
                         self.assertEqual(s[s.index("--edit-pattern") + 1], study)
                     self.assertEqual("--isolate-cgu" in s, s[0] == "run" and study == "function64")
 

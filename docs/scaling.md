@@ -335,12 +335,18 @@ python tools/build_experiment.py
 if ($LASTEXITCODE) { throw 'Experimental compiler build failed' }
 python tools/check_experiment.py
 if ($LASTEXITCODE) { throw 'Compiler checks failed' }
-python tools/bench_warm.py cargo --root target/sf-mod --worktrees-root C:\sf-mod --study module --batch 1 --timeline
+python tools/bench_warm.py cargo --root target/sf-mod --worktrees-root C:\sf-mod --study module --batch 1 --timeline --first-edit 7200
 python tools/bench_warm.py cargo --root target/sf-fn --worktrees-root C:\sf-fn --study function64 --batch 1 --timeline --first-edit 7103
+python tools/bench_warm.py cargo --root target/sf-fed --worktrees-root C:\sf-fed --study feedback64 --widths 3 --batch 1 --timeline --first-edit 7180
 ```
 
 The `module` study uses the default codegen count. It alternates adding
 and removing a submodule and tries to keep its code with its caller.
+Use `mixed` to make that change in just one worktree per wave. Both
+studies use [the compiler feedback policy](tuning.md#deciding-when-to-separate-an-edited-module).
+Use `feedback` or `feedback64` to test the same policy with ordinary
+local edits at the default or 64 units, respectively. In these studies
+the report also shows the observed LLVM decisions per edited wave.
 The `function64` study sets **all modes** to 64 codegen units and
 isolates one edited function in Skyforge. Both studies start each
 width with ordinary warm placement. With `--prepared`, the first width

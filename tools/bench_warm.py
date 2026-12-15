@@ -31,13 +31,16 @@ def bench(args):
     if args.study != "local":
         if args.project != "cargo" or not windows:
             raise ValueError("the experimental placement studies use Cargo on Windows MSVC")
-        if args.study in ("module", "mixed"):
-            changes = ["--edit-pattern", args.study, "--cgu-groups", "caller"]
-            scaling.launcher({"SKYFORGE_CGU_GROUPS": "caller"})
-        elif args.study == "function64":
+        if args.study in ("function64", "feedback64"):
             profile = ["--codegen-units", "64"]
+        if args.study == "function64":
             changes = ["--isolate-cgu", "one"]
             scaling.launcher({"SKYFORGE_CGU_ISOLATION": "one"})
+        elif args.study in ("module", "mixed", "feedback", "feedback64"):
+            changes = ["--cgu-groups", "feedback"]
+            if args.study in ("module", "mixed"):
+                changes.extend(["--edit-pattern", args.study])
+            scaling.launcher({"SKYFORGE_CGU_GROUPS": "feedback"})
         else:
             raise ValueError("unknown study")
     if windows:
@@ -92,8 +95,8 @@ if __name__ == "__main__":
     parser.add_argument("--batch", type=int, default=3, help="parallelism during priming only")
     parser.add_argument("--rounds", type=int, default=6)
     parser.add_argument("--first-edit", type=int, default=1)
-    parser.add_argument("--study", choices=("local", "module", "mixed", "function64"), default="local",
-                        help="ordinary edits, helper submodules in all or one tree, or 64-unit isolation")
+    parser.add_argument("--study", choices=("local", "module", "mixed", "feedback", "function64", "feedback64"),
+                        default="local", help="ordinary edits, helper submodules, or experimental code placement")
     parser.add_argument("--incremental-link", action="store_true",
                         help="measure experimental MSVC linking in the Skyforge arm only")
     parser.add_argument("--timeline", action="store_true", help="include detailed Windows resource samples")

@@ -16,6 +16,14 @@ def resource_points(row):
     return points if len(points) > 1 else None
 
 
+def llvm_decisions(row, count):
+    layouts = row.get("layouts", ())
+    if len(layouts) != count or any(not item or "lto_copy" not in item for item in layouts):
+        return None
+    return {name: sum(item.get(name, 0) for item in layouts)
+            for name in ("lto_optimize", "lto_copy", "focused_module", "colocated_inputs")}
+
+
 def process_windows(row, count):
     """Show lifetimes only for waves with a complete compiler and linker observation."""
     spans = row.get("process_spans_us", ())
@@ -43,11 +51,14 @@ def compact(path):
     incremental = options.pop("SKYFORGE_MSVC_INCREMENTAL", None)
     pattern = info.get("edit_pattern", "single")
     units = info.get("codegen_units")
+    feedback = options == {"SKYFORGE_CGU_GROUPS": "feedback"}
     if pattern == "single" and units is None and not options:
         study = "local"
     elif (info["project"] == "cargo" and pattern in ("module", "mixed") and units is None
-          and options == {"SKYFORGE_CGU_GROUPS": "caller"}):
+          and (feedback or options == {"SKYFORGE_CGU_GROUPS": "caller"})):
         study = pattern
+    elif info["project"] == "cargo" and pattern == "single" and feedback and units in (None, 64):
+        study = "feedback64" if units == 64 else "feedback"
     elif (info["project"] == "cargo" and pattern == "single" and units == 64
           and options == {"SKYFORGE_CGU_ISOLATION": "one"}):
         study = "function64"
@@ -65,6 +76,7 @@ def compact(path):
                                    "profile", "rounds", "psutil")}
     config["tests"] = next(r["tests_sha256"] for r in rows if r["full"])
     config["study"] = study
+    config["feedback"] = feedback
     for group in summary:
         selected = [r for r in rows if r["scenario"] == group["scenario"] and r["mode"] == group["mode"]]
         group["linkage"] = "incremental" if incremental else "compact"
@@ -77,6 +89,8 @@ def compact(path):
         if group["scenario"] == "edit":
             group["processes"] = [process_windows(r, info["agents"]) for r in selected]
             group["resources"] = [resource_points(r) for r in selected]
+            if feedback and group["mode"] == "session":
+                group["llvm"] = [llvm_decisions(r, info["agents"]) for r in selected]
         group["passed"] = next(r["tests_passed"] for r in rows if r["full"])
         group["slowest_s"] = max(t for r in selected for t in r["durations_us"]) / 1e6
         if not {"compiler_cpu_s", "cpu_s", "peak_private_gib"}.issubset(group):
@@ -93,7 +107,8 @@ def comparison(data):
         raise ValueError("different fixtures, machines, toolchains, tests or duplicate widths")
     return dict(runs=[row for _, groups, _ in data for row in groups],
                 rebuilt=any(x[2] != data[0][2] for x in data),
-                project=config["project"], study=config["study"], rev=config["revision"][:9],
+                project=config["project"], study=config["study"], feedback=config["feedback"],
+                rev=config["revision"][:9],
                 cores=config["logical_cpus"], ram=round(config["memory_bytes"] / 2**30),
                 compiler=config["rustc"].splitlines()[0], command=" ".join(config["command"]),
                 cache=config["sccache"])
@@ -107,7 +122,7 @@ def render(paths, *, collection=False):
     for path in paths:
         item = compact(path)
         config = item[0]
-        key = {k: v for k, v in config.items() if k not in ("study", "rounds")}
+        key = {k: v for k, v in config.items() if k not in ("study", "rounds", "feedback")}
         if common is not None and common != key:
             raise ValueError("different fixtures, machines, toolchains or tests")
         common = key
@@ -115,7 +130,8 @@ def render(paths, *, collection=False):
     if not studies or (len(studies) != 1 and not collection):
         raise ValueError("expected a single study unless --collection is selected")
     result = [comparison(sorted(studies[study], key=lambda pair: pair[1][0]["agents"]))
-              for study in ("local", "module", "mixed", "function64") if study in studies]
+              for study in ("local", "module", "mixed", "feedback", "function64", "feedback64")
+              if study in studies]
     return PAGE.replace("__DATA__", json.dumps(result, separators=(",", ":")).replace("<", "\\u003c"))
 
 
@@ -196,6 +212,7 @@ font-size:12px;gap:4px}button,select{padding:8px 7px;font-size:12px}#cases{gap:4
 <th>Avg. CPUs</th><th>rustc CPU, s</th><th>Link CPU, s</th><th>Peak private, GiB</th>
 <th>Peak working set, GiB</th></tr></thead><tbody></tbody></table></div>
 <small>Average CPUs equals job CPU seconds divided by elapsed seconds. The compiler and linker columns are part of the job total.</small>
+<p id="llvm" hidden></p>
 <div class="budget" id="samples" hidden>
 <div class="heading"><h2>Resources during the wave</h2>
 <label>Plot <select id="signal"><option value="1">Average CPUs per interval</option>
@@ -239,7 +256,8 @@ const modes={cargo:["Cargo","#38516c"],sccache:["sccache","#9f591f"],session:["S
 const cases={edit:"Edited",unchanged:"Unchanged",open:"First edit on entry"};
 let scenario="edit";
 let data,widths;
-const studyNames={local:"Local edit",module:"Add or remove a module",mixed:"One module change per wave",function64:"Isolate a function · 64 units"};
+const studyNames={local:"Local edit",module:"Add or remove a module",mixed:"One module change per wave",
+ feedback:"Local edit · compiler feedback",function64:"Isolate a function · 64 units",feedback64:"Compiler feedback · 64 units"};
 for(const item of studies)$("study").add(new Option(studyNames[item.study],item.study));
 $("studyLabel").hidden=studies.length===1;
 function chooseStudy(){
@@ -269,6 +287,8 @@ if(data.study==="mixed") {
 if(data.study==="function64") {
  $("description").textContent+=" All modes use 64 codegen units. Skyforge runs an experimental compiler that can isolate one edited function. Compare speeds within this profile.";
 }
+if(data.study==="feedback64")$("description").textContent+=" All modes use 64 codegen units.";
+if(data.feedback)$("description").textContent+=" The experimental compiler can separate a repeatedly edited module after an expensive LLVM rebuild.";
 $("command").textContent=data.command;
 $("details").textContent=data.compiler+"  ·  "+data.cache+". Each target was primed before measurement. The harness checked every edit and ran all "+data.runs[0].passed+" selected tests per final binary outside timing. The first edit on entry includes Skyforge session setup. Later commands reuse the prepared session.";
 if (data.rebuilt) $("details").textContent+=" The report includes different Skyforge builds. Compare the three modes within a width and comparison.";
@@ -310,6 +330,17 @@ function drawUsage(runs,i){
   row.insertCell().textContent=modes[r.mode][0];row.cells[0].style.color=modes[r.mode][1];
   for(const v of [w.wall_s,w.cpu_s,w.cpu_s/w.wall_s,w.compiler_cpu_s,w.linker_cpu_s,w.peak_private_gib,w.peak_working_set_gib])
    row.insertCell().textContent=Number.isFinite(v)?v.toFixed(2):"—";
+ }
+ const decisions=runs.find(r=>r.mode==="session").llvm?.[i];
+ $("llvm").hidden=!decisions;
+ if(decisions){
+  const d=decisions;
+  const count=(n,what)=>n+" "+what+(n===1?"":"s");
+  let msg="Across Skyforge compilers, LLVM chose to copy "+count(d.lto_copy,"native object")+" and optimize "+
+   count(d.lto_optimize,"unit")+".";
+  if(d.colocated_inputs)msg+=" Skyforge grouped "+count(d.colocated_inputs,"new module")+" with the calling code.";
+  if(d.focused_module)msg+=" Skyforge separated "+count(d.focused_module,"repeatedly edited module")+".";
+  $("llvm").textContent=msg+" CPU time is measured separately.";
  }
  $("samples").hidden=!runs.every(r=>r.resources[i]);
  if($("samples").hidden)return;
