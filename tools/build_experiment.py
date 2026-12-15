@@ -42,7 +42,7 @@ def patch(stage, env):
         shutil.copyfile(PATCHES / name, stage / "rustc_incremental/src" / name)
     for name in ("isolation.rs", "groups.rs", "layout.rs"):
         shutil.copyfile(PATCHES / name, stage / "rustc_monomorphize/src" / name)
-    for name in ("stage.rs", "cleanup.rs"):
+    for name in ("stage.rs", "cleanup.rs", "journal.rs", "receipt.rs"):
         shutil.copyfile(PATCHES / name, stage / "rustc_interface/src" / name)
     for name in ("batch.rs", "lowering.rs"):
         shutil.copyfile(PATCHES / name, stage / "driver/src" / name)
@@ -75,7 +75,10 @@ def build(stage):
 
     def compile_crate(name, *args):
         print("Building", name, flush=True)
-        subprocess.run([rustc, "-Copt-level=3", "-Cprefer-dynamic", "-Cdebuginfo=0",
+        # The compiler loads the toolchain DLLs. The session launcher must
+        # also start from a normal shell with no toolchain bin on PATH.
+        dynamic = [] if name == "skyforge" else ["-Cprefer-dynamic"]
+        subprocess.run([rustc, "-Copt-level=3", *dynamic, "-Cdebuginfo=0",
                         "-Cstrip=debuginfo", "--crate-name", name, "-L", f"dependency={stage}",
                         *args], cwd=stage, check=True, env=dict(cfg, RUSTC_BOOTSTRAP=name))
 
@@ -108,11 +111,18 @@ def build(stage):
     for args in (["-vV"], ["--print", "sysroot"]):
         if benchmark.output(env, exe, *args) != benchmark.output(env, rustc, *args):
             raise RuntimeError(f"unexpected compiler identity for {args}")
+    launcher = stage / "skyforge.exe"
+    compile_crate("skyforge", "--edition=2021", PATCHES / "session.rs",
+                  "--extern", f"cargo_skyforge={library}", "-o", launcher)
+    if benchmark.output(env, launcher, "--version") != benchmark.output(env, BIN / "skyforge.exe", "--version"):
+        raise RuntimeError("unexpected experimental launcher version")
     DEST.mkdir(parents=True, exist_ok=True)
     for path in tools:
-        shutil.copy2(path, DEST / path.name)
+        if path.name != launcher.name:
+            shutil.copy2(path, DEST / path.name)
     shutil.copytree(runtime, DEST / runtime.name, dirs_exist_ok=True)
     exe.replace(DEST / exe.name)
+    launcher.replace(DEST / launcher.name)
     print(DEST / exe.name)
 
 

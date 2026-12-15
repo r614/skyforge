@@ -1,5 +1,6 @@
 """Check the isolated compiler and compare its output with the pinned rustc."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import hashlib
 import os
 from pathlib import Path
@@ -293,6 +294,57 @@ fn main() {
     print("Verified checkpoint refresh, immutable baselines, failed edits and busy or aliased counters")
 
 
+@contextmanager
+def hold_receipt(root, env):
+    """Run the same lifetime owner as the experimental session launcher."""
+    shutil.copyfile(PATCHES / "receipt.rs", root / "receipt.rs")
+    (root / "owner.rs").write_text("""
+#![feature(windows_by_handle)]
+mod receipt;
+use std::io::{BufRead, Seek, Write};
+fn main() {
+    let (mut f, token) = receipt::create().unwrap();
+    println!("{}", token);
+    println!("{}", std::env::temp_dir().join(format!("skyforge-link-{}.tmp", &token[..32])).display());
+    for command in std::io::stdin().lock().lines() {
+        match &*command.unwrap() {
+            "busy" => f.try_lock().unwrap(),
+            "release" => f.unlock().unwrap(),
+            "damage" => {
+                f.seek(std::io::SeekFrom::End(-1)).unwrap();
+                f.write_all(&[9, 8, 7]).unwrap();
+            }
+            "size" => (),
+            _ => panic!("unexpected command"),
+        }
+        println!("{}", f.metadata().unwrap().len());
+    }
+}
+""", encoding="utf-8")
+    subprocess.run(["rustc", "--crate-name", "owner", "owner.rs", "--edition=2024"],
+                   cwd=root, env=dict(env, RUSTC_BOOTSTRAP="owner"), check=True)
+    with subprocess.Popen([root / "owner.exe"], cwd=root, env=env, text=True,
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+        token = proc.stdout.readline().strip()
+        path = Path(proc.stdout.readline().strip())
+        if len(token) != 56 or not path.is_file():
+            raise RuntimeError("could not open session receipt")
+        env["SKYFORGE_LINK_RECEIPT"] = token
+
+        def command(text):
+            proc.stdin.write(text + "\n")
+            proc.stdin.flush()
+            return int(proc.stdout.readline())
+
+        try:
+            yield command
+        finally:
+            env.pop("SKYFORGE_LINK_RECEIPT")
+            proc.stdin.close()
+            if proc.wait(timeout=10) or path.exists():
+                raise RuntimeError("session receipt survived shutdown")
+
+
 def object_test(root):
     driver = DEST / "skyforge-rustc.exe"
     env = dict(benchmark.environment(STABLE), SKYFORGE_TRACE="1")
@@ -303,7 +355,7 @@ def object_test(root):
     exe = root / f"objects{extra}.exe"
 
     def compile(number, mode, *, reserve=None, functions=72, opt="-O", step=None, busy=False,
-                require_fresh=False, missing_lib=False):
+                require_fresh=False, missing_lib=False, history=None):
         # The expected answer comes from the test environment, so a stale
         # program with matching stale constants cannot pass.
         terms = "+".join(f"m{i}::f()" for i in range(functions))
@@ -338,6 +390,16 @@ def object_test(root):
         if step is not None and measurement(result.stderr, "checkpoint_step") != dict(checkpoint_step=step):
             raise RuntimeError(f"missed expected batch checkpoint step {step} at {number}")
         digest = measurement(result.stderr, "digested", "generated")
+        journal = measurement(result.stderr, "compared", "matching", "renamed")
+        if history is not None:
+            if not journal or journal["compared"] < 32:
+                raise RuntimeError("missing link input comparison")
+            if ((journal["matching"] > 0) != (history in ("repeat", "revert"))
+                    or (journal["renamed"] > 0) != (history in ("revert", "reset"))
+                    or (history == "reset" and journal["renamed"] != journal["compared"])):
+                raise RuntimeError(f"unexpected {history} history at {number}: {journal}")
+        elif journal:
+            raise RuntimeError("used a link receipt without a valid owner")
         if reserve == "digest" and not busy:
             if not digest or digest["digested"] < 32:
                 raise RuntimeError(f"incomplete object naming at {number}: {digest}")
@@ -345,7 +407,7 @@ def object_test(root):
                 raise RuntimeError("trusted a fresh object without an LLVM decision")
             if require_fresh and not digest["generated"]:
                 raise RuntimeError("missing fresh LLVM input for reversion check")
-        elif digest:
+        elif digest and not journal:
             raise RuntimeError("took the digest path without a reservation")
         if mode == "prefetch":
             counters = measurement(result.stderr, "hir_prefetched", "index_us", "prefetch_us")
@@ -493,6 +555,40 @@ def object_test(root):
     compile(40, "fused", **digest, step=1, missing_lib=True)
     compile(39, "fused", **digest, step=2)
     compile(41, "stock")
+    def tracked(n, step, history=None, *, missing_lib=False):
+        return compile(n, "overlap", reserve="journal", step=step, history=history, missing_lib=missing_lib)
+
+    with hold_receipt(root, env) as book:
+        tracked(42, 0, "new")
+        size = book("size")
+        if size < 145 or size > 4096 * 33 + 112:
+            raise RuntimeError("unexpected session record size")
+        tracked(43, 1, "repeat")
+        tracked(42, 2, "revert")
+        tracked(42, 0, "revert")
+        tracked(44, 1, "repeat")
+        tracked(45, 2, missing_lib=True)
+        if book("size") != 40:
+            raise RuntimeError("retained a receipt after failed LINK")
+        tracked(44, 0, "new")
+        book("busy")
+        _, staged = tracked(46, 0)
+        book("release")
+        if staged:
+            raise RuntimeError("used a busy journal")
+        tracked(46, 0, "reset")
+        if book("size") != 40:
+            raise RuntimeError("a foreign link kept the old journal namespace")
+        tracked(47, 1, "new")
+        book("damage")
+        _, staged = tracked(48, 0)
+        if staged or book("size") != size + 2:
+            raise RuntimeError("used or modified a corrupt journal")
+    with hold_receipt(root, env):
+        tracked(48, 0, "new")
+        tracked(49, 1, "repeat")
+        compile(48, "overlap", reserve="tag", step=0)
+    print("Verified temporary link history, reversion, failed links, busy, corrupt and new sessions")
     if list(root.glob("*.--*")) or marker.exists():
         raise RuntimeError("a digest input or reservation survived linking")
     print("Verified incremental checkpoint reversion, competing reservations and stock interchange")

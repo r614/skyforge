@@ -13,6 +13,8 @@ use rustc_session::{
 use rustc_structures::CrateType;
 #[path = "cleanup.rs"]
 mod cleanup;
+#[path = "journal.rs"]
+mod journal;
 pub use cleanup::Pending;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -25,15 +27,16 @@ use std::{
 
 enum Reservation {
     Directory(PathBuf),
-    Tag(PathBuf, &'static str),
+    Tag(PathBuf, String),
 }
 
 static OWNED: Mutex<Option<Reservation>> = Mutex::new(None);
+static JOURNAL: Mutex<Option<journal::Journal>> = Mutex::new(None);
 
 // The pinned compiler only generates alphanumeric invocation tags. Two
 // hyphens cannot collide with it. Check *all* directory entries, including
 // aliases and non-UTF-8 names. Punctuation needs no case folding on NTFS.
-fn reserve_tag(out: &Path, tag: &'static str) -> Option<Reservation> {
+fn reserve_tag(out: &Path, tag: &str) -> Option<Reservation> {
     let marker = out.join(".sf-temporaries");
     fs::create_dir(&marker).ok()?;
     let vacant = fs::read_dir(out).is_ok_and(|mut entries| {
@@ -48,7 +51,7 @@ fn reserve_tag(out: &Path, tag: &'static str) -> Option<Reservation> {
         })
     });
     if vacant {
-        Some(Reservation::Tag(marker, tag))
+        Some(Reservation::Tag(marker, tag.to_owned()))
     } else {
         let _ = fs::remove_dir(marker);
         None
@@ -92,6 +95,12 @@ pub fn reserve(config: &Config) {
             rustc_incremental::graph::digest_link(reserved.is_some());
             reserved
         }
+        Ok("journal") => journal::Journal::begin().and_then(|(journal, tag)| {
+            let reservation = reserve_tag(out, &tag)?;
+            *JOURNAL.lock().unwrap() = Some(journal);
+            rustc_incremental::graph::digest_link(true);
+            Some(reservation)
+        }),
         Ok("tag" | "group" | "delta") => reserve_tag(out, "--"),
         _ => None,
     };
@@ -111,8 +120,10 @@ pub use rustc_incremental::graph::digest_reserved;
 
 /// Use rustc's original randomized names if the reservation failed.
 pub fn unreserved_digest() -> bool {
-    env::var("SKYFORGE_OBJECT_STAGE").as_deref() == Ok("digest")
-        && !rustc_incremental::graph::digest_reserved()
+    matches!(
+        env::var("SKYFORGE_OBJECT_STAGE").as_deref(),
+        Ok("digest" | "journal")
+    ) && !rustc_incremental::graph::digest_reserved()
 }
 
 // Name the exact LINK input. The name is scoped to the current invocation's
@@ -120,6 +131,11 @@ pub fn unreserved_digest() -> bool {
 /// Hold the checked source against writes and renames through native
 /// materialization. Reject redirections even inside a trusted target.
 pub fn digest_name(path: &Path, name: &str) -> io::Result<(fs::File, String)> {
+    let (file, digest) = native_hash(path, name, "o")?;
+    Ok((file, format!("-h{}", digest.to_hex())))
+}
+
+fn native_hash(path: &Path, name: &str, ext: &str) -> io::Result<(fs::File, blake3::Hash)> {
     const FILE_SHARE_READ: u32 = 1;
     const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     let mut input = fs::File::options()
@@ -133,10 +149,13 @@ pub fn digest_name(path: &Path, name: &str) -> io::Result<(fs::File, String)> {
     }
     let mut hash = blake3::Hasher::new();
     hash.update(name.as_bytes()).update(&[0]);
+    if ext != "o" {
+        hash.update(ext.as_bytes()).update(&[0]);
+    }
     if io::copy(&mut input, &mut hash)? != meta.len() {
         return Err(io::Error::other("incomplete native object"));
     }
-    Ok((input, format!("-h{}", hash.finalize().to_hex())))
+    Ok((input, hash.finalize()))
 }
 
 /// Keep the synthesized symbol list disjoint across link modes as well.
@@ -156,18 +175,28 @@ fn digest_inputs(
     mut names: DigestInputs,
     move_if_vacant: fn(&Path, &Path) -> bool,
 ) -> io::Result<()> {
+    let mut journal = JOURNAL.lock().unwrap().take();
     let prior = match rustc_session::output::out_filename(
         sess,
         CrateType::Executable,
         outputs,
         info.local_crate_name,
     ) {
-        OutFileName::Real(path) => path.metadata().and_then(|m| m.modified()).ok(),
+        OutFileName::Real(path) => {
+            if let Some(entry) = &mut journal {
+                entry.bind(&path);
+            }
+            path.metadata().and_then(|m| m.modified()).ok()
+        }
         _ => None,
     };
     let mut digested = 0;
     let mut generated = 0;
     let stage = current().expect("missing digest reservation");
+    let mut compared = 0;
+    if journal.is_some() && !names.copied.is_empty() {
+        return Err(io::Error::other("cannot journal pre-named inputs"));
+    }
     for module in modules
         .modules
         .iter_mut()
@@ -197,18 +226,27 @@ fn digest_inputs(
             // Preserve one stable path only for a newly generated LLVM object
             // that is strictly newer than the image. The coarse-clock check
             // in prepare() still applies. A reversion cannot take that path.
-            if ext == "o"
+            let new = ext == "o"
                 && names.fresh.contains(&module.name)
                 && prior.is_some_and(|time| {
                     path.metadata()
                         .and_then(|m| m.modified())
                         .is_ok_and(|t| t > time)
-                })
-            {
+                });
+            let name = if let Some(entry) = &mut journal {
+                let hash = native_hash(path, &module.name, ext)?.1;
+                compared += 1;
+                if entry.stable(&hash, new) {
+                    generated += usize::from(new);
+                    continue;
+                }
+                format!("-h{}", hash.to_hex())
+            } else if new {
                 generated += 1;
                 continue;
-            }
-            let name = digest_name(path, &module.name)?.1;
+            } else {
+                digest_name(path, &module.name)?.1
+            };
             let target = outputs.temp_path_ext_for_cgu(ext, &name);
             if !move_if_vacant(path, &target) {
                 return Err(io::Error::other("cannot reserve an immutable object name"));
@@ -222,8 +260,22 @@ fn digest_inputs(
     }
     if env::var_os("SKYFORGE_TRACE").is_some() || env::var_os("SKYFORGE_SESSION_TRACE").is_some() {
         eprintln!("skyforge: measurements digested={digested} generated={generated}");
+        if let Some(entry) = &journal {
+            eprintln!(
+                "skyforge: measurements compared={compared} matching={} renamed={digested}",
+                entry.matched
+            );
+        }
     }
+    *JOURNAL.lock().unwrap() = journal;
     Ok(())
+}
+
+/// Call only after LINK has completed without errors.
+pub fn linked() {
+    if let Some(entry) = JOURNAL.lock().unwrap().take() {
+        entry.commit();
+    }
 }
 
 /// Expected parent of the compiler's temporary outputs.
@@ -243,12 +295,11 @@ pub fn separate() -> bool {
 }
 
 /// Reflect the reserved spelling when finding the native symbol list.
-pub fn suffix() -> &'static str {
+pub fn suffix() -> String {
     match OWNED.lock().unwrap().as_ref() {
-        Some(Reservation::Directory(_)) => ".sf.rcgu.o",
-        Some(Reservation::Tag(_, "--d")) => ".--d.rcgu.o",
-        Some(Reservation::Tag(..)) => ".--.rcgu.o",
-        None => ".sf.o",
+        Some(Reservation::Directory(_)) => ".sf.rcgu.o".into(),
+        Some(Reservation::Tag(_, tag)) => format!(".{tag}.rcgu.o"),
+        None => ".sf.o".into(),
     }
 }
 
@@ -260,7 +311,7 @@ pub(crate) fn names(
 ) -> (Option<PathBuf>, Option<String>) {
     match OWNED.lock().unwrap().as_ref() {
         Some(Reservation::Directory(dir)) => (Some(dir.clone()), Some("sf".into())),
-        Some(Reservation::Tag(_, tag)) => (temps, Some((*tag).into())),
+        Some(Reservation::Tag(_, tag)) => (temps, Some(tag.clone())),
         None => (temps, random),
     }
 }
@@ -401,6 +452,8 @@ pub fn prepare(
         return true;
     }
 
+    // The link will see an unrecorded path. Forget the entire receipt.
+    JOURNAL.lock().unwrap().take();
     let id = now
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or_default()
@@ -437,6 +490,7 @@ pub fn pending(modules: &CompiledModules) -> Pending {
 /// Remove only the empty directory we created. Never remove a peer's files.
 pub fn clear() {
     rustc_incremental::graph::digest_link(false);
+    JOURNAL.lock().unwrap().take();
     if let Some(Reservation::Directory(path) | Reservation::Tag(path, _)) =
         OWNED.lock().unwrap().take()
     {

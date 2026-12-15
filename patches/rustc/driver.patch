@@ -67,17 +67,20 @@ diff --git a/driver/src/main.rs b/driver/src/main.rs
          if self.trace {
              cpu::report("joined");
              eprintln!(
-@@ -402,7 +422,9 @@
+@@ -402,7 +422,12 @@
          } else {
              modules
          };
 +        let pending = rustc_interface::stage::pending(&modules);
          self.inner.link(sess, modules, info, metadata, outputs);
++        if sess.dcx().has_errors_or_delayed_bugs().is_none() {
++            rustc_interface::stage::linked();
++        }
 +        drop(pending);
          if self.trace {
              eprintln!(
                  "skyforge: backend phase_slot={} link_wait_us={} link_us={}",
-@@ -505,6 +527,7 @@
+@@ -505,6 +530,7 @@
              }
          }
      }
@@ -93,7 +96,7 @@ diff --git a/driver/src/link.rs b/driver/src/link.rs
          .file_name()?
          .to_str()?
 -        .strip_suffix(".sf.o")?
-+        .strip_suffix(rustc_interface::stage::suffix())?
++        .strip_suffix(rustc_interface::stage::suffix().as_str())?
          .rsplit_once('.')?
          .0;
 -    let path = first.with_file_name(format!("{stem}.sf.symbols.o"));

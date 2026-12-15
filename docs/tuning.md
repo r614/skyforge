@@ -297,6 +297,62 @@ reported three full links. The next four reported twelve incremental
 updates. The single complete save during those five waves retained 254
 of 256 objects in every worktree.
 
+### Remembering link inputs in a session
+
+Which objects are fresh changes as edits move between functions.
+The first journal prototype held a record of the previous link for
+the lifetime of the experimental launcher. Each compiler took a
+[nonblocking claim](https://doc.rust-lang.org/std/fs/struct.File.html#method.try_lock)
+on a [temporary file](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew)
+and checked its volume, file identity, single link, header, length and
+checksum. The launcher requested deletion on close. This experiment
+assumes a trusted local build and private targets.
+
+The compiler compared BLAKE3 fingerprints of the exact executable, ILK
+and canonical output path. It recorded the ordered native input hashes
+and which ones had used digest names, 8,560 bytes for 256 inputs.
+The compiler invalidated the record before linking and published it
+only on success. A missing record assigned a new namespace. A busy or
+damaged record used rustc's private temporary names and a full save.
+No recorded value could grant a compiler cache hit or skip linking.
+
+All rows used three worktrees. Entry times are separate. The four totals
+sum six edited waves in seconds. A previous checkpoint remained eligible
+across session shutdown. The measurements include switching between
+ordinary and moving edits.
+
+| Edits | Staging | Entry | Wall median | Wall total | CPU total | rustc CPU | Link CPU | Peak private GiB |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| Moving after local | [Journal](results/windows/tuning/journal256-move3.jsonl) | 22.31 | 4.71 | 54.22 | 324.72 | 311.38 | 5.88 | 3.16 |
+| Moving | [Tag](results/windows/tuning/journal256-tag3.jsonl) | 6.57 | 4.36 | 33.19 | 94.00 | 81.70 | 5.58 | 3.22 |
+| Moving | [Fused](results/windows/tuning/journal256-fused3.jsonl) | 7.13 | 4.54 | 27.22 | 98.19 | 79.02 | 12.95 | 3.08 |
+| Moving | [Journal](results/windows/tuning/journal256-again3.jsonl) | 6.52 | 4.54 | 27.44 | 93.27 | 82.38 | 4.80 | 3.08 |
+| Local after moving | [Journal](results/windows/tuning/journal256-local3.jsonl) | 19.05 | 4.18 | 38.69 | 199.56 | 187.67 | 5.02 | 3.10 |
+
+Against fused staging the journal saved 8.15 s of linker CPU and used
+3.36 s more compiler CPU in the two steady moving runs. Median latency
+was unchanged. Scanning the image, ILK and native inputs costs time.
+The tag run includes an 11.47 s wave. The other five took 4.24–4.45 s.
+
+Switching fixtures was much more expensive. Only 42 of 256 CGUs were
+eligible for the copy batch. The opening build deferred its save and
+repeated that expensive code generation on the next two edits. Those
+edits took 17.94 and 17.93 s. Switching back also repeated the expensive
+build once. A low median alone would have hidden both regressions.
+
+To repeat the series, use `tools/scaling.py run` with
+`--count 3 --rounds 6 --modes session --timeline --cpu-profile --incremental-link`.
+Start from an ordinary checkpoint with both deferrals available.
+In order, use `--first-edit` 7670, 7677, 7684, 7691 and 7698.
+Add `--edit-pattern reshape` to the first four. Use
+`--graph-writes checkpoint --object-batch overlap --stage-objects journal`
+for the journal rows. The tag and fused flags follow the preceding section.
+A [diagnostic repeat](results/windows/tuning/journal256-probe3.jsonl)
+added `--diagnose` at 7705 with moving edits. Its opening command took
+39.39 s after the flag change. LINK reported three full links on entry
+and incremental updates on all 18 edited commands. The two full saves
+each preserved 753 of 768 previous objects by file identity.
+
 ### Keeping a concurrent reader alive
 
 The [1.85 compiler](https://github.com/rust-lang/rust/blob/1.85.0/compiler/rustc_incremental/src/persist/fs.rs)

@@ -901,11 +901,16 @@ corresponding hook.
 * `--graph-writes control|compare|verify|checkpoint` selects the save policy.
 * `--object-batch control|after|overlap|fused` selects the copy strategy.
   The fused strategy requires digest staging.
-* `--stage-objects [directory|tag|group|delta|digest]` requires
+* `--stage-objects [directory|tag|group|delta|digest|journal]` requires
   `--incremental-link`. The default uses a directory. The
   [tag variant](tuning.md#changing-only-the-temporary-filename) keeps
-  rustc's existing directory. The checkpoint writer requires digest
-  staging whenever incremental linking is enabled.
+  rustc's existing directory. The checkpoint writer requires digest or
+  [journal staging](tuning.md#remembering-link-inputs-in-a-session)
+  whenever incremental linking is enabled. Journal runs record
+  `input_history` for each compiler. A null entry means the reservation
+  was unavailable. Each entry counts comparisons, ordinary names retained
+  by comparison and inputs given a digest name. Only a separate
+  `--diagnose` run reports LINK's actual decision.
 
 Keep the same layout for priming and measurement unless measuring a switch.
 

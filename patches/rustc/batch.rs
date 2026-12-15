@@ -408,8 +408,10 @@ impl WriteBackendMethods for Batch {
         {
             let digest = stage::digest_reserved();
             let p = Arc::new(Plan {
-                direct: (digest && env::var("SKYFORGE_BATCH_CGU").as_deref() == Ok("fused"))
-                    .then(|| (0..copies.len()).map(|_| OnceLock::new()).collect()),
+                direct: (digest
+                    && env::var("SKYFORGE_OBJECT_STAGE").as_deref() == Ok("digest")
+                    && env::var("SKYFORGE_BATCH_CGU").as_deref() == Ok("fused"))
+                .then(|| (0..copies.len()).map(|_| OnceLock::new()).collect()),
                 fresh: if digest {
                     todo.iter().map(|m| m.name().to_owned()).collect()
                 } else {

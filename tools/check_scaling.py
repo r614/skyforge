@@ -188,13 +188,25 @@ class Scaling(unittest.TestCase):
         self.assertEqual(scaling.experiment(args), dict(SKYFORGE_OBJECT_STAGE="digest",
                                                         SKYFORGE_GRAPH_WRITES="checkpoint",
                                                         SKYFORGE_BATCH_CGU="overlap"))
+        args.stage_objects = "journal"
+        self.assertEqual(scaling.experiment(args)["SKYFORGE_OBJECT_STAGE"], "journal")
         args.object_batch = "fused"
+        with self.assertRaises(ValueError):
+            scaling.experiment(args)
+        args.stage_objects = "digest"
         self.assertEqual(scaling.experiment(args)["SKYFORGE_BATCH_CGU"], "fused")
         scaling.check_digest_inputs([None, dict(digested=52, generated=2)], 2)
         for case in ([], [dict(digested=1)], [dict(digested=0, generated=0)],
                      [dict(digested=-1, generated=3)], [dict(digested=True, generated=3)]):
             with self.assertRaises(ValueError):
                 scaling.check_digest_inputs(case, 1)
+        sample = dict(compared=256, matching=254, renamed=1)
+        scaling.check_history([None, sample, dict(sample, matching=0, renamed=0)], 3)
+        for case in ([], [dict(compared=1)], [dict(sample, compared=0)],
+                     [dict(sample, renamed=-1)], [dict(sample, matching=True)],
+                     [dict(sample, renamed=3)], [dict(sample, renamed=1.0)]):
+            with self.assertRaises(ValueError):
+                scaling.check_history(case, 1)
         args.stage_objects = "directory"
         args.graph_writes = None
         with self.assertRaises(ValueError):
