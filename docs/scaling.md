@@ -296,7 +296,9 @@ With `--edit-pattern reshape`, the same edits add and remove conditions
 that also affect a second input per function. Padding keeps downstream
 source offsets fixed. With `--edit-pattern extract` the guarded version
 also moves part of the original implementation into a private helper.
-This changes the item set and moves the following source lines. Each
+This changes the item set and moves the following source lines.
+`--edit-pattern module` moves the same helper into a private submodule
+on odd rounds and restores the original body on even rounds. Each
 worktree changes a single source file on each timed edit.
 
 The checks run both inputs per function after each edited build. These

@@ -46,6 +46,23 @@ def replace(source, needle, new):
     return source.replace(needle, new)
 
 
+def separate(source, name, imports, *, method=False):
+    """Move the fixture's extracted helper out of its parent into a submodule."""
+    indent = b"    " if method else b""
+    start = b"\n" + indent + b"fn " + name + b"("
+    end = b"\n" + indent + b"}\n"
+    if source.count(start) != 1:
+        raise RuntimeError("expected one extracted helper")
+    parent, function = source.split(start)
+    body, brace, tail = function.partition(end)
+    if not brace:
+        raise RuntimeError("missing end of extracted helper")
+    call = (b"Self::" if method else b"") + name + b"("
+    parent = replace(parent, call, b"implementation::" + name + b"(")
+    return (parent + tail + b"\nmod implementation {\n    use super::{" + imports
+            + b"};\n    pub(super) fn " + name + b"(" + body + end + b"}\n")
+
+
 class File:
     """Restore only the exact bytes we put in a private regular file."""
     def __init__(self, path, original):
@@ -91,7 +108,7 @@ def rotation(base, tree, project, original, index, first, pattern):
         # Padding prevents a change of guard from shifting all later source positions.
         def stage(trial):
             (x, y, z), flags = values(index, first, trial, pattern != "rotate")
-            split = flags if pattern == "extract" else 0
+            split = flags if pattern in ("extract", "module") else 0
 
             def guard(bit, text):
                 return text if flags & bit else " " * len(text)
@@ -103,7 +120,10 @@ def rotation(base, tree, project, original, index, first, pattern):
 
 fn compare_lowercase(a: &str, b: &str, limit: usize) -> Option<usize> {
 """ + project.needle)
-            a.write(replace(original, project.needle, probe.replace("@value", x)).encode())
+            distance = replace(original, project.needle, probe.replace("@value", x)).encode()
+            if pattern == "module" and split & 1:
+                distance = separate(distance, b"compare_lowercase", b"cmp, mem")
+            a.write(distance)
 
             case = '        "skyforge"' + guard(2, " if count & 1 != 0") + f' => 0x{y},\n'
             needle = '        "second" | "seconds" => 1,'
@@ -114,6 +134,8 @@ fn compare_lowercase(a: &str, b: &str, limit: usize) -> Option<usize> {
 
 fn time_with_unit(count: u64, right: &str) -> Option<Duration> {
     let factor = match right {""")
+                if pattern == "module":
+                    duration = separate(duration, b"time_with_unit", b"Duration")
             b.write(duration)
 
             cond = 'url.host_str() == Some("skyforge.invalid")' + guard(4, ' && url.scheme() == "https"')
@@ -126,6 +148,8 @@ fn time_with_unit(count: u64, right: &str) -> Option<Duration> {
     }
 
     fn canonicalize(mut url: Url) -> CargoResult<CanonicalUrl> {""")
+                if pattern == "module":
+                    canonical = separate(canonical, b"canonicalize", b"CanonicalUrl, CargoResult, Url", method=True)
             c.write(canonical)
             expected.write(f"{x} {y} {z} {flags:x}".encode())
 

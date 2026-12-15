@@ -689,7 +689,7 @@ def summaries(path):
     count = info["agents"]
     pattern = info.get("edit_pattern", "single")
     if (info["rounds"] < 1 or not 1 <= count <= 32 or not info["modes"]
-            or pattern not in ("single", "rotate", "reshape", "extract")
+            or pattern not in ("single", "rotate", "reshape", "extract", "module")
             or (pattern != "single" and info["project"] != "cargo")
             or len(set(info["modes"])) != len(info["modes"])
             or not set(info["modes"]).issubset(TARGETS)
@@ -808,8 +808,8 @@ def main():
     measure.add_argument("--count", type=int, required=True)
     measure.add_argument("--rounds", type=int, default=6)
     measure.add_argument("--first-edit", type=int, default=1)
-    measure.add_argument("--edit-pattern", choices=("single", "rotate", "reshape", "extract"), default="single",
-                         help="edit one function, rotate among three, change branches or extract helpers in Cargo")
+    measure.add_argument("--edit-pattern", choices=("single", "rotate", "reshape", "extract", "module"),
+                         default="single", help="choose the Cargo fixture's function and module changes")
     measure.add_argument("--cpu-profile", action="store_true")
     measure.add_argument("--timeline", action="store_true",
                          help="record Job and system counters every 250 ms for diagnosing stalls")

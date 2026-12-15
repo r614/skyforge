@@ -38,10 +38,10 @@ class Scaling(unittest.TestCase):
             base, tree = Path(tmp).resolve() / "base", Path(tmp).resolve() / "tree"
             p = scaling.oss.PROJECTS["cargo"]
             sources = (p.source, rotating.SPAN, rotating.URL)
-            original = p.needle + "\n"
-            contents = {p.source: (p.replacement.replace("@value", "000000") + "\n").encode(),
-                        rotating.SPAN: b'    let factor = match right {\n        "second" | "seconds" => 1,\n',
-                        rotating.URL: b'        let mut url = url.clone();\n        Ok(CanonicalUrl(url))\n',
+            original = p.needle + "\n}\n"
+            contents = {p.source: (p.replacement.replace("@value", "000000") + "\n}\n").encode(),
+                        rotating.SPAN: b'    let factor = match right {\n        "second" | "seconds" => 1,\n    };\n}\n',
+                        rotating.URL: b'        let mut url = url.clone();\n        Ok(CanonicalUrl(url))\n    }\n}\n',
                         p.tests: p.assertion.encode(), "skyforge.expected": b"000000"}
             for root in (tree, base):
                 (root / "src/util").mkdir(parents=True)
@@ -51,7 +51,7 @@ class Scaling(unittest.TestCase):
             def state():
                 return {name: (tree / name).read_bytes() for name in contents}
 
-            for pattern in ("rotate", "reshape", "extract"):
+            for pattern in ("rotate", "reshape", "extract", "module"):
                 with rotating.rotation(base, tree, p, original, 0, 10, pattern) as stage:
                     stage(0)
                     before = state()
@@ -61,7 +61,12 @@ class Scaling(unittest.TestCase):
                         self.assertEqual([name for name in sources if after[name] != before[name]],
                                          [sources[rotating.site(0, t)]])
                         self.assertEqual(all(len(before[n]) == len(after[n]) for n in sources),
-                                         pattern != "extract")
+                                         pattern not in ("extract", "module"))
+                        for i, name in enumerate(sources):
+                            has_module = pattern == "module" and t % 2 == 1 and i == rotating.site(0, t)
+                            self.assertEqual(b"mod implementation {" in after[name], has_module)
+                            self.assertEqual(b"implementation::" in after[name], has_module)
+                            self.assertEqual(b"pub(super) fn" in after[name], has_module)
                         self.assertEqual(after[p.tests], before[p.tests])
                         stage(t)
                         self.assertEqual(state(), after)
