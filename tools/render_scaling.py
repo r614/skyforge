@@ -184,6 +184,13 @@ section{background:white;border:1px solid #d9e1e6;border-radius:13px;margin-bott
 .heading{display:flex;align-items:baseline;gap:13px;justify-content:space-between;flex-wrap:wrap}
 .choices{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap;margin-top:15px}
 .choices label{max-width:100%}select{max-width:100%}#total td,#total th{text-align:right}
+#overview{margin:15px 0;border:1px solid #ccd9dd;border-radius:10px;background:white;padding:14px 18px}
+#overview summary{font-weight:620;cursor:pointer;color:#145f5b}
+#overview th:first-child,#overview td:first-child{text-align:left}
+#overview button{border:0;padding:3px 0;text-align:left;font-weight:590;color:#126765;text-decoration:underline;
+text-decoration-color:#a2c6c3;text-underline-offset:3px}
+#overview small{display:block;line-height:1.5;margin-top:12px}
+#overview tbody tr:hover,#overview tr:focus-within{background:#f3f8fa}
 .group{margin-top:18px;padding-top:12px;border-top:1px solid #e1e8ed}.group strong{display:block;margin-bottom:8px}
 .row{display:grid;grid-template-columns:140px minmax(60px,1fr) 98px 88px;align-items:center;gap:8px;margin:9px 0}
 .bar{position:relative;background:#edf2f5;height:15px;border-radius:3px}.fill{background:var(--color);height:100%;border-radius:3px}
@@ -218,6 +225,20 @@ font-size:12px;gap:4px}button,select{padding:8px 7px;font-size:12px}#cases{gap:4
 </style></head><body><main>
 <header><b>Skyforge / Build measurements</b><small id="host"></small></header>
 <h1>Concurrent warm builds</h1>
+<details id="overview" hidden>
+<summary>Compare wall time, CPU and memory across workloads</summary>
+<div class="choices">
+<label>Worktrees <select id="compareWidth"></select></label>
+<label>Compare Skyforge with <select id="compareBase"><option value="cargo">Cargo</option>
+<option value="sccache">sccache</option></select></label>
+<label><input type="checkbox" id="withEntry"> Include opening build</label></div>
+<small id="compareHelp"></small>
+<div class="scroll"><table aria-describedby="compareHelp"><thead><tr>
+<th>Workload</th><th>Skyforge link</th><th>Waves</th><th>Wall</th><th>Job CPU</th>
+<th>rustc CPU</th><th>Peak private</th></tr></thead><tbody id="compareRows"></tbody></table></div>
+<small>Choose a workload for the individual measurements. Each row has its own control.
+MSVC incremental links are for development. The 64-unit studies change code generation in every mode.</small>
+</details>
 <div class="choices">
 <label id="studyLabel">Edit pattern <select id="study"></select></label>
 <label id="linkageLabel">Comparison <select id="linkage"></select></label></div>
@@ -294,6 +315,46 @@ const studyNames={local:"Local edit",module:"Add or remove a module",pool:"Modul
  feedback:"Local edit · compiler feedback",function64:"Isolate a function · 64 units",feedback64:"Compiler feedback · 64 units"};
 for(const item of studies)$("study").add(new Option(studyNames[item.study],item.study));
 $("studyLabel").hidden=studies.length===1;
+function compareWorkloads(){
+ const width=Number($("compareWidth").value),control=$("compareBase").value,entry=$("withEntry").checked;
+ const name=modes[control][0];
+ $("compareHelp").textContent=name+" divided by Skyforge. Values above 1× favor Skyforge. Times sum all edit waves"+
+  (entry?" and the opening build":"")+". Memory uses the highest sampled private bytes in those waves. Unchanged builds are excluded.";
+ const body=$("compareRows");body.replaceChildren();
+ for(const item of studies){
+  const rows=item.runs.filter(r=>r.agents===width&&(r.scenario==="edit"||(entry&&r.scenario==="open")));
+  for(const linkage of new Set(rows.map(r=>r.linkage))){
+   const waves=mode=>rows.filter(r=>r.linkage===linkage&&r.mode===mode).flatMap(r=>r.waves);
+   const base=waves(control),session=waves("session");
+   const tr=body.insertRow(),action=document.createElement("button");
+   action.textContent=studyNames[item.study];
+   action.setAttribute("aria-label",action.textContent+" · "+linkage+" · "+width+" worktrees");
+   action.onclick=()=>{
+    $("study").value=item.study;chooseStudy();$("linkage").value=linkage;
+    $("width").value=width;$("metric").value="wall_s";
+    const tab=document.querySelector('[data-case="edit"]');
+    tab.click();$("overview").open=false;tab.focus({preventScroll:true});
+    $("overview").scrollIntoView({block:"start"});
+   };
+   tr.insertCell().append(action);
+   tr.insertCell().textContent=linkage==="incremental"?"MSVC incremental":"Compact";
+   tr.insertCell().textContent=session.length;
+   for(const field of ["wall_s","cpu_s","compiler_cpu_s","peak_private_gib"]){
+    const cost=items=>items.reduce((n,w)=>field==="peak_private_gib"?Math.max(n,w[field]):n+w[field],0);
+    const a=cost(base),b=cost(session),cell=tr.insertCell(),unit=field==="peak_private_gib"?" GiB":" s";
+    cell.textContent=a>0&&b>0?(a/b).toFixed(2)+"×":"—";
+    cell.title=name+" "+a.toFixed(2)+unit+" / Skyforge "+b.toFixed(2)+unit;
+    cell.className=a>0&&b>0?(a>b?"up":a<b?"down":""):"";
+   }
+  }
+ }
+}
+if(studies.length>1){
+ const sizes=[...new Set(studies.flatMap(s=>s.runs.map(r=>r.agents)))].sort((a,b)=>b-a);
+ for(const width of sizes)$("compareWidth").add(new Option(width,width));
+ for(const name of ["compareBase","compareWidth","withEntry"])$(name).onchange=compareWorkloads;
+ $("overview").hidden=false;compareWorkloads();
+}
 function chooseStudy(){
  data=studies.find(item=>item.study===$("study").value);
  const chosen=$("metric").value;

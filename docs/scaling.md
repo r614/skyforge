@@ -285,6 +285,62 @@ checkouts after the pool study. Run `tools/scaling.py prime` with
 `--count 3 --rounds 2 --first-edit 7315 --edit-pattern module --cgu-groups pool --diagnose --cpu-profile`.
 Pass the same `--root` to both. Diagnostic timings are separate.
 
+### Keeping a link incremental across module edits
+
+We repeated the full module experiment with the shared placement hint
+and the experimental MSVC linker. The compiler now preserves
+[the original object names for LINK](tuning.md#keeping-link-incremental-after-a-module-change)
+when one group gains or loses a helper. Only the Skyforge runs changed
+linker settings. The median test program grew from 10.60 to 29.16 MiB.
+This setting is for development.
+
+Each row covers six synchronized warm edits. Time and CPU values are
+seconds. Wall and CPU columns are medians across waves. Memory is the
+median peak private allocation in GiB across all worktrees. The p95
+covers the individual build commands.
+
+| Worktrees | Mode | Wall | Job CPU | rustc CPU | Linker CPU | Private GiB | p95 | Wall total |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| [3](results/windows/tuning/delta256-wide3.jsonl) | Cargo | 15.09 | 200.18 | 194.86 | 2.61 | 3.63 | 15.24 | 90.57 |
+| | sccache | 15.13 | 202.25 | 196.92 | 2.62 | 3.62 | 16.47 | 91.98 |
+| | Skyforge | **5.24** | 18.80 | 16.56 | 0.72 | 3.23 | 5.32 | 31.48 |
+| [5](results/windows/tuning/delta256-wide5.jsonl) | Cargo | 22.55 | 347.28 | 337.54 | 5.02 | 5.88 | 22.72 | 139.14 |
+| | sccache | 22.36 | 347.49 | 337.42 | 5.20 | 5.93 | 22.40 | 134.56 |
+| | Skyforge | **6.59** | 40.34 | 36.30 | 1.62 | 5.38 | 6.68 | 39.75 |
+| [10](results/windows/tuning/delta256-wide10.jsonl) | Cargo | 41.95 | 727.22 | 698.72 | 15.36 | 11.44 | 56.17 | 264.31 |
+| | sccache | 41.28 | 730.22 | 699.71 | 15.93 | 11.43 | 42.77 | 250.49 |
+| | Skyforge | **10.30** | 112.54 | 99.76 | 4.49 | 10.55 | 12.01 | 64.66 |
+
+Relative to Cargo, median elapsed time improved **2.88×, 3.42× and
+4.07×**. The 56.90 s Cargo wave remains in the ten-way total.
+The ratios of total job CPU were **10.73×, 8.61× and 6.44×**. At
+three worktrees the six waves used 1,205.28 CPU seconds in Cargo
+and 112.34 in Skyforge. In that same comparison an individual
+Skyforge command still took 5.07 seconds at p50.
+
+The first command on each set of prepared targets is separate.
+
+| Worktrees | Cargo, s | sccache, s | Skyforge, s | Speedup over Cargo including opening and six edits |
+|---|---:|---:|---:|---:|
+| 3 | 15.48 | 15.60 | 10.27 | 2.54× |
+| 5 | 23.01 | 23.28 | 14.04 | 3.01× |
+| 10 | 42.13 | 42.66 | 26.31 | 3.37× |
+
+The compiler accepted the shared layout on entry in 17 checkouts.
+One donor already had a private plan. All 108 later edits used their
+own layouts. The profiler saw 18 nested LINK children on entry and
+none in the edited waves. Only the separate diagnostic run checks
+LINK's messages. Every changed executable passed its external check,
+and all 54 final test programs passed all 187 tests outside the timer.
+The 108 edited sccache requests were all uncacheable.
+
+For the ten-way comparison, a tenfold improvement would allow about
+4.19 seconds per wave. Even with all 24 logical CPUs working the entire
+time that allows only 100.67 CPU seconds. The compiler processes alone
+used 99.76 CPU seconds at the median, before allowing for Cargo, the
+linker or work that runs serially. The [ordinary edit measurements](#updated-measurements)
+have a much smaller time budget.
+
 ### One module change in ten worktrees
 
 In the [mixed comparison](results/windows/tuning/mixed256-wide10.jsonl),
@@ -530,6 +586,29 @@ the same offline report. Each study must include the same three modes.
 Each link setting in one study must cover the same widths. The viewer
 checks project, command, test list, machine settings and toolchain
 before presenting the studies separately.
+
+This example uses the recorded data. It needs no Rust installation.
+
+```powershell
+$results = 'docs/results/windows'
+$files = foreach ($n in 3, 5, 10) {
+    "$results/warm-$n.jsonl"
+    "$results/ilk-$n.jsonl"
+    foreach ($name in 'module256', 'pool256', 'delta256', 'unit64') {
+        "$results/tuning/$name-wide$n.jsonl"
+    }
+}
+foreach ($name in 'mixed256-wide10', 'feedback64-wide3', 'feedback256-wide10', 'feedback256-ilk10') {
+    $files += "$results/tuning/$name.jsonl"
+}
+python tools/render_scaling.py @files --collection --output comparison.html
+```
+
+Expand **Compare wall time, CPU and memory across workloads** to compare
+Skyforge against Cargo or sccache at a chosen width. The table uses
+totals for time and the maximum sampled private memory across the selected
+waves. It can include the first command on each warm target. Choose a
+workload to inspect individual samples, latencies and median wave costs.
 
 ### Storage and individual commands
 

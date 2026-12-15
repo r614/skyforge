@@ -157,7 +157,9 @@ test programs separately.
 * When every worktree [added or removed a Rust module](docs/scaling.md#adding-or-removing-a-module),
   an experimental compiler kept unrelated code in its previous codegen
   units. At ten worktrees, median wall time fell from 40.26 to 10.68
-  seconds. Ordinary edits inside a function saw much smaller gains.
+  seconds. With [incremental linking and the shared layout](docs/scaling.md#keeping-a-link-incremental-across-module-edits)
+  another run took 10.30 seconds versus 41.95 for Cargo and 41.28
+  for sccache. Ordinary edits inside a function saw much smaller gains.
 
 After [setting up the benchmark](docs/scaling.md#reproduce), run
 `python tools/bench_warm.py cargo --root target/sf-scale`.
