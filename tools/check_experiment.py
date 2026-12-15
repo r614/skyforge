@@ -100,6 +100,71 @@ fn main() {
     print("Verified failed-link cleanup preserves replacement names and other hard links")
 
 
+def phase_test(root):
+    """The driver must release its extra slot before asking for its link slot."""
+    import socket
+    from scaling import LIMIT_FIELDS, check_limits
+    work = root / "windows"
+    work.mkdir()
+    env = dict(benchmark.environment(STABLE), SKYFORGE_SESSION_DRIVER="1")
+    driver = DEST / "skyforge-rustc.exe"
+    args = ["main.rs", "--test", "--out-dir", ".", "--crate-name", "window", "-O",
+            "-Cincremental=inc", "-Cextra-filename=-abcd1234"]
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.settimeout(15)
+        token = f"--skyforge-link={listener.getsockname()[1]}:8"
+
+        def compile(phase, slots, n):
+            code = (f"#[test] fn version() {{ assert_eq!({n}, {n}); }}" if n
+                    else "pub const INVALID: i32 = true;")
+            (work / "main.rs").write_text(code, encoding="utf-8")
+            with subprocess.Popen([driver, token, *args], env=dict(env, SKYFORGE_PHASE_LIMIT=phase),
+                                  cwd=work, stderr=subprocess.PIPE, text=True) as child:
+                try:
+                    # A one-slot server. Only grant the link request after EOF
+                    # on the previous slot, just as the real broker would.
+                    for _ in range(slots):
+                        channel, _ = listener.accept()
+                        with channel:
+                            channel.settimeout(15)
+                            request = bytearray()
+                            while len(request) < 21:
+                                data = channel.recv(21 - len(request))
+                                if not data:
+                                    break
+                                request.extend(data)
+                            if request != b"SKF1P" + struct.pack(">QQ", 8, 0):
+                                raise RuntimeError(f"unexpected phase request {request!r}")
+                            channel.sendall(b"SKF1\x01\x02")
+                            if channel.recv(1):
+                                raise RuntimeError("unexpected lease payload")
+                    _, output = child.communicate(timeout=15)
+                except BaseException:
+                    child.kill()
+                    child.communicate()
+                    raise
+                if child.returncode != (0 if n else 1) or (not n and "mismatched types" not in output):
+                    raise RuntimeError(output)
+                row = measurement(output, *LIMIT_FIELDS)
+                if not n or slots == 2:
+                    check_limits([row], [15_000_000], phase)
+                elif row is not None:
+                    raise RuntimeError("an ineligible invocation used a phase limit")
+            if n:
+                subprocess.run([work / "window-abcd1234.exe"], cwd=work, env=env,
+                               capture_output=True, check=True, timeout=15)
+
+        compile("analysis", 1, 1)  # Cold, link only.
+        compile("expansion", 2, 2)
+        compile("analysis", 2, 3)
+        compile("analysis", 1, 0)  # Errors must release the slot too.
+        compile("backend", 2, 4)
+        compile("off", 1, 5)
+    print("Verified optional phase limits under a single link slot and recovery after a diagnostic")
+
+
 def metadata_test(root):
     """Exercise rustc fallback, same-path edits and the lifetime of the file guard."""
     from scaling import VIEW_FIELDS, check_views
@@ -1294,6 +1359,7 @@ if __name__ == "__main__":
         claim_test(Path(tmp))
         cleanup_test(Path(tmp))
         metadata_test(Path(tmp))
+        phase_test(Path(tmp))
         check(Path(tmp))
         object_test(Path(tmp))
         lowering_test(Path(tmp))

@@ -1087,6 +1087,12 @@ corresponding hook.
 * `--graph-writes control|compare|verify|checkpoint` selects the save policy.
 * `--phase-profile` records [CPU and memory at compiler boundaries](tuning.md#separating-the-calling-thread-from-backend-work).
   Pass the resulting JSONL file to `python tools/phase_costs.py`.
+* `--phase-limit expansion|analysis|backend` lends the existing link slots to
+  part of each warm compilation. The first two release that slot after
+  expansion or analysis. The third holds it from codegen submission through
+  the backend join. The normal compiler budget still applies throughout,
+  and the linker requests its own slot. The runner rejects missing permits
+  and reports median wait and hold times and maximum wait time in seconds.
 * `--metadata-view read|verify` enables [read-only NTFS rlib mappings](tuning.md#reserving-less-memory-for-dependency-metadata).
   Verification compares the metadata bytes with the original loader.
   The summary sums loads and logical byte counts over all worktrees and waves.

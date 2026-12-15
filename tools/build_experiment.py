@@ -35,7 +35,7 @@ def patch(stage, env):
         if b"\r\n" in raw:
             path.write_bytes(raw.replace(b"\r\n", b"\n"))
     isolated = dict(env, GIT_CEILING_DIRECTORIES=str(stage.parent))
-    for name in ("compiler", "partition", "driver", "phases", "views"):
+    for name in ("compiler", "partition", "driver", "phases", "views", "gate"):
         data = (PATCHES / f"{name}.patch").read_bytes().replace(b"\r\n", b"\n")
         subprocess.run(["git", "-c", "core.autocrlf=false", "apply", "--no-index", "-"],
                        input=data, check=True, cwd=stage, env=isolated)
@@ -45,7 +45,7 @@ def patch(stage, env):
         shutil.copyfile(PATCHES / name, stage / "rustc_monomorphize/src" / name)
     for name in ("stage.rs", "cleanup.rs", "journal.rs", "receipt.rs", "phases.rs"):
         shutil.copyfile(PATCHES / name, stage / "rustc_interface/src" / name)
-    for name in ("batch.rs", "lowering.rs", "views.rs"):
+    for name in ("batch.rs", "lowering.rs", "views.rs", "gate.rs"):
         shutil.copyfile(PATCHES / name, stage / "driver/src" / name)
 
 

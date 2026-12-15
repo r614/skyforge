@@ -1,0 +1,99 @@
+diff --git a/driver/src/main.rs b/driver/src/main.rs
+--- a/driver/src/main.rs
++++ b/driver/src/main.rs
+@@ -26,6 +26,7 @@
+ use rustc_structures::CrateType;
+ 
+ mod batch;
++mod gate;
+ mod views;
+ mod lowering;
+ mod cpu;
+@@ -113,6 +114,7 @@
+ }
+ 
+ struct Driver {
++    early_slot: Option<gate::Slot>,
+     inputs: Option<Arc<inputs::Stats>>,
+     checkpoint: Option<semantic::Checkpoint>,
+     reusable: bool,
+@@ -201,6 +203,10 @@
+                 warm.unwrap_or_default()
+             );
+         }
++        let phase = gate::select(config);
++        if let Some(early @ (gate::Phase::Expansion | gate::Phase::Analysis)) = phase {
++            self.early_slot = gate::Slot::acquire(early, self.link.as_deref());
++        }
+         let link = self.link.take();
+         let inputs = self.inputs.clone();
+         if let Some(stats) = &inputs {
+@@ -217,6 +223,7 @@
+                 &sess.target,
+             );
+             Box::new(Backend {
++                limit_backend: phase == Some(gate::Phase::Backend),
+                 views: views::policy(sess, inner.name()),
+                 inputs,
+                 inner,
+@@ -228,6 +235,7 @@
+     }
+ 
+     fn after_expansion<'tcx>(&mut self, _: &Compiler, tcx: TyCtxt<'tcx>) -> Compilation {
++        gate::Slot::expanded(&mut self.early_slot);
+         self.expanded = Some(Instant::now());
+         if self.trace {
+             cpu::report("expanded");
+@@ -237,6 +245,7 @@
+     }
+ 
+     fn after_analysis<'tcx>(&mut self, _: &Compiler, tcx: TyCtxt<'tcx>) -> Compilation {
++        self.early_slot.take();
+         if self.reusable {
+             // creader assigns MacrosOnly to proc macros, including transitive
+             // ones. rustc deliberately never unloads those libraries. Do not
+@@ -272,6 +281,7 @@
+ }
+ 
+ struct Backend {
++    limit_backend: bool,
+     views: Option<Arc<views::Policy>>,
+     inputs: Option<Arc<inputs::Stats>>,
+     incremental_link: bool,
+@@ -341,6 +351,11 @@
+     }
+ 
+     fn codegen_crate<'tcx>(&self, tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
++        let slot = if self.limit_backend {
++            gate::Slot::acquire(gate::Phase::Backend, self.link.as_deref())
++        } else {
++            None
++        };
+         let start = Instant::now();
+         let result = if self.name() == "llvm" && batch::eligible(tcx) {
+             batch::start(tcx)
+@@ -368,7 +383,7 @@
+                 });
+             }
+         }
+-        result
++        gate::attach(result, slot)
+     }
+ 
+     fn join_codegen(
+@@ -380,6 +395,7 @@
+         info: &CrateInfo,
+     ) -> (CompiledModules, WorkProductMap) {
+         let start = Instant::now();
++        let (work, _slot) = gate::split(work);
+         let mut names = rustc_interface::stage::DigestInputs::default();
+         let mut result = if batch::handles(&*work) {
+             batch::join(work, sess, incr, outputs, info, &mut names)
+@@ -520,6 +536,7 @@
+         link,
+         start: Instant::now(),
+         custom_slot: None,
++        early_slot: None,
+         expanded: None,
+         trace,
+     };

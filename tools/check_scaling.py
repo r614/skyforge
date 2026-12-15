@@ -424,6 +424,16 @@ with subprocess.Popen([sys.executable, "-c", "data=bytearray(8388608);print(1,fl
         else:
             self.assertNotIn("retained_private_ws_bytes", data)
 
+    def test_phase_limits(self):
+        sample = dict(limited_phase=2, phase_wait_us=45, phase_hold_us=104)
+        scaling.check_limits([sample], [149], "analysis")
+        for observations, elapsed, phase in [([sample], 200, "expansion"), ([sample], 200, "unknown"),
+                                             ([sample], 148, "analysis"), ([None], 500, "analysis"),
+                                             ([], 999, "analysis"), ([dict(sample, phase_wait_us=-1)], 200, "analysis"),
+                                             ([dict(sample, phase_hold_us=0)], 200, "analysis")]:
+            with self.assertRaises(ValueError):
+                scaling.check_limits(observations, [elapsed], phase)
+
     def test_metadata_measurements(self):
         row = dict(mapped_rlibs=5, verified_rlibs=5, fallback_rlibs=1, archive_bytes=2048, section_bytes=800)
         line = "skyforge: measurements " + " ".join(f"{k}={v}" for k, v in row.items())

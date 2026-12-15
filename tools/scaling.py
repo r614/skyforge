@@ -157,7 +157,7 @@ def experiment(args):
 def launcher(options):
     switches = {"SKYFORGE_GRAPH_WRITES", "SKYFORGE_OBJECT_STAGE", "SKYFORGE_BATCH_CGU",
                 "SKYFORGE_PREFETCH_HIR", "SKYFORGE_CGU_ISOLATION", "SKYFORGE_CGU_GROUPS",
-                "SKYFORGE_PHASE_PROFILE", "SKYFORGE_METADATA_VIEW"}
+                "SKYFORGE_PHASE_PROFILE", "SKYFORGE_METADATA_VIEW", "SKYFORGE_PHASE_LIMIT"}
     if switches.isdisjoint(options):
         return LAUNCHER
     from build_experiment import DEST
@@ -489,6 +489,9 @@ def worker(cfg):
                 if "SKYFORGE_METADATA_VIEW" in cfg["options"] and case != "unchanged":
                     usage["metadata_views"] = [measurement(out, *VIEW_FIELDS) for out in outputs]
                     check_views(usage["metadata_views"], len(trees), cfg["options"]["SKYFORGE_METADATA_VIEW"])
+                if "SKYFORGE_PHASE_LIMIT" in cfg["options"] and case != "unchanged":
+                    usage["phase_limits"] = [measurement(out, *LIMIT_FIELDS) for out in outputs]
+                    check_limits(usage["phase_limits"], usage["durations_us"], cfg["options"]["SKYFORGE_PHASE_LIMIT"])
                 if "SKYFORGE_PREFETCH_HIR" in cfg["options"] and case != "unchanged":
                     usage["hir_prefetch"] = [measurement(out, "hir_prefetched", "index_us", "prefetch_us")
                                              for out in outputs]
@@ -519,6 +522,19 @@ def measurement(output, *fields):
 
 
 VIEW_FIELDS = ("mapped_rlibs", "verified_rlibs", "fallback_rlibs", "archive_bytes", "section_bytes")
+LIMIT_FIELDS = ("limited_phase", "phase_wait_us", "phase_hold_us")
+PHASE_LIMITS = {"expansion": 1, "analysis": 2, "backend": 3}
+
+
+def check_limits(observations, durations, phase):
+    if len(observations) != len(durations) or phase not in PHASE_LIMITS:
+        raise ValueError("unexpected phase limit configuration")
+    for sample, elapsed in zip(observations, durations):
+        if (not isinstance(sample, dict) or set(sample) != set(LIMIT_FIELDS)
+                or any(type(x) is not int or x < 0 for x in sample.values())
+                or sample["limited_phase"] != PHASE_LIMITS[phase] or not sample["phase_hold_us"]
+                or sample["phase_wait_us"] + sample["phase_hold_us"] > elapsed):
+            raise ValueError("missing or inconsistent phase limit data")
 
 
 def check_views(views, count, mode):
@@ -633,6 +649,8 @@ def run(args):
         options["SKYFORGE_PHASE_PROFILE"] = "1"
     if args.metadata_view:
         options["SKYFORGE_METADATA_VIEW"] = args.metadata_view
+    if args.phase_limit:
+        options["SKYFORGE_PHASE_LIMIT"] = args.phase_limit
     if options and "session" not in args.modes:
         raise ValueError("session options need session mode")
     data = dict(project=info["project"], revision=project.revision, lock_sha256=info["lock_sha256"],
@@ -938,6 +956,12 @@ def summaries(path):
             raise ValueError(f"unexpected metadata view data in {path}: {key}")
         if views:
             check_views(row["metadata_views"], count, view_mode)
+        limit = info.get("session_options", {}).get("SKYFORGE_PHASE_LIMIT")
+        limited = edited and row["mode"] == "session" and limit is not None
+        if limited != ("phase_limits" in row):
+            raise ValueError(f"unexpected phase limits in {path}: {key}")
+        if limited:
+            check_limits(row["phase_limits"], row["durations_us"], limit)
         if row["full"]:
             if row["tests_passed"] < 2 or (info["project"] == "cargo" and row["tests_passed"] != 187):
                 raise ValueError("missing final checks")
@@ -977,6 +1001,12 @@ def summaries(path):
                 if "metadata_views" in group[0]:
                     for field in VIEW_FIELDS:
                         stats[field] = sum(v[field] for r in group for v in r["metadata_views"])
+                if "phase_limits" in group[0]:
+                    limits = [sample for r in group for sample in r["phase_limits"]]
+                    waits = [s["phase_wait_us"] for s in limits]
+                    stats["phase_wait_s"] = median(waits) / 1e6
+                    stats["phase_wait_max_s"] = max(waits) / 1e6
+                    stats["phase_hold_s"] = median(s["phase_hold_us"] for s in limits) / 1e6
                 if "isolations" in group[0]:
                     choices = [c for r in group for c in r["isolations"] if c]
                     stats["isolated_compiles"] = len(choices)
@@ -1061,6 +1091,8 @@ def main():
                          help="record isolated compiler memory, CPU and wall clocks at phase boundaries")
     measure.add_argument("--metadata-view", choices=("read", "verify"),
                          help="map guarded NTFS rlibs read-only, optionally comparing every slice with rustc")
+    measure.add_argument("--phase-limit", choices=PHASE_LIMITS,
+                         help="also use the link budget for the selected part of warm test compilation")
     measure.add_argument("--link-jobs", type=int)
     measure.add_argument("--frontend-jobs", type=int)
     measure.add_argument("--backend-jobs", type=int)
