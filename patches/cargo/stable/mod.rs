@@ -169,7 +169,7 @@ pub(crate) fn run<'gctx>(
         let cycle = CYCLE.get() + 1;
         let begin = since().unwrap();
         let cache = gctx.acquire_package_cache_lock(CacheLockMode::Shared)?;
-        let mut checks = (false, false);
+        let mut checks = validation::Checks::default();
         if reuse {
             // Shared protects unpacked sources from GC. Cargo updates can
             // still write the index and lockfile. Take their reader locks
@@ -232,14 +232,15 @@ pub(crate) fn run<'gctx>(
             let fallback = dispatched - registry_hits;
             let cache_paths = pool.cache_paths();
             eprintln!(
-                "skyforge: session cycle={cycle} graph_hit={} units={} prepare_us={} build_us={} test_us={} spawned={spawns} reused={hits} fallback={fallback} cache_paths={cache_paths} registry_candidates={candidates} registry_hits={registry_hits} registry_stores={registry_stores} registry_waits={registry_waits} cgu_runs={cgu_runs} cgu_seeds={cgu_seeds} cgu_stores={cgu_stores} cgu_busy={cgu_busy} cgu_objects={cgu_objects} cgu_reused={cgu_reused} validator={} validated_peer={}",
+                "skyforge: session cycle={cycle} graph_hit={} units={} prepare_us={} build_us={} test_us={} spawned={spawns} reused={hits} fallback={fallback} cache_paths={cache_paths} registry_candidates={candidates} registry_hits={registry_hits} registry_stores={registry_stores} registry_waits={registry_waits} cgu_runs={cgu_runs} cgu_seeds={cgu_seeds} cgu_stores={cgu_stores} cgu_busy={cgu_busy} cgu_objects={cgu_objects} cgu_reused={cgu_reused} validator={} validated_peer={} driver_guard={}",
                 u8::from(reuse),
                 bcx.unit_graph.len(),
                 ready.as_micros(),
                 (built - ready).as_micros(),
                 (begin.elapsed() - built).as_micros(),
-                u8::from(checks.0),
-                u8::from(checks.1)
+                u8::from(checks.leader),
+                u8::from(checks.peer),
+                u8::from(checks.driver),
             );
         }
         eprintln!("skyforge: ready cycle={cycle}");

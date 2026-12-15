@@ -26,6 +26,13 @@ pub struct Start {
     recording: bool,
 }
 
+#[derive(Default)]
+pub struct Checks {
+    pub leader: bool,
+    pub peer: bool,
+    pub driver: bool,
+}
+
 pub struct Guard {
     cwd: PathBuf,
     home: PathBuf,
@@ -214,7 +221,20 @@ impl Start {
             _ => None,
         };
         if !overlaps && let Some(minimum) = minimum {
-            guard.shared = batch::Registry::extract(&guard.home, &mut guard.inputs, minimum);
+            // Only the launcher-selected sibling driver is eligible. The
+            // selected toolchain, workspace and compiler path are still
+            // checked independently in every process.
+            let shared_driver = guard.streamed_compiler.filter(|_| {
+                guard.compiler == driver
+                    && env::var_os("SKYFORGE_SESSION_DRIVER").as_deref() == Some("1".as_ref())
+                    && env::var_os("SKYFORGE_BATCH_DRIVER").as_deref() == Some("1".as_ref())
+            });
+            guard.shared = batch::Registry::extract(
+                &guard.home,
+                &mut guard.inputs,
+                minimum,
+                shared_driver.map(|expected| (guard.compiler.as_path(), expected)),
+            );
         }
         Ok(guard)
     }
@@ -408,19 +428,24 @@ impl Guard {
         Ok(())
     }
 
-    pub fn check(&self) -> Result<(bool, bool)> {
+    pub fn check(&self) -> Result<Checks> {
         ensure!(self.cwd == env::current_dir()?, "session moved");
         let compiler = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
         ensure!(
             paths::resolve_executable(Path::new(&compiler))? == self.compiler,
             "compiler selection changed"
         );
-        let outcome = match &self.shared {
+        let checks = match &self.shared {
             Some(registry) => registry.check()?,
-            None => (false, false),
+            None => Checks::default(),
         };
-        if let Some(expected) = self.streamed_compiler {
-            ensure!(hash_compiler(&self.compiler)? == expected, "compiler contents changed");
+        if !checks.driver
+            && let Some(expected) = self.streamed_compiler
+        {
+            ensure!(
+                hash_compiler(&self.compiler)? == expected,
+                "compiler contents changed"
+            );
         }
         self.inputs.check()?;
         for (path, entries) in &self.directories {
@@ -437,7 +462,7 @@ impl Guard {
                 pattern.display()
             );
         }
-        Ok(outcome)
+        Ok(checks)
     }
 }
 
@@ -550,8 +575,12 @@ fn open_input(path: &Path) -> Result<Option<(fs::File, u64)>> {
 // much larger than the manifests and index files that need parsing.
 // The stream is bounded even when its length changes under us.
 fn hash_compiler(path: &Path) -> Result<blake3::Hash> {
-    const LIMIT: u64 = 128 * 1024 * 1024;
     let (file, _) = open_input(path)?.context("missing compiler")?;
+    compiler_digest(&file)
+}
+
+fn compiler_digest(file: &fs::File) -> Result<blake3::Hash> {
+    const LIMIT: u64 = 128 * 1024 * 1024;
     let mut hash = blake3::Hasher::new();
     hash.update_reader(file.take(LIMIT + 1))?;
     ensure!(hash.count() <= LIMIT, "compiler too large");

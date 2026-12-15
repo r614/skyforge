@@ -2582,6 +2582,63 @@ The smaller differences in edit medians are within the observed variation.
 Every series hashed 837.96 MiB of linker inputs and made zero private
 object copies during its six edits.
 
+#### Checking the compiler executable once per simultaneous batch
+
+The [Cargo validation pilot](../patches/cargo/stable/validation_driver.rs)
+extends the existing sparse registry check when `SKYFORGE_STREAM_DRIVER=1`
+and `SKYFORGE_BATCH_DRIVER=1` are both set. A group must agree on the
+resolved local NTFS file, path and expected BLAKE3 digest. Each member
+opens its own read handle denying writes and deletion **before** joining.
+The leader closes admission, hashes the full file and writes the success
+record only to the handle shared by that group. A conflicting writer,
+changed file ID or failed admission requires private checks. A failed
+digest causes fresh resolution. Workspace inputs and compiler selection
+are still checked per checkout.
+
+The [integration test](../tools/check_driver_batch.py) checks a same-size
+edit with the timestamp restored, a stale record, a failed leader, a
+conflicting open and file replacement. The pilot assumes the same
+trusted local Cargo cache as registry validation. A file identity by
+itself never authorizes a hit.
+
+Four series in the order shown used ten worktrees, six edits and six
+unchanged requests each. All used the same 20.65 MiB isolated compiler
+with the parser experiments off. Every overlapping wave recorded one
+validator and nine peers. All ten clients reported a driver guard in
+each enabled wave. The series used streaming validation in both arms.
+Reads are median logical reads by the Cargo session processes, measured
+separately from the compiler and LINK. CPU and total time columns sum
+the six edited waves. Preparation is the median across 60 Cargo processes.
+
+| Validation | Reads MiB | Prepare ms | Edit s | Unchanged s | Six edits s | Job CPU s | Cargo CPU s | Peak private resident GiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [Individual](results/windows/tuning/driver256-control10.jsonl) | 275.44 | 159.0 | 6.60 | 0.727 | 41.33 | 399.80 | 31.36 | 5.29 |
+| [Shared](results/windows/tuning/driver256-batch10.jsonl) | 89.56 | 147.4 | 6.70 | 0.717 | 41.46 | 402.77 | 30.95 | 5.32 |
+| [Shared](results/windows/tuning/driver256-repeat10.jsonl) | 89.56 | 146.4 | 6.71 | 0.709 | 50.59 | 405.22 | 31.23 | 5.31 |
+| [Individual](results/windows/tuning/driver256-close10.jsonl) | 275.44 | 154.6 | 6.63 | 0.718 | 41.22 | 404.48 | 32.92 | 5.30 |
+
+Sharing avoided about 186 MiB of logical reads on **both** edited and
+unchanged requests. Across twelve unchanged waves total elapsed time
+fell from 8.66 to 8.53 s. The edited runs regressed from 82.54 to
+92.05 s. The second edit in the repeat took 15.76 s, including an 8.54 s
+interval with no measured Job CPU. All Cargo preparation had finished
+within 144 ms. At the pause, seven compilers had long native input tasks
+and one was between indexing and finalization. No LINK had started. This
+does not isolate a particular file operation. Batching remains opt-in.
+
+After preparing the patched Cargo, reproduce with the `$bench` and `$ten`
+arrays from [the front-end trial](#removing-copies-inside-rustcs-front-end).
+
+```powershell
+python tools/build_cargo.py --stable
+python tools/build_experiment.py --bitcode --frontend --lazy-cursor
+python tools/check_driver_batch.py target/experiment/release/skyforge.exe
+python @bench @ten --first-edit 8900
+python @bench @ten --first-edit 8907 --batch-driver
+python @bench @ten --first-edit 8914 --batch-driver
+python @bench @ten --first-edit 8921
+```
+
 ### Restarting a session
 
 A separate three-worktree trial reused the checkpoint **schedule** only

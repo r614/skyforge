@@ -10,8 +10,12 @@ use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
+#[path = "validation_driver.rs"]
+mod driver;
+
 pub(super) struct Registry {
     inputs: Inputs,
+    driver: Option<driver::Driver>,
     key: Hash,
     gate: PathBuf,
 }
@@ -23,9 +27,14 @@ fn field(h: &mut Hasher, path: &Path) {
 }
 
 impl Registry {
-    pub(super) fn extract(home: &Path, local: &mut Inputs, minimum: usize) -> Option<Self> {
+    pub(super) fn extract(
+        home: &Path,
+        local: &mut Inputs,
+        minimum: usize,
+        compiler: Option<(&Path, Hash)>,
+    ) -> Option<Self> {
         // Only the pinned default sparse registry. Directory listings, globs,
-        // configs, the compiler and all workspace files remain private.
+        // configs and all workspace files remain private.
         let root = home.join("registry");
         let shared = |path: &Path| {
             let Ok(rel) = path.strip_prefix(&root) else {
@@ -59,6 +68,8 @@ impl Registry {
         let mut h = Hasher::new_derive_key("Skyforge simultaneous sparse checks v1");
         h.update(include_bytes!("validation.rs"));
         h.update(include_bytes!("validation_batch.rs"));
+        h.update(include_bytes!("validation_driver.rs"));
+        let driver = compiler.and_then(|(path, hash)| driver::Driver::capture(path, hash, &mut h));
         for (path, expected) in &inputs.files {
             h.update(&[b'F', u8::from(expected.is_some())]);
             field(&mut h, path);
@@ -75,24 +86,58 @@ impl Registry {
         if std::env::var_os("SKYFORGE_TRACE").is_some() {
             eprintln!("skyforge: registry check_id={key}");
         }
-        Some(Self { inputs, key, gate })
+        Some(Self {
+            inputs,
+            driver,
+            key,
+            gate,
+        })
     }
 
-    pub(super) fn check(&self) -> Result<(bool, bool)> {
-        match gate(&self.gate) {
+    // Report whether this check covered the driver. Otherwise
+    // Guard::check must perform its own independent content verification.
+    pub(super) fn check(&self) -> Result<super::Checks> {
+        // Open *before* admission. Even a peer arriving at the last instant
+        // holds its guard before the leader starts hashing the shared handle.
+        let pinned = match &self.driver {
+            Some(driver) => match driver.pin() {
+                Some(pin) => Some(pin),
+                None => {
+                    self.inputs.check()?;
+                    return Ok(super::Checks::default());
+                }
+            },
+            None => None,
+        };
+        let validate = || -> Result<()> {
+            self.inputs.check()?;
+            if let Some((file, expected)) = &pinned {
+                ensure!(
+                    super::compiler_digest(file)? == *expected,
+                    "compiler contents changed"
+                );
+            }
+            Ok(())
+        };
+        let (leader, peer) = match gate(&self.gate) {
             Ok(Gate::Leader(mut file)) => {
-                self.inputs.check()?;
+                validate()?;
                 // Only readers already holding the unlinked file can see this.
                 // Short writes or a crashed compiler leave no usable answer.
                 let _ = file.as_file_mut().write_all(self.key.as_bytes());
-                Ok((true, false))
+                (true, false)
             }
-            Ok(Gate::Peer(file)) if received(&file, self.key, &self.gate) => Ok((false, true)),
+            Ok(Gate::Peer(file)) if received(&file, self.key, &self.gate) => (false, true),
             _ => {
-                self.inputs.check()?;
-                Ok((false, false))
+                validate()?;
+                (false, false)
             }
-        }
+        };
+        Ok(super::Checks {
+            leader,
+            peer,
+            driver: pinned.is_some(),
+        })
     }
 }
 

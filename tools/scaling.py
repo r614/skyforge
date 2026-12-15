@@ -979,6 +979,10 @@ def run(args):
         options["SKYFORGE_FRESH_UNITS"] = "1"
     if args.stream_driver:
         options["SKYFORGE_STREAM_DRIVER"] = "1"
+    if args.batch_driver:
+        if not args.stream_driver or args.batch_validation == 0 or os.name != "nt":
+            raise ValueError("--batch-driver needs --stream-driver and validation batching on Windows")
+        options["SKYFORGE_BATCH_DRIVER"] = "1"
     options.update(experiment(args))
     if args.phase_profile:
         options["SKYFORGE_PHASE_PROFILE"] = "1"
@@ -1289,6 +1293,11 @@ def summaries(path):
         if row["mode"] == "session" and (len(row.get("session", [])) != count or (
                 row["trial"] and not all(s["graph_hit"] for s in row["session"]))):
             raise ValueError(f"missing session or graph hit in {path}: {key}")
+        if row["mode"] == "session" and info.get("session_options", {}).get("SKYFORGE_BATCH_DRIVER"):
+            if (not info["session_options"].get("SKYFORGE_STREAM_DRIVER")
+                    or any(s.get("driver_guard") not in (0, 1) or s["driver_guard"] > s["graph_hit"]
+                           or s["validator"] + s["validated_peer"] > 1 for s in row["session"])):
+                raise ValueError(f"inconsistent driver validation in {path}: {key}")
         if edited and row["mode"] == "session" and "SKYFORGE_CGU_ISOLATION" in info.get("session_options", {}):
             isolation = info["session_options"]["SKYFORGE_CGU_ISOLATION"]
             choices = row.get("isolations", [])
@@ -1603,6 +1612,8 @@ def main():
                          help="defer fresh diagnostic setup in validated sessions")
     measure.add_argument("--stream-driver", action="store_true",
                          help="bound compiler hashing memory during graph validation")
+    measure.add_argument("--batch-driver", action="store_true",
+                         help="also validate the same pinned driver once per overlapping registry batch")
     measure.add_argument("--timeline", action="store_true",
                          help="record Job and system counters every 250 ms for diagnosing stalls")
     measure.add_argument("--diagnose", action="store_true", help="separate instrumented rustc study")
