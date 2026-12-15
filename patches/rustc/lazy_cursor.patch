@@ -1,0 +1,186 @@
+diff --git a/rustc_parse/src/parser/mod.rs b/rustc_parse/src/parser/mod.rs
+--- a/rustc_parse/src/parser/mod.rs
++++ b/rustc_parse/src/parser/mod.rs
+@@ -275,6 +275,9 @@
+ #[derive(Clone, Debug)]
+ struct CaptureState {
+     capturing: Capturing,
++    // A clone (including an error-recovery snapshot) keeps the same
++    // stream identity. Zero means cursor replay is unavailable.
++    lazy_anchor: u32,
+     parser_replacements: Vec<ParserReplacement>,
+     inner_attr_parser_ranges: FxHashMap<AttrId, ParserRange>,
+     // `IntervalSet` is good for perf because attrs are mostly added to this
+@@ -354,6 +357,7 @@
+             subparser_name,
+             capture_state: CaptureState {
+                 capturing: Capturing::No,
++                lazy_anchor: 0,
+                 parser_replacements: Vec::new(),
+                 inner_attr_parser_ranges: Default::default(),
+                 seen_attrs: IntervalSet::new(u32::MAX as usize),
+@@ -1130,6 +1134,10 @@
+         // than `.0`/`.1` access.
+         let mut next = self.token_cursor.inlined_next_and_bump();
+         self.num_bump_calls += 1;
++        // Never interpret a wrapped position as a short replay.
++        if self.num_bump_calls == 0 {
++            self.capture_state.lazy_anchor = 0;
++        }
+         // We got a token from the underlying cursor and no longer need to
+         // worry about an unglued token. See `break_and_eat` for more details.
+         self.break_last_token = 0;
+diff --git a/rustc_parse/src/parser/attr_wrapper.rs b/rustc_parse/src/parser/attr_wrapper.rs
+--- a/rustc_parse/src/parser/attr_wrapper.rs
++++ b/rustc_parse/src/parser/attr_wrapper.rs
+@@ -15,6 +15,9 @@
+ use super::{Capturing, ForceCollect, Parser, Trailing};
+ use crate::skyforge::{self, Mode};
+ 
++#[path = "lazy_cursor.rs"]
++mod lazy_cursor;
++
+ // When collecting tokens, this fully captures the start point. Usually its
+ // just after outer attributes, but occasionally it's before.
+ #[derive(Clone, Debug)]
+@@ -131,7 +134,7 @@
+             && !self.capture_cfg
+             && self.token.is_keyword(rustc_span::kw::Let)
+         {
+-            return Start::Local((mode == Mode::Verify).then(|| self.collect_pos()));
++            return Start::Local(mode.verifying().then(|| self.collect_pos()));
+         }
+         // Both statement callbacks that use this position always select it.
+         Start::Before(self.collect_pos())
+@@ -157,7 +160,7 @@
+             !matches!(start, Start::Same(_)),
+             1 + usize::from(matches!(start, Start::Local(_))),
+         );
+-        if skyforge::mode() != Mode::Verify {
++        if !skyforge::mode().verifying() {
+             return None;
+         }
+         let after = self.collect_pos();
+@@ -248,10 +251,7 @@
+             return Ok(f(self, attrs.attrs)?.0);
+         }
+ 
+-        let post_attr_pos = match &pre_attr_pos {
+-            Some(start) => self.post_attr_pos(start),
+-            None => Some(self.collect_pos()),
+-        };
++        let mut post = lazy_cursor::Position::begin(self, pre_attr_pos.as_ref(), force_collect);
+         let has_outer_attrs = !attrs.attrs.is_empty();
+         let parser_replacements_start = self.capture_state.parser_replacements.len();
+ 
+@@ -264,6 +264,7 @@
+             let prev_capturing = mem::replace(&mut self.capture_state.capturing, Capturing::Yes);
+             let res = f(self, attrs.attrs);
+             self.capture_state.capturing = prev_capturing;
++            post.after_parse(self);
+             res?
+         };
+ 
+@@ -347,6 +348,7 @@
+ 
+         // The fast paths omit only unused snapshots. Fail closed if a
+         // parser change ever makes the Local cursor observable.
++        let post_attr_pos = post.materialize();
+         let collect_pos = match (use_pre_attr_pos, pre_attr_pos) {
+             (UsePreAttrPos::Yes, Some(Start::Choice(p) | Start::Before(p) | Start::Same(p))) => p,
+             (UsePreAttrPos::No, Some(Start::Same(p))) => post_attr_pos.unwrap_or(p),
+diff --git a/rustc_parse/src/skyforge.rs b/rustc_parse/src/skyforge.rs
+--- a/rustc_parse/src/skyforge.rs
++++ b/rustc_parse/src/skyforge.rs
+@@ -9,6 +9,14 @@
+     Off,
+     Cursor,
+     Verify,
++    Lazy,
++    LazyVerify,
++}
++
++impl Mode {
++    pub(crate) fn verifying(self) -> bool {
++        matches!(self, Self::Verify | Self::LazyVerify)
++    }
+ }
+ 
+ #[derive(Clone, Copy, Default)]
+@@ -18,11 +26,15 @@
+     statements: usize,
+     expressions: usize,
+     cursors: usize,
++    attempted: usize,
++    replayed: usize,
++    steps: usize,
+ }
+ 
+ thread_local! {
+     static STATE: Cell<State> = const { Cell::new(State {
+         mode: Mode::Off, trace: false, statements: 0, expressions: 0, cursors: 0,
++        attempted: 0, replayed: 0, steps: 0,
+     }) };
+ }
+ 
+@@ -42,6 +54,24 @@
+     }
+ }
+ 
++#[inline]
++pub(crate) fn attempt() {
++    let mut state = STATE.get();
++    if state.trace {
++        state.attempted += 1;
++        STATE.set(state);
++    }
++}
++
++pub(crate) fn replay(steps: u32) {
++    let mut state = STATE.get();
++    if state.trace {
++        state.replayed += 1;
++        state.steps += steps as usize;
++        STATE.set(state);
++    }
++}
++
+ pub fn run<R>(sess: &Session, expand: impl FnOnce() -> R) -> R {
+     struct Restore(State);
+     impl Drop for Restore {
+@@ -54,6 +84,8 @@
+         match env::var("SKYFORGE_PARSER").as_deref() {
+             Ok("cursor") => Mode::Cursor,
+             Ok("verify") => Mode::Verify,
++            Ok("lazy") => Mode::Lazy,
++            Ok("lazy-verify") => Mode::LazyVerify,
+             _ => Mode::Off,
+         }
+     } else {
+@@ -70,7 +102,7 @@
+     let output = expand();
+     if trace {
+         let state = STATE.get();
+-        let (avoided, verified) = if mode == Mode::Verify {
++        let (avoided, verified) = if mode.verifying() {
+             (0, state.cursors)
+         } else {
+             (state.cursors, 0)
+@@ -79,6 +111,17 @@
+             "skyforge: measurements parser_statements={} parser_expressions={} cursor_avoided={avoided} cursor_verified={verified}",
+             state.statements, state.expressions,
+         );
++        if matches!(mode, Mode::Lazy | Mode::LazyVerify) {
++            let (avoided, verified) = if mode.verifying() {
++                (0, state.attempted)
++            } else {
++                (state.attempted - state.replayed, 0)
++            };
++            eprintln!(
++                "skyforge: measurements lazy_attempted={} lazy_avoided={avoided} lazy_replayed={} lazy_verified={verified} lazy_steps={}",
++                state.attempted, state.replayed, state.steps,
++            );
++        }
+     }
+     output
+ }

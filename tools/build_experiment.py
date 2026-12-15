@@ -96,7 +96,7 @@ PATCHES = ROOT / "patches/rustc"
 DEST = ROOT / "target/experiment/release"
 
 
-def patch(stage, env, *, owners=False, candidates=False, expansion=False, parser=False, frontend=False):
+def patch(stage, env, *, owners=False, candidates=False, expansion=False, parser=False, frontend=False, lazy=False):
     shutil.copytree(ROOT / "driver/src", stage / "driver/src")
     (stage / "src").mkdir()
     shutil.copyfile(ROOT / "src/protocol.rs", stage / "src/protocol.rs")
@@ -117,7 +117,11 @@ def patch(stage, env, *, owners=False, candidates=False, expansion=False, parser
         shutil.copyfile(PATCHES / "expansion.rs", stage / "rustc_expand/src/expansion.rs")
     if parser:
         patches.extend(["parser", "parse_scope"])
-        shutil.copyfile(PATCHES / "parser.rs", stage / "rustc_parse/src/skyforge.rs")
+        module = stage / "rustc_parse/src/skyforge.rs"
+        module.write_bytes((PATCHES / "parser.rs").read_bytes().replace(b"\r\n", b"\n"))
+    if lazy:
+        patches.append("lazy_cursor")
+        shutil.copyfile(PATCHES / "lazy_cursor.rs", stage / "rustc_parse/src/parser/lazy_cursor.rs")
     if frontend:
         patches.extend(["bridge", "decoded"])
         shutil.copyfile(PATCHES / "bridge.rs", stage / "rustc_proc_macro/src/bridge/skyforge.rs")
@@ -155,7 +159,8 @@ def check_target(stage, cargo, env):
         raise RuntimeError("update Cargo with python tools/rustc.py --stable session-setup")
 
 
-def build(stage, *, bitcode=False, candidates=False, owners=False, expansion=False, parser=False, frontend=False):
+def build(stage, *, bitcode=False, candidates=False, owners=False, expansion=False, parser=False,
+          frontend=False, lazy=False):
     env = benchmark.environment(STABLE)
     rustc = Path(benchmark.output(env, "rustup", "which", "--toolchain", STABLE, "rustc"))
     version = benchmark.output(env, rustc, "-vV")
@@ -185,6 +190,7 @@ def build(stage, *, bitcode=False, candidates=False, owners=False, expansion=Fal
     if bitcode:
         check_target(stage, BIN / "skyforge-cargo.exe", env)
     crates = list(CRATES)
+    parser = parser or lazy
     if frontend:
         parser = True
         for name, expected in FRONTEND_INPUTS.items():
@@ -223,7 +229,8 @@ def build(stage, *, bitcode=False, candidates=False, owners=False, expansion=Fal
     if frontend:
         # The compiler crate points straight at library/proc_macro.
         shutil.copytree(compiler.parent / "library/proc_macro/src", stage / "rustc_proc_macro/src")
-    patch(stage, env, owners=owners, candidates=candidates, expansion=expansion, parser=parser, frontend=frontend)
+    patch(stage, env, owners=owners, candidates=candidates, expansion=expansion, parser=parser,
+          frontend=frontend, lazy=lazy)
     cfg = dict(env, CFG_RELEASE=STABLE, CFG_VERSION=version.splitlines()[0].removeprefix("rustc "),
                CFG_VER_DATE=fields["commit-date"], CFG_VER_HASH=REV, CFG_RELEASE_CHANNEL="stable",
                RUSTC_INSTALL_BINDIR="bin", CFG_DEFAULT_CODEGEN_BACKEND="llvm",
@@ -316,6 +323,8 @@ if __name__ == "__main__":
     parser.add_argument("--owners", action="store_true", help="compile the HIR owner fingerprint experiment")
     parser.add_argument("--expansion", action="store_true", help="compile the macro expansion experiment")
     parser.add_argument("--parser", action="store_true", help="also stage the parser (includes --expansion)")
+    parser.add_argument("--lazy-cursor", action="store_true", dest="lazy",
+                        help="also compile deferred parser snapshots (includes --parser)")
     parser.add_argument("--frontend", action="store_true",
                         help="include --parser plus proc macro server and metadata decoder experiments")
     options = parser.parse_args()

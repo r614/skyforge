@@ -245,6 +245,13 @@ class Scaling(unittest.TestCase):
             scaling.check_graph_reads([empty], 2, "read")
 
     def test_parser_counts(self):
+        lazy = dict(lazy_attempted=5, lazy_avoided=3, lazy_replayed=2, lazy_verified=0, lazy_steps=256)
+        scaling.check_lazy([lazy], 1, "lazy")
+        scaling.check_lazy([dict(lazy, lazy_avoided=0, lazy_verified=5)], 1, "lazy-verify")
+        for patch in (dict(lazy_avoided=2), dict(lazy_replayed=0), dict(lazy_attempted=False),
+                      dict(lazy_steps=257), dict(lazy_verified=5), dict(lazy_replayed=-1)):
+            with self.assertRaises(ValueError):
+                scaling.check_lazy([dict(lazy, **patch)], 1, "lazy")
         cursor = dict(parser_statements=3, parser_expressions=4, cursor_avoided=9, cursor_verified=0)
         scaling.check_parser([cursor], 1, "cursor")
         scaling.check_parser([dict(cursor, cursor_avoided=0, cursor_verified=7)], 1, "verify")

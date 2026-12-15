@@ -560,6 +560,9 @@ def worker(cfg):
                 if "SKYFORGE_PARSER" in cfg["options"] and case != "unchanged":
                     usage["parser_cursors"] = [measurement(out, *PARSER_FIELDS) for out in outputs]
                     check_parser(usage["parser_cursors"], len(trees), cfg["options"]["SKYFORGE_PARSER"])
+                    if cfg["options"]["SKYFORGE_PARSER"] in LAZY_MODES:
+                        usage["lazy_cursors"] = [measurement(out, *LAZY_FIELDS) for out in outputs]
+                        check_lazy(usage["lazy_cursors"], len(trees), cfg["options"]["SKYFORGE_PARSER"])
                 for feature, fields in TABLE_FIELDS.items():
                     setting = cfg["options"].get("SKYFORGE_" + feature.upper())
                     if setting and case != "unchanged":
@@ -675,10 +678,26 @@ def check_tables(feature, samples, count, mode):
 
 
 PARSER_FIELDS = ("parser_statements", "parser_expressions", "cursor_avoided", "cursor_verified")
+LAZY_MODES = ("lazy", "lazy-verify")
+LAZY_FIELDS = ("lazy_attempted", "lazy_avoided", "lazy_replayed", "lazy_verified", "lazy_steps")
+
+
+def check_lazy(samples, count, mode):
+    if mode not in LAZY_MODES or not isinstance(samples, list) or len(samples) != count:
+        raise ValueError("missing deferred cursor measurements")
+    for s in samples:
+        if (not isinstance(s, dict) or set(s) != set(LAZY_FIELDS)
+                or any(type(v) is not int or v < 0 for v in s.values())):
+            raise ValueError("expected deferred cursor measurements, build with --lazy-cursor")
+        total, avoided, replayed, verified, steps = (s[k] for k in LAZY_FIELDS)
+        if (replayed > total or steps > 128 * replayed
+                or verified != (total if mode == "lazy-verify" else 0)
+                or avoided != (total - replayed if mode == "lazy" else 0)):
+            raise ValueError("inconsistent deferred cursor measurements")
 
 
 def check_parser(samples, count, mode):
-    if mode not in ("cursor", "verify") or not isinstance(samples, list) or len(samples) != count:
+    if mode not in ("cursor", "verify", *LAZY_MODES) or not isinstance(samples, list) or len(samples) != count:
         raise ValueError("missing parser measurements")
     for s in samples:
         if (not isinstance(s, dict) or set(s) != set(PARSER_FIELDS)
@@ -686,7 +705,7 @@ def check_parser(samples, count, mode):
             raise ValueError("expected parser measurements, build with --parser")
         stmts, exprs, saved, checked = (s[k] for k in PARSER_FIELDS)
         if (not stmts + exprs <= saved + checked <= 2 * stmts + exprs
-                or (checked if mode == "cursor" else saved)):
+                or (checked if mode in ("cursor", "lazy") else saved)):
             raise ValueError("inconsistent parser measurements")
 
 
@@ -1388,6 +1407,10 @@ def summaries(path):
             raise ValueError(f"unexpected parser measurements in {path}: {key}")
         if parsed:
             check_parser(row["parser_cursors"], count, parser)
+        if (parsed and parser in LAZY_MODES) != ("lazy_cursors" in row):
+            raise ValueError(f"unexpected deferred snapshots in {path}: {key}")
+        if "lazy_cursors" in row:
+            check_lazy(row["lazy_cursors"], count, parser)
         for feature in TABLE_FIELDS:
             setting = info.get("session_options", {}).get("SKYFORGE_" + feature.upper())
             required = edited and row["mode"] == "session" and setting is not None
@@ -1484,6 +1507,9 @@ def summaries(path):
                 if "parser_cursors" in group[0]:
                     for field in PARSER_FIELDS:
                         stats[field] = sum(s[field] for r in group for s in r["parser_cursors"])
+                if "lazy_cursors" in group[0]:
+                    for field in LAZY_FIELDS:
+                        stats[field] = sum(s[field] for r in group for s in r["lazy_cursors"])
                 for feature, fields in TABLE_FIELDS.items():
                     if feature in group[0]:
                         for field in fields:
@@ -1589,7 +1615,7 @@ def main():
                          help="reuse the parent span and definition hash while fingerprinting a single HIR owner")
     measure.add_argument("--expansion", choices=EXPANSION_MODES,
                          help="test avoiding empty macro expansion walks and token stream copies")
-    measure.add_argument("--parser", choices=("cursor", "verify"),
+    measure.add_argument("--parser", choices=("cursor", "verify", *LAZY_MODES),
                          help="test avoiding redundant parser cursor snapshots")
     measure.add_argument("--bridge", choices=TABLE_MODES["bridge"],
                          help="test compact proc macro span and token stream storage")

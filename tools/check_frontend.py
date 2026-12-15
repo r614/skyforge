@@ -7,13 +7,15 @@ from build_experiment import DEST
 from rustc import STABLE
 
 
-def _compile(work, env, feature, mode, flags):
+def _compile(work, env, feature, mode, flags, *, lazy=False):
     compiler = "rustc" if mode == "stock" else DEST / "skyforge-rustc.exe"
     child = dict(env, SKYFORGE_TRACE="1")
     if mode not in ("stock", "control"):
         names = ("parser", "expansion", "bridge", "decoded") if feature == "combined" else (feature,)
         for name in names:
             child[f"SKYFORGE_{name.upper()}"] = "cursor" if (name, mode) == ("parser", "both") else mode
+        if lazy:
+            child["SKYFORGE_PARSER"] = "lazy" if mode == "both" else "lazy-verify"
     return subprocess.run([compiler, "case.rs", "--edition=2021", "--test", "-Cincremental=cache",
                            "--error-format=json", *flags], cwd=work, env=child, capture_output=True,
                           encoding="utf-8", errors="replace")
@@ -174,7 +176,7 @@ fn check() {
     print("Verified duplicate crate aliases, versioned dependencies, foreign spans and diagnostics")
 
 
-def test_combined(root):
+def test_combined(root, *, lazy=False):
     """Exercise the two-input attribute bridge and recovery with all frontend patches on."""
     work = root / "combined"
     work.mkdir()
@@ -240,7 +242,7 @@ fn check() {
         (work / "value.in").write_text('"bad"' if case == "type" else str(n), encoding="ascii")
         for mode in ("stock", "verify", "both"):
             (work / "calls").write_text("", encoding="ascii")
-            result = _compile(work, env, "combined", mode, flags)
+            result = _compile(work, env, "combined", mode, flags, lazy=lazy)
             calls = (work / "calls").read_text(encoding="ascii").splitlines()
             if calls != ["First", "Second"] or result.returncode != int(case != "ok"):
                 raise RuntimeError(f"combined {case} {mode}, calls {calls}: {result.stderr[-1800:]}")
@@ -261,6 +263,8 @@ fn check() {
                     "cursor_avoided", "expansion_saved", "token_streams", "bridge_stream_hits", "decoded_roots")
                 if not all(int(counts.get(k, 0)) > 0 for k in required):
                     raise RuntimeError(f"missing combined {mode} coverage: {counts}")
+                if lazy and not int(counts.get("lazy_verified" if mode == "verify" else "lazy_avoided", 0)):
+                    raise RuntimeError(f"no combined deferred snapshots in {mode}")
             output = subprocess.check_output([work / "case.exe", "--exact", "loaded::check"],
                                              cwd=work, env=dict(env, EXPECTED=str(n + 1)), text=True)
             if "1 passed" not in output:

@@ -1516,10 +1516,10 @@ fn check() {
     print("Verified nested expansion, procedural inputs, joined punctuation, diagnostics and reversion")
 
 
-def parser_test(root):
+def parser_test(root, *, lazy=False):
     """Compare token capture and diagnostics for syntax loaded during expansion."""
     import json
-    from scaling import PARSER_FIELDS, check_parser
+    from scaling import LAZY_FIELDS, LAZY_MODES, PARSER_FIELDS, check_lazy, check_parser
     work = root / "cursor"
     work.mkdir()
     env = dict(benchmark.environment(STABLE), SKYFORGE_TRACE="1")
@@ -1533,6 +1533,9 @@ macro_rules! make { () => { #[cfg_attr(all(), derive(Debug, PartialEq))] struct 
 make!();
 #[test]
 fn parse() {
+    #[cfg_attr(all(), allow(unused_variables))]
+    let typed: Vec<Vec<u8>>=vec![vec![1]];
+    assert_eq!(typed[0], [1]);
     #[allow(unused_mut)]
     let mut x: i32 = relay!(VALUE + 1);
     fn f(i: i32) -> i32 { i + 1 }
@@ -1544,8 +1547,11 @@ fn parse() {
     assert_eq!(relay!({ #[allow(unused_parens)] let z = (x); z }), y);
 }
 """
-    for i, mode in enumerate((None, "verify", "cursor", "cursor", "verify", None, "cursor")):
-        broken = i == 3
+    modes = [None, "verify", "cursor", "cursor", "verify", None, "cursor"]
+    if lazy:
+        modes += ["lazy-verify", "lazy", "lazy", None, "lazy-verify"]
+    for i, mode in enumerate(modes):
+        broken = i in (3, 8)
         (work / "loaded.rs").write_text(module.replace("VALUE", "let =" if broken else str(i)), encoding="ascii")
         child = dict(env, EXPECTED=str(i + 1))
         if mode:
@@ -1561,6 +1567,11 @@ fn parse() {
         if mode:
             row = measurement(result.stderr, *PARSER_FIELDS)
             check_parser([row], 1, mode)
+            if mode in LAZY_MODES:
+                snapshots = measurement(result.stderr, *LAZY_FIELDS)
+                check_lazy([snapshots], 1, mode)
+                if not snapshots["lazy_replayed"] or snapshots["lazy_attempted"] == snapshots["lazy_replayed"]:
+                    raise RuntimeError(f"expected replayed and discarded cursors: {snapshots}")
             if (not row["parser_statements"] or not row["parser_expressions"]
                     or row["cursor_avoided"] + row["cursor_verified"]
                     <= row["parser_statements"] + row["parser_expressions"]):
@@ -1569,7 +1580,7 @@ fn parse() {
     invalid = module.replace("VALUE", "2").replace(
         "relay!({ #[allow(unused_parens)] let z = (x); z })", "relay!(#[allow(unused_parens)] { (x) })")
     (work / "loaded.rs").write_text(invalid, encoding="ascii")
-    for mode in (None, "verify", "cursor"):
+    for mode in (None, "verify", "cursor", *(LAZY_MODES if lazy else ())):
         child = dict(env, SKYFORGE_PARSER=mode or "")
         result = subprocess.run([driver if mode else "rustc", *flags, "--error-format=json"], cwd=work, env=child,
                                 capture_output=True, text=True)
@@ -2244,6 +2255,7 @@ if __name__ == "__main__":
     parser.add_argument("--expansion", action="store_true", help="verify the macro expansion experiment")
     parser.add_argument("--parser", action="store_true", help="verify the parser and macro expansion experiments")
     parser.add_argument("--frontend", action="store_true", help="verify all four front-end experiments")
+    parser.add_argument("--lazy-cursor", action="store_true", help="verify deferred nested parser snapshots")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(dir=ROOT / "target", prefix="compiler-test-") as tmp:
         claim_test(Path(tmp))
@@ -2265,15 +2277,15 @@ if __name__ == "__main__":
             candidate_test(Path(tmp))
         if args.owners:
             owner_test(Path(tmp))
-        if args.expansion or args.parser or args.frontend:
+        if args.expansion or args.parser or args.frontend or args.lazy_cursor:
             expansion_test(Path(tmp))
-        if args.parser or args.frontend:
-            parser_test(Path(tmp))
+        if args.parser or args.frontend or args.lazy_cursor:
+            parser_test(Path(tmp), lazy=args.lazy_cursor)
         if args.frontend:
             from check_frontend import test_bridge, test_combined, test_decoded
             test_bridge(Path(tmp))
             test_decoded(Path(tmp))
-            test_combined(Path(tmp))
+            test_combined(Path(tmp), lazy=args.lazy_cursor)
         lowering_test(Path(tmp))
         partition_test(Path(tmp))
         group_test(Path(tmp))

@@ -903,6 +903,48 @@ python @bench @ten --first-edit 8806 @all
 python @bench @ten --first-edit 8813
 ```
 
+#### Waiting to clone a parser cursor
+
+The [deferred cursor pilot](../patches/rustc/lazy_cursor.rs) uses the
+outer token position while the parser decides whether to capture a
+nested token stream. A capture within 128 advances can replay from that
+position. Other paths keep their own cursor. The
+[verification arm](results/windows/tuning/lazy256-verify3.jsonl) checked
+52,446 positions over six edited compilations against eager snapshots.
+Each compiler typically avoided 8,689 clones, replayed 52 cursors and
+advanced 2,028 extra tokens. No data survives the enclosing capture.
+
+Both timing arms already skip the 93,788 redundant snapshots described
+above. Using the same driver and `$bench` arguments, we repeated the
+ten-way comparison in reverse order. CPU columns cover the whole series
+of edited waves. Peak is the median private resident working set in GiB.
+
+| Trees | Edits | Parser | Median s | Total s | Job CPU s | Compiler CPU s | Peak |
+| ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 3 | 3 | [Cursor](results/windows/tuning/lazy256-base3.jsonl) | 3.77 | 11.40 | 36.72 | 30.55 | 1.70 |
+| 3 | 3 | [Deferred](results/windows/tuning/lazy256-lazy3.jsonl) | 3.71 | 11.12 | 35.27 | 29.62 | 1.69 |
+| 10 | 6 | [Cursor](results/windows/tuning/lazy256-base10.jsonl) | 6.71 | 41.67 | 405.98 | 351.44 | 5.30 |
+| 10 | 6 | [Deferred](results/windows/tuning/lazy256-lazy10.jsonl) | 6.72 | 41.47 | 405.42 | 351.86 | 5.30 |
+| 10 | 6 | [Deferred](results/windows/tuning/lazy256-repeat10.jsonl) | 6.56 | 41.23 | 400.33 | 348.05 | 5.31 |
+| 10 | 6 | [Cursor](results/windows/tuning/lazy256-control10.jsonl) | 6.65 | 41.28 | 401.38 | 348.28 | 5.30 |
+
+The deferred arms avoided another 1,042,680 cursor clones in total. The
+elapsed difference across twelve waves was 82.95 versus 82.70 s.
+Compiler CPU rose from 699.72 to 699.91 s. This provides little reason
+to add the replay logic to a normal build.
+
+```powershell
+python tools/build_experiment.py --bitcode --frontend --lazy-cursor
+python tools/check_experiment.py --bitcode --frontend --lazy-cursor
+python @bench --count 3 --rounds 2 --first-edit 8830 --parser lazy-verify
+python @bench --count 3 --rounds 3 --first-edit 8833 --parser cursor
+python @bench --count 3 --rounds 3 --first-edit 8837 --parser lazy
+python @bench @ten --first-edit 8841 --parser cursor
+python @bench @ten --first-edit 8848 --parser lazy
+python @bench @ten --first-edit 8855 --parser lazy
+python @bench @ten --first-edit 8862 --parser cursor
+```
+
 ### Opening a baseline in a different checkout
 
 The normal sharing wrapper creates a private history before invoking
