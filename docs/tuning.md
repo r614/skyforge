@@ -841,6 +841,56 @@ python @base @ten --first-edit 8329
 python @base @ten --first-edit 8336 --owner-hash reuse
 ```
 
+### Opening the previous graph without a private copy
+
+Rust's pinned Windows file mapping for incremental state reserves private
+memory for the previous graph. The experimental reader uses a transient
+read-only view of a guarded local NTFS file. It checks the directory,
+resolved file path and sharing mode. Failure to get that view uses the
+original reader. Both paths run the same header checks and decoder.
+The view and handles drop after decoding.
+
+A [three-worktree check](results/windows/tuning/mapping256-verify3.jsonl)
+compared the bytes of both mappings for nine loads, including the opening
+wave. All nine graphs decoded. A separate test exercised writer conflicts
+and invalidation. I then ran the controls in the first and last positions
+and the read-only path in the middle on ten worktrees, six function edits
+per series. All 240 edited graphs decoded. None of the 120 read-only
+requests fell back. Each compiler read a graph of about 101.43 MiB.
+
+| Reader | Change in private commit on open (MiB) | Decode (ms) | Edit (s) | Six edits (s) | Job CPU (s) | rustc CPU (s) | Private resident peak (GiB) | Job commit high (GiB) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [Control 1](results/windows/tuning/mapping256-control10.jsonl) | 101.63 | 118 | 6.28 | 39.34 | 388.41 | 336.66 | 5.43 | 7.50 |
+| [Read 1](results/windows/tuning/mapping256-read10.jsonl) | 0.20 | 126 | 6.39 | 48.71 | 388.36 | 335.69 | 5.41 | 7.55 |
+| [Read 2](results/windows/tuning/mapping256-read-b10.jsonl) | 0.20 | 121 | 6.39 | 39.62 | 384.02 | 336.08 | 5.40 | 7.51 |
+| [Control 2](results/windows/tuning/mapping256-control-b10.jsonl) | 101.63 | 115 | 6.42 | 39.77 | 385.55 | 336.31 | 5.42 | 7.49 |
+
+Commit change and decoder time are per-compiler medians. The change is
+sampled immediately around opening and checking the header. Decode time
+includes faults on first access. Edit and private resident peak are wave
+medians. CPU is summed over the six edits and the Job commit high covers
+the whole series. The transient commitment dropped by about 101 MiB per
+compiler. The build peaks later. There is no clear improvement in peak
+memory or latency.
+
+Edit six in the first read-only series took 16.81 s against 7.93 s in
+the repeat. Both wrote 1,436 MiB of logical Job transfers and used about
+81 CPU seconds. All ten compilers were still alive before linking, with
+little CPU activity for several seconds. The host then recorded about
+1,314 MiB of writes in under one second. These host counters include
+other processes and delayed writes. The trace cannot attribute the wait
+to a particular disk operation.
+
+Use `$inputs` and `$retain` from the copy and Cargo comparisons.
+
+```powershell
+python @inputs @retain --count 3 --rounds 2 --first-edit 8610 --graph-read verify
+python @inputs @retain --count 10 --first-edit 8613 --graph-read control
+python @inputs @retain --count 10 --first-edit 8620 --graph-read read
+python @inputs @retain --count 10 --first-edit 8627 --graph-read read
+python @inputs @retain --count 10 --first-edit 8634 --graph-read control
+```
+
 ### Can the compiler avoid rewriting unchanged graph bytes?
 
 After seven edited waves, a [block comparison](results/windows/tuning/state-compare.jsonl)
