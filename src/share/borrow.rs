@@ -13,6 +13,8 @@ use std::{
     process::Command,
 };
 
+mod frame;
+
 const METADATA: [&str; 2] = ["dep-graph.bin", "query-cache.bin"];
 const READ: u32 = 1;
 const WRITE: u32 = 2;
@@ -141,6 +143,19 @@ fn artifact(name: &OsStr) -> bool {
         })
 }
 
+// Pinned rustc may still promote green queries after rejecting a damaged
+// query-cache header. Refuse the entire candidate if one of its three
+// serialized inputs lacks the pinned header or end marker. These checks
+// detect obvious truncation and version mismatch, not arbitrary corruption.
+fn serialized(path: &Path, query: bool) -> io::Result<()> {
+    const HEADER: &[u8] = b"RSIC\0\0\x1e1.100.1 (20ddd0171 2026-11-25)";
+    let mut input = pin(path)?;
+    let mut header = [0; HEADER.len()];
+    input.read_exact(&mut header)?;
+    require(header.as_slice() == HEADER)?;
+    require(frame::valid(input, HEADER.len() as u64, query)?)
+}
+
 // rustc's work-product list does not include the separate bitcode files.
 // An incomplete set can fail late in codegen, and malformed key lines
 // can panic the LLVM backend. Accept only the audited ThinLocal layout.
@@ -171,11 +186,12 @@ fn inventory(dir: &Path) -> io::Result<()> {
         let meta = entry.metadata()?;
         let name = entry.file_name();
         require(meta.is_file() && meta.len() > 0 && meta.file_attributes() & REPARSE == 0)?;
-        if METADATA.iter().any(|file| name == *file) || name == "thin-lto-past-keys.bin" {
+        if name == "thin-lto-past-keys.bin" {
             continue;
         }
-        if name == "work-products.bin" {
-            work = true;
+        if METADATA.iter().any(|file| name == *file) || name == "work-products.bin" {
+            serialized(&entry.path(), name == "query-cache.bin")?;
+            work |= name == "work-products.bin";
             continue;
         }
         let (stem, ext) = name

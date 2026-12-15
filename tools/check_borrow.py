@@ -208,7 +208,8 @@ pub fn pause(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
         finish(start(1, bias=19, SKYFORGE_BORROW_METADATA="0"), "baseline")
         finish(start(1, bias=20), "private")
         verify(9, orphans=1)
-    for fault in ("missing-bc", "bad-key", "incomplete-key", "empty-object", "duplicate-key"):
+    for fault in ("missing-bc", "bad-key", "incomplete-key", "empty-object", "duplicate-key",
+                  "bad-query", "query-trailer", "query-offset", "query-tag", "graph-version", "bad-products"):
         damaged = root / fault
         donor = damaged / unit.name / base.name
         shutil.copytree(base, donor)
@@ -222,6 +223,25 @@ pub fn pause(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
             keys.write_bytes(keys.read_bytes().split(b"\n", 1)[1])
         elif fault == "duplicate-key":
             keys.write_bytes(keys.read_bytes() * 2)
+        elif fault == "bad-query":
+            with (folder / "query-cache.bin").open("r+b") as file:
+                file.write(b"corrupt")
+        elif fault == "query-trailer":
+            with (folder / "query-cache.bin").open("r+b") as file:
+                file.seek(-1, 2)
+                file.truncate()
+        elif fault in ("query-offset", "query-tag"):
+            with (folder / "query-cache.bin").open("r+b") as file:
+                file.seek(-21, 2)
+                if fault == "query-tag":
+                    file.seek(int.from_bytes(file.read(8), "little"))
+                file.write(b"\xff" * 8)
+        elif fault == "graph-version":
+            with (folder / "dep-graph.bin").open("r+b") as file:
+                file.seek(7)
+                file.write(b"X")
+        elif fault == "bad-products":
+            (folder / "work-products.bin").write_bytes(b"RSIC")
         else:
             next(folder.glob("*.o")).write_bytes(b"")
         before = snapshot(donor)

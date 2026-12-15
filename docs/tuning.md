@@ -1627,6 +1627,23 @@ The probe calls `gc.collect()` before each hash and uses a fresh
 `tracemalloc.start()` and `tracemalloc.get_traced_memory()` around
 each operation. This affects benchmark overhead outside compilation.
 
+#### Rejecting damaged snapshots before borrowing
+
+A local probe changed just the first bytes of `query-cache.bin` while
+keeping its graph. Stock Windows rustc 1.100.1 exited 101 while promoting a
+green query. Rustc's [cache loader](https://github.com/rust-lang/rust/blob/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/compiler/rustc_incremental/src/persist/load.rs)
+can construct an empty query index while preserving the previous graph.
+
+After the timings above, both borrowing modes gained bounded reads of
+the three serialized files before use and publication. Check the compiler
+header, end marker and the location and tag of the
+[query footer](https://github.com/rust-lang/rust/blob/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/compiler/rustc_middle/src/query/on_disk_cache.rs#L154-L167).
+`tools/check_borrow.py` exercises damaged offsets, tags, versions, end
+markers and incomplete sets. A rejected donor stays untouched. This
+guard is for first-use borrowing. It cannot fix stock rustc's handling of
+its own private cache. The checks do not authenticate contents or detect
+arbitrary corruption inside a correctly framed file. Use trusted stores.
+
 ### Opening the previous graph without a private copy
 
 Rust's pinned Windows file mapping for incremental state reserves private
