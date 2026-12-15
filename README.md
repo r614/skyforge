@@ -147,6 +147,10 @@ test programs separately.
 * On the Windows test machine, sessions cut median wall time by 16–18%
   and peak private memory by 6–7%. Two long stalls made the ten-worktree
   total slower than Cargo.
+* An [experimental compiler with periodic checkpoints](docs/scaling.md#periodic-checkpoints-with-compact-links)
+  finished the ten-way edit in 9.60 seconds versus 13.27 for Cargo and
+  13.70 for sccache. Across six repeats, it used 15.5% less CPU than
+  Cargo. Including the first command brought total wall time to a tie.
 * [Experimental incremental links](docs/scaling.md#experimental-incremental-links)
   reached 1.67× at ten worktrees. The development setting changes linker
   optimizations and roughly triples the test image size.

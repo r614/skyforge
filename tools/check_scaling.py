@@ -359,6 +359,7 @@ class Scaling(unittest.TestCase):
     def test_process_windows(self):
         row = dict(process_spans_us=[
             ("link", 800000, 900000, 50000), ("rustc/probe", 1, 20, 0),
+            ("rustc/___", 200000, 410000, 4000),
             ("rustc/@file", 500000, 950000, 400000)])
         self.assertEqual(render_scaling.process_windows(row, 1), [[(0.5, 0.95)], [(0.8, 0.9)]])
         self.assertIsNone(render_scaling.process_windows(row, 2))
@@ -401,7 +402,7 @@ class Scaling(unittest.TestCase):
         feedback = BASE / "tuning/feedback64-wide3.jsonl"
         opts, waves, _ = render_scaling.compact(feedback)
         self.assertEqual(opts["study"], "feedback64")
-        decisions, = (row["llvm"] for row in waves if "llvm" in row)
+        decisions, = (row["llvm"] for row in waves if "llvm" in row and row["scenario"] == "edit")
         self.assertEqual([d["lto_copy"] for d in decisions], [96] + [186] * 5)
         self.assertEqual([d["focused_module"] for d in decisions], [3] + [0] * 5)
         config, rows, _ = render_scaling.compact(isolated)
@@ -409,7 +410,27 @@ class Scaling(unittest.TestCase):
         self.assertEqual(set(row["linkage"] for row in rows), {"compact"})
         with self.assertRaises(ValueError):
             render_scaling.render([control, isolated])
+        delta = BASE / "tuning/delta256-wide3.jsonl"
+        checkpoint = BASE / "tuning/checkpoint256-wide3.jsonl"
+        self.assertEqual(render_scaling.compact(delta)[0]["study"], "delta")
+        opts, waves, _ = render_scaling.compact(checkpoint)
+        self.assertEqual(opts["study"], "checkpoint")
+        for row in waves:
+            if row["scenario"] == "open":
+                self.assertEqual(len(row["processes"][0][0]), 3)
+                self.assertTrue(row["resources"][0])
+                self.assertEqual(row["low_cpu"], [[]])
+        self.assertEqual([row["deferred_saves"] for row in waves if row["mode"] == "session"
+                          and row["scenario"] == "edit"], [12])
         with tempfile.TemporaryDirectory() as tmp:
+            malformed = Path(tmp) / "invalid.jsonl"
+            head, *rows = map(json.loads, checkpoint.read_text("utf-8").splitlines())
+            edit = next(row for row in rows if row["mode"] == "session" and row["scenario"] == "edit")
+            for broken in ([0, 1, 3], [0, 1], [0, True, 2]):
+                edit["checkpoint_steps"] = broken
+                malformed.write_text("\n".join(map(json.dumps, [head, *rows])), "utf-8")
+                with self.assertRaises(ValueError):
+                    render_scaling.compact(malformed)
             path = Path(tmp) / "module.jsonl"
             head, *rows = map(json.loads, control.read_text("utf-8").splitlines())
             head.update(edit_pattern="module", session_options={"SKYFORGE_CGU_GROUPS": "caller"})

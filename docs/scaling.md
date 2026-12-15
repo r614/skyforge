@@ -93,6 +93,65 @@ workspace's artifacts private. Reusing the prepared graph did little
 to reduce target storage. The caches also include priming and earlier
 experiments on these targets.
 
+## Periodic checkpoints with compact links
+
+This rerun uses the same single-function edits. In Skyforge, the
+[isolated compiler](tuning.md#saving-a-complete-session-less-often)
+batches the copies selected by LLVM and saves a full incremental
+session every third edit. Rustc validates the last complete session,
+compiles the change and links a new executable every time. Both
+controls retain their normal job limits. These are experimental results.
+
+Times are in seconds. Wall, CPU and peak private memory are medians
+over six synchronized waves. The p95 covers individual commands.
+The last column includes all six wave durations.
+
+| Worktrees | Mode | Wall | Job CPU | rustc CPU | Linker CPU | Private GiB | p95 | Wall total |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| [3](results/windows/tuning/checkpoint256-wide3.jsonl) | Cargo | 5.97 | 20.32 | 15.24 | 2.58 | 3.41 | 6.10 | 35.89 |
+| | sccache | 6.03 | 20.36 | 15.20 | 2.62 | 3.42 | 6.09 | 36.08 |
+| | Skyforge | **4.56** | 14.88 | 11.09 | 2.50 | 3.13 | 4.88 | 27.63 |
+| [5](results/windows/tuning/checkpoint256-wide5.jsonl) | Cargo | 7.85 | 39.67 | 30.03 | 5.12 | 5.66 | 16.89 | 56.02 |
+| | sccache | 7.85 | 39.67 | 29.83 | 5.30 | 5.67 | 7.96 | 47.08 |
+| | Skyforge | **5.65** | 30.25 | 22.83 | 5.01 | 5.18 | 6.18 | 34.92 |
+| [10](results/windows/tuning/checkpoint256-wide10.jsonl) | Cargo | 13.27 | 105.17 | 76.96 | 15.80 | 10.99 | 13.75 | 80.31 |
+| | sccache | 13.70 | 105.74 | 77.40 | 15.81 | 11.00 | 14.14 | 82.11 |
+| | Skyforge | **9.60** | 84.62 | 64.34 | 11.98 | 10.12 | 10.23 | 57.87 |
+
+The median speedups over Cargo were **1.31×, 1.39× and 1.38×**.
+Skyforge finished first in all 18 edited waves. All 324 edits passed
+the value check and each of 54 final executables passed all 187 tests.
+All 108 sccache requests for the changed crate were uncacheable.
+The 16.91 s third Cargo wave at five worktrees remains in the totals.
+
+| Worktrees | Mode | Opening wall | Opening + six edits | Six edits CPU | Six edits rustc CPU | Peak working set, GiB | Retained, MiB |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 3 | Cargo | 6.25 | 42.14 | 120.98 | 90.97 | 2.52 | 0 |
+| | sccache | 6.75 | 42.83 | 122.23 | 91.41 | 2.58 | 8 |
+| | Skyforge | 6.41 | 34.05 | 92.59 | 69.61 | 2.25 | 135 |
+| 5 | Cargo | 8.32 | 64.34 | 238.25 | 180.00 | 4.18 | 0 |
+| | sccache | 8.83 | 55.90 | 238.58 | 178.53 | 4.26 | 7 |
+| | Skyforge | 8.70 | 43.62 | 192.33 | 148.06 | 3.65 | 225 |
+| 10 | Cargo | 14.39 | **94.70** | 630.41 | 461.53 | 8.00 | 0 |
+| | sccache | 15.08 | 97.19 | 637.52 | 466.05 | 8.09 | 8 |
+| | Skyforge | 36.98 | **94.85** | 532.72 | 416.19 | 7.13 | 428 |
+
+Including entry erased the ten-way time advantage. During the slow
+opening wave five LINK processes were alive throughout three intervals
+of low activity between 15.47 and 35.85 s. The job used 1.08 CPU seconds
+in those 19.87 s. The counters cannot identify the cause. Select
+**First edit on entry** in the [report](#repeating-the-compiler-experiments)
+to inspect the process lifetimes. The last two columns give median
+sampled working set peaks and private memory retained after a repeat.
+
+Skyforge saved on entry, deferred 72 of 108 saves and batched
+254 of 256 objects per edited compilation. At ten worktrees the four
+deferred waves used a median 63.89 s of rustc CPU, against 80.11 s
+for the two full saves. The complete six-wave job used 15.5% less CPU
+than Cargo. A 10× speedup on the median Cargo wave would allow 1.33 s
+or at most 31.85 CPU seconds across 24 logical CPUs. Rustc alone still
+used twice that budget. These measurements include no test execution.
+
 ## Experimental incremental links
 
 This second comparison ran both controls again. Only the Skyforge arm
@@ -599,7 +658,7 @@ $results = 'docs/results/windows'
 $files = foreach ($n in 3, 5, 10) {
     "$results/warm-$n.jsonl"
     "$results/ilk-$n.jsonl"
-    foreach ($name in 'module256', 'pool256', 'delta256', 'unit64') {
+    foreach ($name in 'checkpoint256', 'module256', 'pool256', 'delta256', 'unit64') {
         "$results/tuning/$name-wide$n.jsonl"
     }
 }

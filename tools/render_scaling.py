@@ -51,7 +51,8 @@ def process_windows(row, count):
     spans = row.get("process_spans_us", ())
     compilers, linkers = [], []
     for label, start, end, _ in spans:
-        if label.startswith("rustc/") and label != "rustc/probe":
+        # On entry Cargo can also ask rustc to describe a dummy crate.
+        if label.startswith("rustc/") and label not in ("rustc/probe", "rustc/___"):
             group = compilers
         elif label in ("link", "lld-link", "rust-lld"):
             group = linkers
@@ -120,7 +121,7 @@ def compact(path):
                 raise ValueError(f"missing MSVC linker database sizes in {path}")
         selected.sort(key=lambda r: r["trial"])
         group["waves"] = [scaling.wave_metrics(r) for r in selected]
-        if group["scenario"] == "edit":
+        if group["scenario"] != "unchanged":
             group["processes"] = [process_windows(r, info["agents"]) for r in selected]
             group["resources"] = [resource_points(r) for r in selected]
             group["low_cpu"] = [low_cpu_intervals(points) for points in group["resources"]]
@@ -261,9 +262,9 @@ MSVC incremental links are for development. The 64-unit studies change code gene
 <p><small>Totals start with the first command on prepared targets. They exclude unchanged builds and time spent running tests.</small></p>
 </section>
 <section id="processes" hidden>
-<div class="heading"><h2>Inside an edited wave</h2>
-<div><label>Worktrees <select id="width"></select></label> <label>Wave <select id="wave"></select></label></div></div>
-<p>Each line shows one process from creation to exit. A compiler can wait for its linker. The lines include waiting time and overlap.</p>
+<div class="heading"><h2 id="inside">Inside an edited wave</h2>
+<div><label>Worktrees <select id="width"></select></label> <label id="waveLabel">Wave <select id="wave"></select></label></div></div>
+<p>Each line shows one process from creation to exit. A compiler can wait for its linker. The lines include waiting time and overlap. Compiler probes are excluded from the tracks and included in the job totals.</p>
 <div id="tracks"></div>
 <small>All three use the same scale in seconds. Process offsets start just before dispatch. Each mode ran separately.</small>
 <div class="scroll"><table id="usage"><thead><tr><th>Mode</th><th>Wall, s</th><th>Job CPU, s</th>
@@ -477,8 +478,10 @@ function drawUsage(runs,i){
    for(const [k,v] of Object.entries({x:x(start),width:x(end)-x(start),height:180,fill:color,opacity:0.11}))
     band.setAttribute(k,v);
    plot.append(band);
+   const alive=r.processes[i]?.[1].filter(([a,b])=>a<=start/1e6&&b>=end/1e6).length;
    intervals.push(name+" used "+(used/1e6).toFixed(2)+" CPU seconds between "+(start/1e6).toFixed(2)+
-    " and "+(end/1e6).toFixed(2)+" seconds.");
+    " and "+(end/1e6).toFixed(2)+" seconds."+(alive?" "+alive+" linker process"+(alive===1?" was":"es were")+
+    " present throughout that interval.":""));
   }
  }
  $("pauseNote").hidden=!intervals.length;
@@ -514,10 +517,13 @@ function drawUsage(runs,i){
   "Lines connect samples about 250 ms apart. The slider shows the nearest sample. Peak measurements above use a finer interval.");
 }
 function drawProcesses(){
- const n=Number($("width").value),i=Number($("wave").value)-1;
- const runs=data.runs.filter(r=>r.linkage===$("linkage").value&&r.scenario==="edit"&&r.agents===n);
- $("processes").hidden=scenario!=="edit"||!runs.some(r=>r.processes.some(Boolean));
+ const opening=scenario==="open";
+ const n=Number($("width").value),i=opening?0:Number($("wave").value)-1;
+ const runs=data.runs.filter(r=>r.linkage===$("linkage").value&&r.scenario===scenario&&r.agents===n);
+ $("processes").hidden=scenario==="unchanged"||!inspectable(runs);
  if($("processes").hidden)return;
+ $("inside").textContent=opening?"Inside the first edit on entry":"Inside an edited wave";
+ $("waveLabel").hidden=opening;
  drawBudget(runs,i);drawUsage(runs,i);
  const body=$("tracks");body.replaceChildren();
  if(!runs.every(r=>r.processes[i])){
@@ -548,14 +554,20 @@ function drawProcesses(){
 }
 for(const id of ["width","wave","goal","signal"])$(id).onchange=drawProcesses;
 function inspectWave(n,i){
- $("width").value=n;$("wave").value=i+1;drawProcesses();
- $("wave").focus({preventScroll:true});$("processes").scrollIntoView({block:"start"});
+ $("width").value=n;
+ if(scenario==="edit")$("wave").value=i+1;
+ drawProcesses();
+ $(scenario==="open"?"width":"wave").focus({preventScroll:true});$("processes").scrollIntoView({block:"start"});
 }
+function inspectable(rows){
+ return rows.some(r=>r.processes?.some(Boolean))||rows.every(r=>r.resources?.some(Boolean));
+}
+function waveName(i){return scenario==="open"?"First edit on entry":"Wave "+(i+1)}
 function showPauses(rows){
  const box=$("pauses");box.replaceChildren();box.hidden=true;
  for(const r of rows){
   const matched=rows.filter(other=>other.agents===r.agents);
-  if(!matched.some(other=>other.processes.some(Boolean)))continue;
+  if(!inspectable(matched))continue;
   r.low_cpu.forEach((intervals,i)=>{
    if(!intervals.length||!matched.every(other=>other.resources[i]))return;
    if(box.hidden){
@@ -566,7 +578,7 @@ function showPauses(rows){
    const maxTime=Math.ceil(Math.max(...matched.map(other=>other.resources[i].at(-1)[0]))/1e6)*1e6;
    for(const [start,end] of intervals){
     const b=document.createElement("button");b.style.color=modes[r.mode][1];
-    b.textContent=modes[r.mode][0]+" · "+r.agents+" worktrees · Wave "+(i+1)+" · "+((end-start)/1e6).toFixed(2)+" s";
+    b.textContent=modes[r.mode][0]+" · "+r.agents+" worktrees · "+waveName(i)+" · "+((end-start)/1e6).toFixed(2)+" s";
     b.setAttribute("aria-controls","samples");
     b.onclick=()=>{
      $("cursor").value=Math.round((start+end)*500/maxTime);
@@ -604,7 +616,7 @@ function draw(){
  const ratio=x=>Math.min(100,100*x/top);
  for(const b of $("cases").children)b.setAttribute("aria-pressed",b.dataset.case===scenario);
  $("title").textContent=title; $("legend").textContent=(scenario==="open"?"Single wave":"Median per wave")+"  ·  Lower is better";
- const interactive=scenario==="edit"&&rows.some(r=>r.processes.some(Boolean));
+ const interactive=scenario!=="unchanged"&&inspectable(rows);
  $("note").textContent=(interactive?"Select a dot to inspect that wave. ":"Each dot is one wave. ")+note+
   " The right column compares each mode with Cargo at the same width.";
  if((data.study==="pool"||data.study==="delta")&&scenario!=="unchanged"){
@@ -630,9 +642,9 @@ function draw(){
     '<span class="number">'+v.toFixed(unit==="MiB"?1:2)+' '+unit+'</span><span class="number '+(change<0?"up":change>0?"down":"")+'">'+diff+'</span>';
    r.waves.forEach((wave,i)=>{
     const v=wave[k];
-    const active=interactive&&g.some(x=>x.processes.some(Boolean));
+    const active=interactive&&inspectable(g);
     const dot=document.createElement(active?"button":"span");dot.className="dot";dot.style.left=ratio(v)+"%";
-    dot.title=name+" · "+n+" worktrees · Wave "+(i+1)+" · "+v.toFixed(3)+" "+unit;
+    dot.title=name+" · "+n+" worktrees · "+waveName(i)+" · "+v.toFixed(3)+" "+unit;
     if(active){
      dot.setAttribute("aria-label",dot.title);dot.setAttribute("aria-controls","processes");
      dot.onclick=()=>inspectWave(n,i);

@@ -1333,9 +1333,12 @@ In the [interactive report](scaling.md#reproduce), select a flagged wave
 to see the intervals shaded in the relevant mode's color. These markers
 require the whole Windows Job to use less than half of one logical CPU
 on average in each successive sampling interval for at least two
-seconds. Gaps over 750 ms break the sequence. Only edited waves recorded
-with `--timeline` can show markers. They identify low activity, with no
-adjustment to time or resource totals.
+seconds. Gaps over 750 ms break the sequence. Opening and edited waves
+recorded with `--timeline` can show markers. They identify low activity, with no
+adjustment to time or resource totals. Select **First edit on entry**
+to inspect the cost of starting each session. When the observations
+are complete, the report counts top-level linker processes present for
+the entire highlighted interval. A live process can be waiting.
 
 Examples include the last [mixed Skyforge edit](scaling.md#one-module-change-in-ten-worktrees),
 the last [ten-way Cargo module edit](results/windows/tuning/module256-wide10.jsonl)
