@@ -14,9 +14,9 @@ pub(crate) fn observe(graph: &Arc<SerializedDepGraph>) {
     }
 }
 
-/// Count one path per invalidated unit in the *old* graph. Query edges
-/// are ordered. A red node can have multiple red inputs, and traversal
-/// may have stopped at the first one. Missing or unknown is distinct.
+/// Count the first observed red path in the old graph. A recomputed
+/// unit can itself end up green. Its previous dependencies are still
+/// informative. These observations are independent of LLVM's decision.
 pub fn report(tcx: TyCtxt<'_>, nodes: impl Iterator<Item = DepNode>) {
     if std::env::var("SKYFORGE_OBSERVE_CGUS").as_deref() != Ok("1") {
         return;
@@ -25,13 +25,14 @@ pub fn report(tcx: TyCtxt<'_>, nodes: impl Iterator<Item = DepNode>) {
         return;
     };
     let mut paths = BTreeMap::<String, usize>::new();
+    let mut dependencies = BTreeMap::<String, usize>::new();
     let mut green = 0;
     let mut total = 0;
     for root in nodes {
         total += 1;
-        if tcx.dep_graph.is_green(&root) {
+        let was_green = tcx.dep_graph.is_green(&root);
+        if was_green {
             green += 1;
-            continue;
         }
         let mut path = String::new();
         let mut node = &root;
@@ -40,11 +41,25 @@ pub fn report(tcx: TyCtxt<'_>, nodes: impl Iterator<Item = DepNode>) {
                 path.push('.');
             }
             path.push_str(&format!("{:?}", node.kind));
+            if node.kind == rustc_middle::dep_graph::DepKind::crate_hash
+                && let Some(id) = node.extract_def_id(tcx)
+                && !id.is_local()
+            {
+                let name = tcx.crate_name(id.krate);
+                if name
+                    .as_str()
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                {
+                    path.push('.');
+                    path.push_str(name.as_str());
+                }
+            }
             let Some(index) = old.node_to_index_opt(node) else {
                 path.push_str(".absent");
                 break;
             };
-            if !tcx.dep_graph.is_red(node) {
+            if !(level == 0 && was_green) && !tcx.dep_graph.is_red(node) {
                 path.push_str(".unknown");
                 break;
             }
@@ -60,10 +75,19 @@ pub fn report(tcx: TyCtxt<'_>, nodes: impl Iterator<Item = DepNode>) {
                 path.push_str(".limit");
             }
         }
-        *paths.entry(path).or_default() += 1;
+        if was_green {
+            if node != &root {
+                *dependencies.entry(path).or_default() += 1;
+            }
+        } else {
+            *paths.entry(path).or_default() += 1;
+        }
     }
     eprintln!("skyforge: measurements observed_cgus={total} observed_green={green}");
     for (path, count) in paths {
         eprintln!("skyforge: previous red path {count} {path}");
+    }
+    for (path, count) in dependencies {
+        eprintln!("skyforge: previous red input {count} {path}");
     }
 }

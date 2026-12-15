@@ -31,6 +31,15 @@ class Scaling(unittest.TestCase):
         self.assertEqual(seeds.causes(trace)["observed_green"], 5)
         with self.assertRaises(ValueError):
             seeds.causes(trace.replace("path 2", "path 1"))
+        extra = ("skyforge: previous red input 3 CompileCodegenUnit.optimized_mir\n"
+                 "skyforge: measurements inspected_units=2 assembly_units=1 unknown_units=0\n"
+                 "skyforge: measurements thin_generated=2 thin_reoptimized=1 thin_restored=4 "
+                 "thin_equal=2 thin_same_key=1 thin_checked=1 thin_identical=1\n")
+        row = seeds.causes(trace + extra)
+        self.assertEqual(row["thin"]["thin_checked"], 1)
+        for wrong in ("input 3", "thin_identical=1", "thin_same_key=1", "thin_generated=2", "assembly_units=1"):
+            with self.assertRaises(ValueError):
+                seeds.causes(trace + extra.replace(wrong, wrong[:-1] + "8"))
         data = BASE / "tuning/direct256-away3.jsonl"
         fork, direct = seeds.summaries(data)
         self.assertEqual((fork["mode"], direct["mode"]), ("fork", "direct"))

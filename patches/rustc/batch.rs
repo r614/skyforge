@@ -1,6 +1,8 @@
 //! Batch only the post-ThinLTO copies requested by the pinned LLVM backend.
 //! The compiler still selects, hashes and optimizes all real modules. The
 //! worker-exit path retires on any error, including incomplete LTO joins.
+#[path = "audit.rs"]
+mod audit;
 extern crate rustc_ast;
 extern crate rustc_codegen_llvm;
 extern crate rustc_errors;
@@ -212,7 +214,7 @@ fn feedback() -> bool {
 
 pub(super) fn eligible(tcx: TyCtxt<'_>) -> bool {
     let opts = &tcx.sess.opts;
-    (batching() || (feedback() && tcx.sess.lto() == config::Lto::ThinLocal))
+    (batching() || ((feedback() || audit::enabled()) && tcx.sess.lto() == config::Lto::ThinLocal))
         && opts.test
         && (!matches!(
             env::var("SKYFORGE_BATCH_CGU").as_deref(),
@@ -232,12 +234,13 @@ pub(super) fn eligible(tcx: TyCtxt<'_>) -> bool {
             .output_types
             .iter()
             .all(|(k, p)| p.is_none() && matches!(k, OutputType::Exe | OutputType::DepInfo))
-        && !tcx.dep_graph.previous_work_products().is_empty()
+        && (!tcx.dep_graph.previous_work_products().is_empty() || audit::enabled())
 }
 
 #[allow(unsafe_code)]
 pub(super) fn start(tcx: TyCtxt<'_>) -> Box<dyn Any> {
     assert!(COPY.lock().unwrap().is_none());
+    audit::begin(tcx);
     crate::lowering::report(tcx);
     let boxed = Llvm::new();
     let raw = Box::into_raw(boxed).cast::<Llvm>();
@@ -426,6 +429,7 @@ pub(super) fn join(
             );
         }
     }
+    audit::finish(&modules);
     (modules, products)
 }
 
@@ -462,7 +466,11 @@ impl ExtraBackendMethods for Batch {
         name: Symbol,
         bitcode: bool,
     ) -> (ModuleCodegen<Self::Module>, u64) {
-        self.0.compile_codegen_unit(tcx, name, bitcode)
+        let result = self.0.compile_codegen_unit(tcx, name, bitcode);
+        if audit::enabled() {
+            audit::inspect(tcx, name);
+        }
+        result
     }
 }
 
@@ -538,6 +546,7 @@ impl WriteBackendMethods for Batch {
         let timer = phases::task();
         let (todo, mut copies) = Llvm::run_thin_lto(c, prof, dcx, symbols, libs, inputs);
         phases::finish(timer, "select", todo.len() + copies.len());
+        audit::selected(c, &todo, copies.len());
         // Observe the real LLVM decision before any changes to scheduling.
         // The files leave the working directory only if rustc publishes it.
         if feedback() {

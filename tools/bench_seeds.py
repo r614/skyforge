@@ -81,6 +81,18 @@ def design(first, pairs):
             yield mode, first + 2 * block + index % 2
 
 
+THIN_FIELDS = ("thin_generated", "thin_reoptimized", "thin_restored", "thin_equal",
+               "thin_same_key", "thin_checked", "thin_identical")
+ASM_FIELDS = ("inspected_units", "assembly_units", "unknown_units")
+
+
+def inspection(sample):
+    if (not isinstance(sample, dict) or sample.keys() != set(ASM_FIELDS)
+            or any(type(v) is not int or not 0 <= v <= sample["inspected_units"] for v in sample.values())):
+        raise ValueError("missing or inconsistent MIR scan")
+    return sample
+
+
 def causes(output):
     sample = scaling.measurement(output, "observed_cgus", "observed_green")
     if not sample:
@@ -90,6 +102,14 @@ def causes(output):
         if path in sample["paths"]:
             raise ValueError("duplicate invalidation path")
         sample["paths"][path] = int(n)
+    inputs = re.findall(r"^skyforge: previous red input (\d+) ([A-Za-z0-9_.]+)$", output, re.M)
+    if inputs:
+        sample["red_inputs"] = {label: int(n) for n, label in inputs}
+        if len(sample["red_inputs"]) != len(inputs):
+            raise ValueError("duplicate red input")
+    if thin := scaling.measurement(output, *THIN_FIELDS):
+        sample["thin"] = thin
+        sample["mir"] = inspection(scaling.measurement(output, *ASM_FIELDS))
     check_path(sample)
     return sample
 
@@ -101,6 +121,21 @@ def check_path(sample):
             or any(not re.fullmatch("[A-Za-z0-9_.]+", k) or type(n) is not int or n <= 0 for k, n in paths.items())
             or sample["observed_green"] + sum(paths.values()) != sample["observed_cgus"]):
         raise ValueError("incomplete compiler invalidation trace")
+    inputs = sample.get("red_inputs", {})
+    if (not isinstance(inputs, dict)
+            or any(not re.fullmatch("[A-Za-z0-9_.]+", k) or type(n) is not int or n <= 0 for k, n in inputs.items())
+            or sum(inputs.values()) > sample["observed_green"]):
+        raise ValueError("invalid red inputs")
+    if "thin" in sample:
+        thin = sample["thin"]
+        if (not isinstance(thin, dict) or thin.keys() != set(THIN_FIELDS)
+                or any(type(n) is not int or n < 0 for n in thin.values())):
+            raise ValueError("invalid ThinLTO audit")
+        fresh, rerun, copied, equal, keys, checked, same = (thin[k] for k in THIN_FIELDS)
+        if inspection(sample["mir"])["inspected_units"] != fresh:
+            raise ValueError("MIR scans differ from freshly generated units")
+        if fresh + rerun + copied != sample["observed_cgus"] or not same <= checked <= keys <= equal <= fresh:
+            raise ValueError("inconsistent ThinLTO audit")
 
 
 def summaries(path):
@@ -123,6 +158,8 @@ def summaries(path):
     # recorded file counts only. New files also pin driver selection and
     # storage counts for every trial.
     storage = "include_producer" in info
+    if info.get("thin_audit"):
+        inspection(info["donor_mir"])
     if storage and type(info["include_producer"]) is not bool:
         raise ValueError("invalid donor selection")
     metrics = {"fork": [], "direct": []}
@@ -148,6 +185,8 @@ def summaries(path):
                 raise ValueError("incomplete graph or work product comparison")
             for observation in row["invalidation"]:
                 check_path(observation)
+                if info.get("thin_audit") and "thin" not in observation:
+                    raise ValueError("missing ThinLTO handoff")
         tests.add(row["tests_sha256"])
         scaling.check_compiler_observations(row, count)
         scaling.check_graph_reads(row["graph_reads"], count, info["graph_read"])
@@ -253,6 +292,7 @@ def run(args):
         _, output, _ = oss.timed_test(origin, donor, command)
         if "source=producer" not in output:
             raise RuntimeError("no baseline producer")
+        donor_mir = inspection(scaling.measurement(output, *ASM_FIELDS)) if args.observe else None
         oss.verify(origin, donor, oss.image(origin, target, output))
         baseline, = producer.glob("unit-*/base-*")
         unit_name = baseline.parent.name
@@ -267,7 +307,8 @@ def run(args):
                  driver=scaling.sha(driver), wrapper=scaling.sha(wrapper), psutil=psutil.__version__,
                  prime_cache=args.prime_cache, graph_read=args.graph_read, include_producer=args.include_producer,
                  agents=len(trees), first_edit=args.first_edit, pairs=args.pairs, lean=args.lean,
-                 baseline_files=len(snapshot), observe=args.observe, cargo_jobs=args.cargo_jobs,
+                 baseline_files=len(snapshot), observe=args.observe, thin_audit=args.observe,
+                 donor_mir=donor_mir, cargo_jobs=args.cargo_jobs,
                  baseline_bytes=sum(v[1] for v in snapshot.values()))
         meter = Meter(CpuProfile(), timeline=True)
         for trial, (mode, edit) in enumerate(design(args.first_edit, args.pairs), 1):
@@ -294,6 +335,8 @@ def run(args):
                 scaling.wave_metrics(stats)
                 if args.observe:
                     stats["invalidation"] = [causes(log) for log in outputs]
+                    if any("thin" not in r for r in stats["invalidation"]):
+                        raise RuntimeError(f"no ThinLTO audit in driver output\n{outputs[0][-3100:]}")
                 if args.lean:
                     stats.update(early_graphs=sum(scaling.measurement(log, "early_graph") == {"early_graph": 1}
                                                   for log in outputs),

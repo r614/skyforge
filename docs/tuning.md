@@ -961,6 +961,38 @@ python @seed @lean --first-edit 8688 --cargo-jobs 4 --observe > target/direct256
 python tools/bench_seeds.py --summarize target/direct256-away3.jsonl
 ```
 
+#### What rustc actually generated
+
+The [single-checkout trace](results/windows/tuning/direct256-audit1.jsonl)
+uses a second checkout as the donor. For each of four builds the compiler
+observed all 256 code generation units green *after* submission. At the
+LLVM boundary, 34 modules were newly serialized, 39 were reoptimized from
+previous bitcode and 183 bypassed optimization. Only the last count
+measures object reuse at that decision. All 34 new modules went through
+the backend. Of those, 27 matched the previous bitcode byte for byte,
+20 also had the same ThinLTO key and all 20 produced byte-identical
+objects. Seven equal bitcode inputs had a different key.
+
+The [second trace](results/windows/tuning/direct256-crates1.jsonl) names
+the first red dependency found when walking the previous graph. For 26
+units, this was an external crate hash reached through optimized MIR.
+Twenty paths led to `cargo_util_schemas`, five to `cargo_platform` and
+one to `cargo_util_terminal`. Seven other paths reached local HIR
+lowering. These paths identify candidates for investigation. A unit can
+have several red inputs and the count cannot determine why *every*
+module was regenerated.
+
+The optional `--observe` instrument checks the previous records and opens
+files for comparison. It adds work to the compiler. Use separate runs
+without it to measure an optimization. These counts never authorize
+skipping code generation. The donor included two units with assembly,
+which can depend on additional files read during code generation.
+
+```powershell
+$trace = 'tools/bench_seeds.py','--root','target/sf-scale','--count','1','--pairs','2','--prime-cache','--lean','--graph-read','read','--cargo-jobs','6','--observe'
+python @trace --first-edit 8745 > target/direct256-crates1.jsonl
+```
+
 ### Opening the previous graph without a private copy
 
 Rust's pinned Windows file mapping for incremental state reserves private

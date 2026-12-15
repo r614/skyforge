@@ -92,7 +92,7 @@ def patch(stage, env, *, owners=False, candidates=False):
         shutil.copyfile(PATCHES / name, stage / "rustc_monomorphize/src" / name)
     for name in ("stage.rs", "cleanup.rs", "journal.rs", "receipt.rs", "phases.rs", "kept.rs"):
         shutil.copyfile(PATCHES / name, stage / "rustc_interface/src" / name)
-    for name in ("batch.rs", "bitcode.rs", "lowering.rs", "views.rs", "gate.rs"):
+    for name in ("batch.rs", "bitcode.rs", "audit.rs", "lowering.rs", "views.rs", "gate.rs"):
         shutil.copyfile(PATCHES / name, stage / "driver/src" / name)
 
 
