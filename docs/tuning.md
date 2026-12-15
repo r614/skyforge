@@ -644,6 +644,63 @@ objects and left the completed session alone. Those compiles have no
 newly published objects to compare. Their logical job writes were
 339 MiB per wave against 445 MiB on the third edit.
 
+### How often to save the whole checkpoint
+
+An optional interval of six or twelve increases the number of changes
+that can use the last complete rustc checkpoint. Three is the default.
+Each policy has a separate counter, checked against both the current
+launcher and the actual finalized directory. Switching policy or compiler,
+losing a work product, or failing a counter check can only bring the next
+full save forward. A longer gap means rustc can redo more work if edits
+spread to new parts of the program. Every run below includes 12 edited
+waves, so all intervals include at least one full save.
+
+The ten-way local edits used retained objects and digest names. The
+three-way module edits used the learned partition, journal names and
+overlapping ordinary copies. All used read-only metadata, compact
+resolution, early graph release and direct bitcode inputs. The table
+shows seconds for the wave median, total for all edits, and entry plus
+all edits, with total job CPU and compiler CPU for the edits. The peak
+is median sampled private resident GiB. The last column counts direct
+pre-LTO inputs across all edits.
+
+| Workload | Interval | Median | Edits | With entry | Job CPU | rustc CPU | Peak | Direct |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Local ×10 | [3](results/windows/tuning/period256-local3x10.jsonl) | 6.34 | 81.48 | 93.30 | 800.33 | 703.56 | 5.46 | 20,400 |
+| Local ×10 | [6](results/windows/tuning/period256-local6x10.jsonl) | 6.28 | 79.20 | 93.72 | 774.53 | 674.33 | 5.44 | 25,500 |
+| Local ×10 | [12](results/windows/tuning/period256-local12x10.jsonl) | 6.21 | 76.23 | 88.38 | 737.58 | 640.81 | 5.46 | 28,050 |
+| Module ×3 | [3](results/windows/tuning/period256-module3x3.jsonl) | 4.90 | 57.37 | 63.91 | 201.77 | 181.22 | 1.75 | 6,090 |
+| Module ×3 | [6](results/windows/tuning/period256-module6x3.jsonl) | 4.74 | 58.32 | 65.00 | 188.45 | 166.70 | 1.71 | 7,608 |
+| Module ×3 | [12](results/windows/tuning/period256-module12x3.jsonl) | 4.77 | 54.89 | 64.80 | 196.22 | 173.98 | 1.74 | 8,349 |
+
+Moving from three to twelve reduced total job CPU by 7.8% on ten
+localized edits at a time. Elapsed time for 12 edits improved 6.4%.
+The savings concentrate on the waves that switch from a full save
+to a deferral. The 11 deferred waves in the twelve-edit arm had a
+median of 6.20 s. A complete save still took 7.68 s. For the module workload,
+six used the least CPU but took longest across all edits, including
+6.73 s and 6.81 s waves. Three finished soonest with entry included.
+These single runs support keeping the default at three and counting
+at least one full save in comparisons.
+
+Use the same [build and check steps](#using-the-original-thinlto-bitcode).
+Here are the commands in measurement order.
+
+```powershell
+$base = 'tools/scaling.py','run','--root','target/sf-scale','--modes','session',
+        '--rounds','12','--cpu-profile','--timeline','--phase-profile','--graph-writes','checkpoint',
+        '--incremental-link','--metadata-view','read','--compact-resolver','--release-graph','--borrow-bitcode'
+$ten = '--count','10','--object-batch','retain','--stage-objects','digest'
+$three = '--count','3','--object-batch','overlap','--stage-objects','journal',
+         '--edit-pattern','module','--cgu-groups','pool'
+python @base @ten --checkpoint-interval 6 --first-edit 8143
+python @base @ten --checkpoint-interval 3 --first-edit 8156
+python @base @ten --checkpoint-interval 12 --first-edit 8169
+python @base @three --checkpoint-interval 12 --first-edit 8182
+python @base @three --checkpoint-interval 3 --first-edit 8195
+python @base @three --checkpoint-interval 6 --first-edit 8208
+```
+
 ### Linking after a source reversion
 
 An incremental linker can see an older timestamp if edit B links one
