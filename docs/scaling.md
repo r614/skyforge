@@ -1018,6 +1018,15 @@ Private commitment can include pages that never become resident. The
 sampler probes support before the run and omits the private working set
 on older systems. All three sampled measures can miss a short peak.
 
+New Windows records integrate each of these samples over time. The
+`private_gib_seconds`, `working_set_gib_seconds` and, when supported,
+`private_ws_gib_seconds` fields use linear interpolation between every
+pair of observations. The time before the first observation uses its
+value. The final sample follows sampler shutdown. `memory_window_s` covers
+this measurement window, which includes a little time outside the wall
+timer. Check the maximum sample gap, since a long pause can distort
+the integral. The optional timeline contains fewer points.
+
 | Ten worktrees | Mode | Longest edited sample gap, s | Whole job peak, GiB |
 |---|---|---:|---:|
 | [Single function](results/windows/tuning/fused256-wide10.jsonl) | Cargo | 0.13 | 11.16 |
@@ -1095,9 +1104,16 @@ corresponding hook.
   the backend join. The normal compiler budget still applies throughout,
   and the linker requests its own slot. The runner rejects missing permits
   and reports median wait and hold times and maximum wait time in seconds.
-* `--metadata-view read|verify` enables [read-only NTFS rlib mappings](tuning.md#reserving-less-memory-for-dependency-metadata).
+* `--metadata-view read|verify|reuse|check-reuse` enables [read-only NTFS rlib mappings](tuning.md#reserving-less-memory-for-dependency-metadata).
   Verification compares the metadata bytes with the original loader.
+  The last two choices also look up still-live mappings by file identity.
+  `check-reuse` verifies each result against the original loader.
   The summary sums loads and logical byte counts over all worktrees and waves.
+* `--release-graph` lets the [dependency graph](tuning.md#reusing-live-mappings-and-releasing-compiler-state-earlier)
+  go when the type context exits. `early_graphs` counts opt-ins at this boundary.
+* `--compact-resolver` detaches [empty syntax index entries](tuning.md#detaching-empty-syntax-index-entries)
+  from the shared name resolution table. `resolver_slots` records the
+  detached and total entries for each compilation.
 * `--object-batch control|after|overlap|fused|scratch|retain` selects the copy strategy.
   The last three require `--stage-objects digest`. Scratch creates private
   copies. [Retain](tuning.md#keeping-linker-inputs-across-commands)

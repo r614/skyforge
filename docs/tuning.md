@@ -316,6 +316,96 @@ python @base --count 10 --rounds 6 --first-edit 7841 --metadata-view read
 python @base --count 10 --rounds 6 --first-edit 7848
 ```
 
+### Reusing live mappings and releasing compiler state earlier
+
+The [read-only loader](../patches/rustc/views.rs) can also look up a
+mapping the current compilation still holds. It opens and checks the
+requested file first. A local NTFS device, volume serial number and
+file index identify the stream, with alternate streams excluded. A weak
+reference must still upgrade and the length must match. A busy index or
+a miss takes the ordinary mapping path. The index holds at most 1,024
+weak references and never extends a mapping's lifetime.
+
+In [six changed compilations](results/windows/tuning/views256-check3.jsonl)
+the verification mode checked all 4,404 slices against rustc. Each compiler
+found 238 live mappings among 734 requests. Their logical archive lengths
+sum to 341,685,706 bytes per compiler. Those lengths do not measure reads
+or memory saved.
+
+Separately, [early graph release](../patches/rustc/release.patch) drops
+the linker's reference to the dependency graph when the type context ends.
+The work product index writer still runs and asserts that no type context
+is active. The pinned compiler only needed this reference to check that no
+dependency task was running. Compiler validation, codegen and publication
+rules are unchanged.
+
+Each row covers six ten-worktree edits using retained inputs and digest
+staging. Time is in seconds. The release column gives median private MiB
+per compiler just after the type context exits. The next column gives
+the median sampled peak of private resident GiB over the whole job.
+
+| Loader and graph lifetime | Wall | Job CPU | At release | Peak | Total wall | Total CPU |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| [Read, early](results/windows/tuning/views256-early10.jsonl) | 6.91 | 67.05 | 228.6 | 5.74 | 42.84 | 421.98 |
+| [Reuse, early](results/windows/tuning/views256-both10.jsonl) | 6.78 | 65.82 | 227.6 | 5.77 | 42.46 | 418.00 |
+| [Reuse, ordinary](results/windows/tuning/views256-reuse10.jsonl) | 6.94 | 67.84 | 462.4 | 5.74 | 42.54 | 423.06 |
+| [Read, ordinary](results/windows/tuning/views256-normal10.jsonl) | 6.87 | 66.98 | 463.5 | 5.77 | 42.41 | 417.25 |
+
+Releasing the graph freed about 235 MiB per compiler after the peak.
+Neither change produced a convincing speedup.
+
+### Detaching empty syntax index entries
+
+A [trace after analysis](results/windows/tuning/lower256-scan3.jsonl)
+found 4,121 of 29,859 entries still holding the resolver. All were
+`AstOwner::NonOwner` slots, which fall back to an ancestor. Together
+they pinned one shared table with 415,835 partial resolutions and 15,874
+owners. The [lowering patch](../patches/rustc/resolver.patch) gives all
+13,985 non-owner slots an empty shared table at indexing time. Every
+real owner keeps the original. In [nine more compilations](results/windows/tuning/lower256-detach3.jsonl)
+the same 4,121 slots remained after analysis, now holding zero resolutions
+and owners. The integration tests cover generated items, traits, nested definitions and recovery
+from a type error.
+
+Median private commitment at codegen submission fell from 721 to 686 MiB
+per compiler. The table compares six ten-worktree edits per arm. Peak and
+area are sampled private **resident** memory in GiB and GiB·s respectively.
+The third run also uses early release and the backend concurrency limit.
+It measures the combination, including time waiting for slots.
+
+| Settings | Wall | Job CPU | Peak | Area | Total wall | Total CPU |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| [Compact](results/windows/tuning/lower256-memory10.jsonl) | 7.23 | 68.65 | 5.47 | 22.28 | 43.36 | 421.59 |
+| [Original](results/windows/tuning/lower256-full10.jsonl) | 6.80 | 66.48 | 5.76 | 21.93 | 42.25 | 417.73 |
+| [Compact, early, backend limit](results/windows/tuning/lower256-left10.jsonl) | 7.07 | 61.10 | 5.36 | 21.11 | 43.81 | 383.78 |
+
+The smaller resolver lowered peak memory. Its longer runtime offset the
+benefit in the memory integral. Entry took 43.70 s in the first arm
+after a change of diagnostic flags, versus 11.73 and 11.95 s. Entry is
+separate in all three records.
+
+Repeat on [prepared targets](scaling.md#repeating-the-compiler-experiments)
+with the pinned experimental driver. Write each command to a separate
+JSONL file. The two diagnostic runs also change compiler flags on entry.
+
+```powershell
+$base = 'tools/scaling.py','run','--root','target/sf-scale','--modes','session',
+        '--cpu-profile','--timeline','--phase-profile','--graph-writes','checkpoint',
+        '--incremental-link','--object-batch','retain','--stage-objects','digest'
+$ten = '--count','10','--rounds','6'
+python @base --count 3 --rounds 2 --first-edit 8020 --metadata-view check-reuse --release-graph
+python @base @ten --first-edit 8023 --metadata-view read --release-graph
+python @base @ten --first-edit 8030 --metadata-view reuse --release-graph
+python @base @ten --first-edit 8037 --metadata-view reuse
+python @base @ten --first-edit 8044 --metadata-view read
+$trace = '--count','3','--rounds','3','--metadata-view','check-reuse','--release-graph','--diagnose'
+python @base @trace --first-edit 8051
+python @base @trace --first-edit 8055 --compact-resolver
+python @base @ten --first-edit 8059 --metadata-view read --compact-resolver
+python @base @ten --first-edit 8066 --metadata-view read
+python @base @ten --first-edit 8073 --metadata-view read --compact-resolver --release-graph --phase-limit backend
+```
+
 ### Can the compiler avoid rewriting unchanged graph bytes?
 
 After seven edited waves, a [block comparison](results/windows/tuning/state-compare.jsonl)
