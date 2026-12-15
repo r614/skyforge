@@ -793,6 +793,47 @@ class Scaling(unittest.TestCase):
         resident = scaling.wave_metrics(dict(sampled_peak_private_ws_bytes=2**30, retained_private_ws_bytes=3*2**20))
         self.assertEqual(resident, dict(peak_private_ws_gib=1, retained_private_ws_mib=3))
 
+    def test_disk_timeline(self):
+        from disk_profile import drive_name, paths, peaks
+        from session_bench import Meter
+        self.assertEqual(drive_name(["c:", "C:"]), "C:")
+        self.assertEqual(paths("C:")["write_s"], r"\LogicalDisk(C:)\Avg. Disk sec/Write")
+        for drives in ([], [""], ["C:", "D:"], ["//share"], ["C:extra"]):
+            with self.assertRaises(ValueError):
+                drive_name(drives)
+        with self.assertRaises(ValueError):
+            Meter(disk_sample=object())
+        usage = dict(tree_cpu_us=0, kernel_cpu_us=0, read_bytes=0, write_bytes=0, page_faults=0)
+        cpu = SimpleNamespace(idle=3)
+        profiler = SimpleNamespace(psutil=SimpleNamespace(cpu_times=lambda: cpu, disk_io_counters=lambda: None,
+                                                          virtual_memory=lambda: SimpleNamespace(available=5)))
+        with patch("session_bench.parallel.accounting", return_value=(lambda: usage, lambda: (3, 2, 1))):
+            sample = unittest.mock.Mock(return_value={"queue": 2})
+            meter = Meter(profiler, timeline=True, disk_sample=sample)
+        meter.previous = None
+        meter.area = meter.peak = [0, 0, 0]
+        meter.last_sample_ns = meter.longest_gap_ns = meter.sample_count = meter.next_ns = meter.origin_ns = 0
+        meter.series, meter.start_usage, meter.host_start = [], usage, cpu
+        with patch("session_bench.perf_counter_ns", side_effect=[0, 100_000_000, 250_000_000]):
+            for _ in range(3):
+                meter.record_sample()
+        self.assertEqual(len(meter.series), 2)
+        self.assertNotIn("disk", meter.series[0])
+        self.assertEqual(meter.series[1]["disk"], {"queue": 2})
+        sample.assert_called_once_with()
+        self.assertEqual(peaks(meter.series[:1]), {})
+        with self.assertRaises(ValueError):
+            peaks(meter.series)
+        values = dict.fromkeys(paths("X:"), 0)
+        values.update(write_s=0.002, sample_us=250, host_modified_bytes=2**20)
+        meter.series[1]["disk"] = values
+        self.assertEqual(scaling.wave_metrics({"timeline": meter.series})["drive_max_avg_write_ms"], 2)
+        self.assertEqual(peaks(meter.series)["host_max_modified_mib"], 1)
+        for value in (float("nan"), -1, True):
+            values["avg_queue"] = value
+            with self.assertRaises(ValueError):
+                peaks(meter.series)
+
     def test_memory_integral(self):
         from session_bench import Meter
         meter = Meter.__new__(Meter)

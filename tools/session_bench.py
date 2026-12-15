@@ -121,9 +121,12 @@ class Session:
 
 class Meter:
     """Start one job for the lifetime of each arm after cold preparation."""
-    def __init__(self, profiler=None, *, timeline=False):
+    def __init__(self, profiler=None, *, timeline=False, disk_sample=None):
         self.profiler = profiler
         self.timeline = timeline
+        self.disk_sample = disk_sample
+        if disk_sample and not timeline:
+            raise ValueError("disk counters require a timeline")
         self.totals, self.sample = parallel.accounting(live=True, profiler=profiler)
         if timeline and (not self.sample or not profiler):
             raise ValueError("timeline requires Windows CPU profiling")
@@ -140,6 +143,8 @@ class Meter:
             if self.timeline:
                 self.series = []
                 self.disk_start = self.profiler.psutil.disk_io_counters()
+                if self.disk_sample:
+                    self.disk_sample(prime=True)
             self.start_usage = self.totals()
             self.peak = [0, 0, 0]  # Private commit, working set, optional private working set.
             self.area = [0, 0, 0]  # Twice the trapezoidal integral in byte-nanoseconds.
@@ -191,6 +196,9 @@ class Meter:
                              host_writes=disk.write_count - self.disk_start.write_count,
                              host_read_time_raw=disk.read_time - self.disk_start.read_time,
                              host_write_time_raw=disk.write_time - self.disk_start.write_time)
+            # Skip the near-zero interval between priming and sample 0.
+            if self.disk_sample and self.series:
+                point["disk"] = self.disk_sample()
             self.series.append(point)
         return current
 

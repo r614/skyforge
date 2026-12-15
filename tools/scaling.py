@@ -428,11 +428,17 @@ def worker(cfg):
     if cfg["cpu_profile"]:
         from cpu_profile import CpuProfile
         profiler = CpuProfile()
-    meter = Meter(profiler, timeline=cfg.get("timeline", False))
     with ExitStack() as scope:
+        disk_sample = None
         trace = mode == "session" and cfg["diagnose"]
         if mode == "session":
             env.update(cfg["options"])
+        if cfg.get("disk_profile"):
+            import disk_profile
+            drives = ((tree / "target" / TARGETS[mode]).resolve().drive for tree in trees)
+            disk_sample = scope.enter_context(disk_profile.counters(drives))
+        # Create the Job before configure() can launch sccache.
+        meter = Meter(profiler, timeline=cfg.get("timeline", False), disk_sample=disk_sample)
         snapshot = configure(mode, Path(cfg["root"]), scope, env)
         if snapshot and meter.sample and not meter.sample()[0]:
             raise RuntimeError("sccache escaped its measurement job")
@@ -977,6 +983,8 @@ def run(args):
         raise ValueError("the rotating edits require the pinned Cargo fixture")
     if args.timeline and not args.cpu_profile:
         raise ValueError("--timeline requires --cpu-profile")
+    if args.disk_profile and not args.timeline:
+        raise ValueError("--disk-profile requires --timeline")
     if args.cpu_profile:
         if sys.platform != "win32":
             raise ValueError("CPU attribution requires Windows")
@@ -1052,7 +1060,8 @@ def run(args):
                 modes=args.modes, agents=args.count, rounds=args.rounds, first_edit=args.first_edit,
                 edit_pattern=args.edit_pattern,
                 session_options=options, diagnostics=args.diagnose, host_opt_level=args.host_opt_level,
-                timeline=args.timeline, codegen_units=args.codegen_units, lto_off=args.lto_off,
+                timeline=args.timeline, disk_profile=args.disk_profile,
+                codegen_units=args.codegen_units, lto_off=args.lto_off,
                 profile="incremental", command=command(project), cpu_profile=args.cpu_profile,
                 logical_cpus=os.cpu_count(), platform=platform.platform(), python=platform.python_version(),
                 git=benchmark.output(env, "git", "--version"),
@@ -1110,7 +1119,8 @@ def run(args):
         for mode in args.modes:
             cfg = dict(project=info["project"], root=str(args.root), mode=mode,
                        trees=list(map(str, trees)), cpu_profile=args.cpu_profile,
-                       diagnose=args.diagnose, timeline=args.timeline, options=options)
+                       diagnose=args.diagnose, timeline=args.timeline,
+                       disk_profile=args.disk_profile, options=options)
             arms[mode] = scope.enter_context(compare.arm(env, cfg, __file__))
             sample(mode, "open", 0)
         for trial in range(1, args.rounds + 1):
@@ -1138,6 +1148,9 @@ def wave_metrics(row):
         if row.get("private_ws_byte_seconds", 0) > row["ws_byte_seconds"]:
             raise ValueError("private resident integral exceeds total resident memory")
     stats = {}
+    if any("disk" in point for point in row.get("timeline", [])):
+        import disk_profile
+        stats.update(disk_profile.peaks(row["timeline"]))
     for label, name, divisor in (
             ("wall_s", "wall_us", 1e6), ("cpu_s", "tree_cpu_us", 1e6),
             ("user_cpu_s", "user_cpu_us", 1e6), ("kernel_cpu_s", "kernel_cpu_us", 1e6),
@@ -1325,6 +1338,9 @@ def summaries(path):
             raise ValueError(f"unexpected module worktree in {path}: {key}")
         if info.get("cpu_profile") and info["project"] == "cargo" and edited:
             check_compiler_observations(row, count)
+        if info.get("disk_profile"):
+            import disk_profile
+            disk_profile.peaks(row.get("timeline"))
         if row["mode"] == "session" and (len(row.get("session", [])) != count or (
                 row["trial"] and not all(s["graph_hit"] for s in row["session"]))):
             raise ValueError(f"missing session or graph hit in {path}: {key}")
@@ -1655,6 +1671,8 @@ def main():
                          help="also validate the same pinned driver once per overlapping registry batch")
     measure.add_argument("--timeline", action="store_true",
                          help="record Job and system counters every 250 ms for diagnosing stalls")
+    measure.add_argument("--disk-profile", action="store_true",
+                         help="sample Windows logical drive queue, latency and paging on the timeline")
     measure.add_argument("--diagnose", action="store_true", help="separate instrumented rustc study")
     measure.add_argument("--self-profile", nargs="?", const="alone", choices=("alone", "both"),
                          help="save measureme traces, optionally also collect time-passes events")

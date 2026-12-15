@@ -3506,6 +3506,72 @@ Use the same toolchain and Python environment as the
 python tools/compare.py cargo --profile incremental --agents 1 --cold 1 --rounds 1 --modes session --no-run --cpu-profile --scratch-dir $HOME
 ```
 
+## Drive queues during simultaneous edits
+
+This [paired comparison](results/windows/tuning/drive256-pair10.jsonl)
+uses ten warmed worktrees at once, the same six function edits per mode
+and `cargo test --release --offline --locked -p cargo --lib --no-run`.
+The harness alternated the order, checked the changed code after each
+wave and ran all 187 tests in each final executable outside the timer.
+The experimental session uses deferred checkpoints and **development
+linking**. Use ordinary release builds for production validation.
+
+| Mode | Median wave s | Total wall s | Job CPU s | Compiler CPU s | LINK CPU s | Peak private resident GiB | Peak private commit GiB | Unchanged s |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Unrestricted Cargo | 11.89 | 71.41 | 611.20 | 454.58 | 94.33 | 6.70 | 11.10 | 3.21 |
+| Skyforge | 6.56 | 40.69 | 395.80 | 342.39 | 18.48 | 5.34 | 6.70 | 0.71 |
+
+CPU and total wall columns sum six edits. Memory peaks and unchanged
+times are medians. Per-checkout latency p50/p95/p99 was
+11.83/12.12/12.17 s for Cargo and 6.32/8.13/8.15 s for Skyforge.
+The last Skyforge wave published a complete checkpoint and took 8.15 s.
+Idle sessions held 450 MiB of private commit in aggregate before
+shutdown. Separate opening waves took 47.29 and 12.28 s. These reused
+existing targets with different histories, so their ratio is
+unsuitable for comparing cold starts.
+
+Median wave speedup was **1.81×**. Across the six edits, native object
+staging made 2,600 links and copied zero bytes. It still took 77 ms per
+compiler at the median, overlapping other work. Median CPU per wave
+after root parsing through expansion was 24.16 s and analysis added
+14.43 s. A 10× wall target here is 1.19 s, or at most 28.54 CPU seconds
+at full use of all 24 logical processors. Reaching it would require
+cutting compiler work even with instantaneous linking and file setup.
+
+The new `--disk-profile` switch samples Windows
+[logical-drive and memory counters](https://learn.microsoft.com/en-us/windows/win32/api/pdh/nf-pdh-pdhaddenglishcounterw)
+every 250 ms on the existing timeline. All target directories must
+use one local drive letter. The first sample is a baseline. Rates
+and average latencies describe intervals between collections. The
+query is created before the wave. Subsequent samples took a median
+0.20–0.22 ms, with a maximum of 0.58 ms in the edited waves.
+
+| Mode | Median of peak interval-average queue | Median of peak average read ms | Median of peak average write ms | Job read MiB | Job written MiB |
+|---|---:|---:|---:|---:|---:|
+| Cargo | 4.92 | 2.13 | 0.74 | 1,049 | 1,438 |
+| Skyforge | 0.18 | 0.92 | 0.33 | 419 | 1,084 |
+
+All drive counters include other processes. In Cargo's fifth edit,
+an interval averaged 109 ms per write while the build Job reported
+no writes in that interval. The whole wave took 11.96 s. Neither a
+slow drive interval nor the Job's logical transfers identify the
+source of a stall. Job writes include the deferred graph stream to the
+null device. Physical drive writes can also lag the process.
+
+Use a [prepared root](scaling.md#reproduce) with warm targets.
+
+```powershell
+python tools/build_experiment.py --bitcode --query-view
+$drive = 'tools/scaling.py','run','--root','target/sf-scale','--modes','cargo','session',
+         '--count','10','--rounds','6','--cpu-profile','--timeline','--disk-profile',
+         '--graph-writes','checkpoint','--incremental-link','--object-batch','retain',
+         '--stage-objects','digest','--metadata-view','read','--phase-profile',
+         '--compact-resolver','--release-graph','--borrow-bitcode','--checkpoint-interval','6',
+         '--input-io','--stream-driver','--batch-driver','--input-waits',
+         '--graph-read','read','--query-view','read'
+python @drive --first-edit 9065 > target/drive256-pair10.jsonl
+```
+
 ## Long pauses
 
 In the [interactive report](scaling.md#reproduce), select a flagged wave
