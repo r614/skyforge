@@ -1047,6 +1047,51 @@ It never compiles project code or supplies an input to Skyforge. Use a
 fresh `target/seedmap` per checkout when changing the list of roots to
 avoid mixing configurations in the archive census.
 
+#### Three new histories with the same edits
+
+Each wave started three missing private histories from a fourth donor.
+The two six-job series used the same driver and wrapper, edits, order
+within pairs, reduced-memory settings, regular linker and four waves
+per arm. The mapped series ran first, so configuration order was not
+randomized. Detailed LLVM tracing was off. Each resulting binary passed
+the edited oracle and all 187 tests outside the timer. Columns are medians
+per wave except for the four-wave totals.
+
+| Dependencies | Previous history | Median s | Four waves s | Job CPU s | Compiler CPU s | LINK CPU s | Job CPU total s | Peak private resident GiB | Peak private commit GiB | Writes MiB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [Ordinary](results/windows/tuning/direct256-deps3.jsonl) | Fork | 15.05 | 60.50 | 116.17 | 109.09 | 3.36 | 463.80 | 2.54 | 3.07 | 905 |
+| Ordinary | Direct | 13.63 | 54.51 | 115.69 | 109.70 | 3.28 | 463.16 | 2.70 | 3.19 | 455 |
+| [Mapped](results/windows/tuning/direct256-remap3.jsonl) | Fork | 11.28 | 45.86 | 76.16 | 69.37 | 3.23 | 304.30 | 1.91 | 2.42 | 892 |
+| Mapped | Direct | 9.77 | 39.04 | 76.68 | 70.84 | 3.30 | 306.80 | 2.16 | 2.66 | 441 |
+
+Reading the previous history in place avoided about 451 MiB of logical
+writes at either setting. Peak private resident memory rose at both
+settings. Nearly all the CPU improvement came from different compiler
+inputs. With direct reads, mapping raised physical sharing from 549 to
+609 of 768 objects and from 666 to 747 of 768 bitcode files, or from
+46.9 to 57.6 MiB of 67.2 MiB total. Each compiler still wrote a full
+private checkpoint. The Cargo fixture also has a legitimate per-checkout
+input. `cargo_test_support` uses `env!("CARGO_MANIFEST_DIR")` in
+`containers.rs`. The actual directory remained in each archive.
+
+A [four-job retest](results/windows/tuning/direct256-remap4jobs.jsonl)
+used only the first two edits. Direct reads took 9.97 s, 66.99 CPU s
+and 2.10 GiB private resident, compared with 11.61 s, 66.64 CPU s and
+1.92 GiB for the fork. The small time difference between four and six
+jobs with direct reads does not establish a universal job limit.
+
+These tests set Cargo's encoded rustflags in an isolated fixture. They
+exclude dependency preparation, the first producer and test execution.
+An experiment that changes absolute paths is unsuitable for validating
+a release that should contain the original paths.
+
+```powershell
+$three = 'tools/bench_seeds.py','--root','target/sf-scale','--count','3','--prime-cache','--lean','--graph-read','read','--first-edit','8760'
+python @three --pairs 4 --cargo-jobs 6 --remap-dependencies > target/direct256-remap3.jsonl
+python @three --pairs 4 --cargo-jobs 6 > target/direct256-deps3.jsonl
+python @three --pairs 2 --cargo-jobs 4 --remap-dependencies > target/direct256-remap4jobs.jsonl
+```
+
 ### Opening the previous graph without a private copy
 
 Rust's pinned Windows file mapping for incremental state reserves private
