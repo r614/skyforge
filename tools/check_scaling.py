@@ -17,6 +17,16 @@ BASE = Path(__file__).resolve().parents[1] / "docs/results/windows"
 
 
 class Scaling(unittest.TestCase):
+    def test_graph_writer_telemetry(self):
+        self.assertIsNone(scaling.graph_counters("skyforge: measurements admission_us=1"))
+        self.assertEqual(scaling.launcher({}), scaling.LAUNCHER)
+        line = "skyforge: measurements graph_bytes=125 graph_written=80 graph_verified=1"
+        self.assertEqual(scaling.graph_counters(line),
+                         dict(graph_bytes=125, graph_written=80, graph_verified=1))
+        for malformed in (line + "\n" + line, line.replace("80", "126"), line[:-1] + "2"):
+            with self.assertRaises(ValueError):
+                scaling.graph_counters(malformed)
+
     def test_scratch_warning_counts_only_finalized_crate_caches(self):
         with tempfile.TemporaryDirectory() as tmp:
             tree = Path(tmp)

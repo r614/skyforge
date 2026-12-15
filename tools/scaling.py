@@ -118,6 +118,16 @@ def command(project):
     return ["cargo", "test", "--release", "--offline", "--locked", *project.target, "--no-run"]
 
 
+def launcher(options):
+    if "SKYFORGE_GRAPH_WRITES" not in options:
+        return LAUNCHER
+    from build_experiment import DEST
+    path = DEST / LAUNCHER.name
+    if os.name != "nt" or not all((DEST / p.name).is_file() for p in (LAUNCHER, DRIVER, CARGO)):
+        raise RuntimeError("run python tools/build_experiment.py on Windows x64 first")
+    return path
+
+
 def prime(args):
     env = environment(args.root, args.host_opt_level, args.codegen_units, args.lto_off)
     _, project, original, trees = load(args.root, env)
@@ -125,19 +135,23 @@ def prime(args):
         raise ValueError("expected 0 <= start < count <= number of worktrees")
     if args.incremental_link and (os.name != "nt" or "session" not in args.modes):
         raise ValueError("incremental links require a Windows MSVC session")
+    if args.graph_writes and "session" not in args.modes:
+        raise ValueError("--graph-writes requires session mode")
     for mode in args.modes:
         with ExitStack() as scope:
             child = env.copy()
             configure(mode, args.root, scope, child)
             if mode == "session" and args.incremental_link:
                 child["SKYFORGE_MSVC_INCREMENTAL"] = "force"
+            if mode == "session" and args.graph_writes:
+                child["SKYFORGE_GRAPH_WRITES"] = args.graph_writes
 
             def build(i):
                 tree = trees[i]
                 edit(tree, project, original, f"0000{i:02x}")
                 print(f"Priming {mode} {i + 1}", flush=True)
                 if mode == "session":
-                    session = Session("scheduled")
+                    session = Session("scheduled", launcher=launcher(child))
                     try:
                         us, out, _ = session.run(tree, child.copy(), command(project))
                     finally:
@@ -285,8 +299,9 @@ def worker(cfg):
         probes = {}
         images = {}
         if mode == "session":
+            start = launcher(cfg["options"])
             for tree in trees:
-                sessions[tree] = Session("scheduled")
+                sessions[tree] = Session("scheduled", launcher=start)
                 scope.callback(sessions[tree].close)
 
         def invoke(tree):
@@ -344,6 +359,8 @@ def worker(cfg):
                         raise RuntimeError(f"compiler probes regenerated in {tree}")
             if sessions:
                 usage["session"] = [sessions[t].events for t in trees]
+                if "SKYFORGE_GRAPH_WRITES" in cfg["options"] and case != "unchanged":
+                    usage["graph_writes"] = [graph_counters(out) for out in outputs]
             if case != "unchanged" or request["full"]:
                 with ThreadPoolExecutor(max_workers=len(trees)) as pool:
                     outcomes = set(pool.map(lambda t: verify(t, env, paths[t], request["full"]), trees))
@@ -356,6 +373,17 @@ def worker(cfg):
             if mode == "session" and "SKYFORGE_MSVC_INCREMENTAL" in cfg["options"]:
                 usage["ilk_bytes"] = [p.with_suffix(".ilk").stat().st_size for p in paths.values()]
             oss.emit(mode=mode, **request, **usage)
+
+
+def graph_counters(output):
+    rows = [oss.counters(line) for line in output.splitlines()
+            if line.startswith("skyforge: measurements graph_bytes=")]
+    if not rows:
+        return None  # The compiler can legitimately fall back to the stock writer.
+    row, = rows
+    if not (0 <= row["graph_written"] <= row["graph_bytes"] and row["graph_verified"] in (0, 1)):
+        raise ValueError("invalid graph encoder counts")
+    return row
 
 
 def workspace_space(trees, modes, project):
@@ -426,6 +454,8 @@ def run(args):
         options["SKYFORGE_MSVC_INCREMENTAL"] = "force"
     if args.batch_validation is not None:
         options["SKYFORGE_BATCH_VALIDATION"] = str(args.batch_validation)
+    if args.graph_writes:
+        options["SKYFORGE_GRAPH_WRITES"] = args.graph_writes
     if options and "session" not in args.modes:
         raise ValueError("session options need session mode")
     data = dict(project=info["project"], revision=project.revision, lock_sha256=info["lock_sha256"],
@@ -441,8 +471,9 @@ def run(args):
     if "sccache" in args.modes:
         data["sccache"] = benchmark.output(env, "sccache", "--version")
     if "session" in args.modes:
-        broker = LAUNCHER.with_name("cargo-skyforge" + LAUNCHER.suffix)
-        data["binaries"] = {p.name: sha(p) for p in (LAUNCHER, DRIVER, CARGO, broker)}
+        start = launcher(options)
+        broker = start.with_name("cargo-skyforge" + start.suffix)
+        data["binaries"] = {p.name: sha(start.with_name(p.name)) for p in (start, DRIVER, CARGO, broker)}
     volumes = workspace_space(trees, args.modes, info["project"])
     oss.emit(**data)
     arms = {}
@@ -614,6 +645,8 @@ def main():
     measure.add_argument("--batch-validation", type=int, choices=(0, 1),
                          help="coalesce simultaneous checks on the default sparse registry")
     for phase in (warm, measure):
+        phase.add_argument("--graph-writes", choices=("control", "compare", "verify"),
+                           help="use the isolated Windows compiler from build_experiment.py")
         phase.add_argument("--incremental-link", action="store_true",
                            help="try MSVC development linking on Skyforge test targets")
         phase.add_argument("--host-opt-level", type=int, choices=range(4),

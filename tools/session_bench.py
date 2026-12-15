@@ -44,8 +44,9 @@ def configure(mode, env, args):
 
 
 class Session:
-    def __init__(self, mode):
+    def __init__(self, mode, *, launcher=LAUNCHER):
         self.mode = mode
+        self.launcher = launcher
         self.child = None
         self.cycle = 0
         self.runtime = None
@@ -64,7 +65,7 @@ class Session:
                 # Time the actual user-facing entry point, including the
                 # once-per-session version checks and parent launch.
                 env.pop("RUSTC", None)
-                first = [LAUNCHER, "session", *cmd[1:]]
+                first = [self.launcher, "session", *cmd[1:]]
             self.child = subprocess.Popen(first,
                                           cwd=tree, env=env, stdin=subprocess.PIPE,
                                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
