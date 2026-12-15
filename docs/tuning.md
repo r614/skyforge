@@ -133,6 +133,55 @@ The other traces cover [three worktrees](results/windows/tuning/phase256-local3.
 Each header records the first edit and session options. These profiling
 runs measure Skyforge alone.
 
+### How much do object copies cost?
+
+The [worker timers](../patches/rustc/batch.rs) record thread CPU for
+ThinLTO selection, LLVM optimization and preparing objects. Each span
+runs from the first start to the last finish of that task per compiler,
+including waits. CPU sums only the measured calls across all workers
+in a wave. Both are medians in seconds. These events overlap each other
+and the compiler phases above. Short CPU samples have coarse resolution.
+
+| Worktrees and strategy | Waves | Wall | Object span | Object CPU | Of which kernel | LLVM optimization CPU | Job CPU |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| [3 hard links](results/windows/tuning/tasks256-work3.jsonl) | 3 | 4.16 | 0.22 | 1.05 | 0.48 | 0.61 | 13.55 |
+| [3 private copies](results/windows/tuning/tasks256-scratch3.jsonl) | 3 | 4.38 | 0.28 | 0.89 | 0.47 | 0.62 | 13.62 |
+| [10 private copies](results/windows/tuning/tasks256-scratch10.jsonl) | 6 | 9.23 | 1.02 | 4.39 | 3.52 | 3.41 | 79.26 |
+| [10 hard links](results/windows/tuning/tasks256-work10.jsonl) | 6 | 7.83 | 0.70 | 8.67 | 7.30 | 3.41 | 75.28 |
+| [10 hard links, five backend slots](results/windows/tuning/tasks256-backend10.jsonl) | 3 | 7.75 | 0.33 | 5.06 | 2.86 | 2.06 | 64.44 |
+
+Every edit optimized two units and prepared 254 reused objects per
+compiler. An ordinary preparation hashes the input and tries to hard-link
+it under a temporary name for LINK. Every third edit also publishes a
+complete incremental directory. At ten worktrees the ordinary preparation
+took 8.50 CPU-seconds on deferred edits and 15.23 on publication edits.
+ThinLTO selection took 1.49 CPU-seconds across the wave.
+
+Scratch writes a new file with the [Windows temporary attribute](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew)
+and preserves the original timestamp. It reduced CPU inside preparation
+but raised median job writes from 1,084 to 1,218 MiB at ten worktrees.
+These are logical bytes. They do not tell us how much reached the device.
+The six edits consumed 476.11 CPU-seconds versus 468.98 with hard links.
+Private copies lost on wall time at both widths. We discarded one interrupted
+attempt, rebuilt damaged development link outputs in the disposable targets
+and ran the whole ten-worktree trial again. The first command of each
+trial is recorded separately and excluded here.
+
+Run these in sequence after preparing incremental links. The first two
+use three worktrees. The traces include the fourteen phase markers.
+
+```powershell
+$base = 'tools/scaling.py','run','--root','target/sf-scale','--modes','session',
+        '--timeline','--cpu-profile','--graph-writes','checkpoint','--incremental-link',
+        '--metadata-view','read','--stage-objects','digest','--phase-profile'
+python @base --count 3 --rounds 3 --first-edit 7932 --object-batch fused > tasks256-work3.jsonl
+python @base --count 3 --rounds 3 --first-edit 7936 --object-batch scratch > tasks256-scratch3.jsonl
+python @base --count 10 --rounds 6 --first-edit 7958 --object-batch scratch > tasks256-scratch10.jsonl
+python @base --count 10 --rounds 6 --first-edit 7965 --object-batch fused > tasks256-work10.jsonl
+python @base --count 10 --rounds 3 --first-edit 7972 --object-batch fused --phase-limit backend > tasks256-backend10.jsonl
+python tools/phase_costs.py tasks256-work10.jsonl --backend
+```
+
 ### Reserving less memory for dependency metadata
 
 At ten worktrees the compiler's median private commitment at the end

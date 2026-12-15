@@ -195,6 +195,15 @@ class Scaling(unittest.TestCase):
             scaling.experiment(args)
         args.stage_objects = "digest"
         self.assertEqual(scaling.experiment(args)["SKYFORGE_BATCH_CGU"], "fused")
+        args.object_batch = "scratch"
+        self.assertEqual(scaling.experiment(args)["SKYFORGE_BATCH_CGU"], "scratch")
+        line = "skyforge: measurements batched_cgus=23 batch_cgu_us=17\n"
+        scratch = "skyforge: measurements scratch_objects=23"
+        self.assertEqual(scaling.object_counters(line + scratch)["scratch_objects"], 23)
+        for error in (scratch, line + scratch.replace("23", "24")):
+            with self.assertRaises(ValueError):
+                scaling.object_counters(error)
+        args.object_batch = "fused"
         scaling.check_digest_inputs([None, dict(digested=52, generated=2)], 2)
         for case in ([], [dict(digested=1)], [dict(digested=0, generated=0)],
                      [dict(digested=-1, generated=3)], [dict(digested=True, generated=3)]):

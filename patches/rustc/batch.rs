@@ -66,6 +66,7 @@ struct Plan {
     fresh: std::collections::BTreeSet<String>,
     refreshed: std::collections::BTreeSet<String>,
     direct: Option<Vec<OnceLock<PathBuf>>>,
+    scratch: bool,
 }
 
 impl Plan {
@@ -73,9 +74,13 @@ impl Plan {
         let name = &wp.saved_files["o"];
         let source = self.old.join(name);
         if let Some(slots) = &self.direct {
-            let (guard, digest) = stage::digest_name(&source, &wp.cgu_name)?;
+            let (mut guard, digest) = stage::digest_name(&source, &wp.cgu_name)?;
             let dest = self.outputs.temp_path_for_cgu(OutputType::Object, &digest);
-            copy(&source, &dest)?;
+            if self.scratch {
+                scratch_input(&mut guard, &dest)?;
+            } else {
+                copy(&source, &dest)?;
+            }
             drop(guard);
             slots[index].set(dest).expect("duplicated copy job");
         } else {
@@ -123,7 +128,7 @@ impl Plan {
 fn batching() -> bool {
     matches!(
         env::var("SKYFORGE_BATCH_CGU").as_deref(),
-        Ok("after" | "overlap" | "fused")
+        Ok("after" | "overlap" | "fused" | "scratch")
     )
 }
 
@@ -190,6 +195,29 @@ fn copy_private(src: &Path, dst: &Path) -> io::Result<()> {
         return Err(io::Error::other("incomplete object copy"));
     }
     Ok(())
+}
+
+// The original was already hashed through this exact guarded file.
+// Preserve its mtime for incremental LINK. The private file lasts only
+// until rustc cleans up after linking. Never tag an incremental object
+// or any of its hard links as temporary.
+fn scratch_input(input: &mut fs::File, dst: &Path) -> io::Result<()> {
+    use std::{io::Seek, os::windows::fs::OpenOptionsExt};
+    const FILE_ATTRIBUTE_TEMPORARY: u32 = 0x100;
+    const FILE_SHARE_READ: u32 = 1;
+    let source = input.metadata()?;
+    let modified = source.modified()?;
+    input.rewind()?;
+    let mut output = fs::File::options()
+        .write(true)
+        .create_new(true)
+        .share_mode(FILE_SHARE_READ)
+        .attributes(FILE_ATTRIBUTE_TEMPORARY)
+        .open(dst)?;
+    if io::copy(input, &mut output)? != source.len() {
+        return Err(io::Error::other("incomplete temporary linker input"));
+    }
+    output.set_modified(modified)
 }
 
 pub(super) fn join(
@@ -265,6 +293,9 @@ pub(super) fn join(
         if env::var_os("SKYFORGE_TRACE").is_some()
             || env::var_os("SKYFORGE_SESSION_TRACE").is_some()
         {
+            if plan.scratch {
+                eprintln!("skyforge: measurements scratch_objects={count}");
+            }
             eprintln!(
                 "skyforge: measurements batched_cgus={count} batch_cgu_us={}",
                 start.elapsed().as_micros()
@@ -425,6 +456,8 @@ impl WriteBackendMethods for Batch {
             })
         {
             let digest = stage::digest_reserved();
+            let direct = digest && env::var("SKYFORGE_OBJECT_STAGE").as_deref() == Ok("digest");
+            let mode = env::var("SKYFORGE_BATCH_CGU");
             let p = Arc::new(Plan {
                 refreshed: if digest
                     && env::var("SKYFORGE_OBJECT_STAGE").as_deref() == Ok("journal")
@@ -436,10 +469,9 @@ impl WriteBackendMethods for Batch {
                 } else {
                     Default::default()
                 },
-                direct: (digest
-                    && env::var("SKYFORGE_OBJECT_STAGE").as_deref() == Ok("digest")
-                    && env::var("SKYFORGE_BATCH_CGU").as_deref() == Ok("fused"))
-                .then(|| (0..copies.len()).map(|_| OnceLock::new()).collect()),
+                direct: (direct && matches!(mode.as_deref(), Ok("fused" | "scratch")))
+                    .then(|| (0..copies.len()).map(|_| OnceLock::new()).collect()),
+                scratch: direct && mode.as_deref() == Ok("scratch"),
                 fresh: if digest {
                     todo.iter().map(|m| m.name().to_owned()).collect()
                 } else {
@@ -451,7 +483,7 @@ impl WriteBackendMethods for Batch {
                     .clone()
                     .filter(|dir| !rustc_interface::stage::transient(dir)),
                 outputs: c.output_filenames.clone(),
-                after: env::var("SKYFORGE_BATCH_CGU").as_deref() == Ok("after"),
+                after: mode.as_deref() == Ok("after"),
                 jobs: std::mem::take(&mut copies),
                 next: AtomicUsize::new(0),
                 done: AtomicUsize::new(0),

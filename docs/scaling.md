@@ -1086,7 +1086,9 @@ corresponding hook.
 
 * `--graph-writes control|compare|verify|checkpoint` selects the save policy.
 * `--phase-profile` records [CPU and memory at compiler boundaries](tuning.md#separating-the-calling-thread-from-backend-work).
-  Pass the resulting JSONL file to `python tools/phase_costs.py`.
+  Pass the resulting JSONL file to `python tools/phase_costs.py`. With the
+  batched LLVM backend, add `--backend` to that command to see [worker
+  CPU and the span of each task](tuning.md#how-much-do-object-copies-cost).
 * `--phase-limit expansion|analysis|backend` lends the existing link slots to
   part of each warm compilation. The first two release that slot after
   expansion or analysis. The third holds it from codegen submission through
@@ -1096,7 +1098,9 @@ corresponding hook.
 * `--metadata-view read|verify` enables [read-only NTFS rlib mappings](tuning.md#reserving-less-memory-for-dependency-metadata).
   Verification compares the metadata bytes with the original loader.
   The summary sums loads and logical byte counts over all worktrees and waves.
-* `--object-batch control|after|overlap|fused` selects the copy strategy.
+* `--object-batch control|after|overlap|fused|scratch` selects the copy strategy.
+  Both `fused` and `scratch` require `--stage-objects digest`. Scratch
+  makes private temporary inputs for LINK and leaves saved objects alone.
   The fused strategy requires digest staging.
 * `--stage-objects [directory|tag|group|delta|digest|journal]` requires
   `--incremental-link`. The default uses a directory. The

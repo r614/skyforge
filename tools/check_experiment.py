@@ -541,6 +541,8 @@ def object_test(root):
         src.write_text(code, encoding="utf-8")
         compiler = "rustc" if mode == "stock" else driver
         child = dict(env, SKYFORGE_BATCH_CGU=mode)
+        if mode == "scratch":
+            child["SKYFORGE_PHASE_PROFILE"] = "1"
         if step is not None:
             child["SKYFORGE_GRAPH_WRITES"] = "checkpoint"
         if mode == "prefetch":
@@ -588,7 +590,12 @@ def object_test(root):
         expected = str(number + sum(range(functions)))
         subprocess.run([exe], cwd=root, env=dict(env, EXPECTED=expected), check=True,
                        stdout=subprocess.PIPE)
-        return object_counters(result.stderr), "stage_reserved=1" in result.stderr
+        batch = object_counters(result.stderr)
+        if mode == "scratch":
+            import phase_costs as phases
+            phases.check_tasks(dict(compiler_phases=[phases.parse(result.stderr)], object_batches=[batch],
+                                    backend_tasks=[phases.parse_tasks(result.stderr)]))
+        return batch, "stage_reserved=1" in result.stderr
 
     def products():
         directory, = (p for p in inc.glob("*/s-*") if p.is_dir() and not p.name.endswith("-working"))
@@ -726,6 +733,19 @@ def object_test(root):
     compile(39, "fused", **digest, step=0)
     compile(40, "fused", **digest, step=1, missing_lib=True)
     compile(39, "fused", **digest, step=2)
+    compile(41, "stock")
+    compile(401, "scratch", **digest, step=0)
+    def native_state():
+        return {name: (path.stat().st_ino, path.stat().st_mtime_ns, path.stat().st_file_attributes,
+                       hashlib.sha256(path.read_bytes()).digest()) for name, path in products().items()}
+    saved = native_state()
+    for number, step in [(402, 1), (401, 2), (403, 0)]:
+        counts, staged = compile(number, "scratch", **digest, step=step)
+        if (not staged or not counts or not counts.get("scratch_objects")
+                or (step and native_state() != saved)):
+            raise RuntimeError("scratch inputs missing or changed the original archive")
+    compile(404, "scratch", **digest, step=1, missing_lib=True)
+    compile(403, "scratch", **digest, step=2)
     compile(41, "stock")
     def tracked(n, step, history=None, *, missing_lib=False):
         return compile(n, "overlap", reserve="journal", step=step, history=history, missing_lib=missing_lib)
