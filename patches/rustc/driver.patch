@@ -87,7 +87,7 @@ diff --git a/driver/src/main.rs b/driver/src/main.rs
 diff --git a/driver/src/link.rs b/driver/src/link.rs
 --- a/driver/src/link.rs
 +++ b/driver/src/link.rs
-@@ -156,7 +156,7 @@
+@@ -156,9 +156,9 @@
      let stem = first
          .file_name()?
          .to_str()?
@@ -95,7 +95,10 @@ diff --git a/driver/src/link.rs b/driver/src/link.rs
 +        .strip_suffix(rustc_interface::stage::suffix())?
          .rsplit_once('.')?
          .0;
-     let path = first.with_file_name(format!("{stem}.sf.symbols.o"));
+-    let path = first.with_file_name(format!("{stem}.sf.symbols.o"));
+     let bytes = symbols_object(symbols)?;
++    let path = first.with_file_name(rustc_interface::stage::symbols_name(stem, &bytes));
+     let mut file = fs::File::create_new(&path).ok()?;
 @@ -192,7 +192,7 @@
  // old and new session directories. They must keep their original identity.
  #[cfg(all(windows, target_env = "msvc"))]
@@ -105,18 +108,21 @@ diff --git a/driver/src/link.rs b/driver/src/link.rs
      extern crate windows;
      use std::os::windows::ffi::OsStrExt;
      use windows::{
-@@ -303,6 +303,10 @@
+@@ -303,6 +303,13 @@
      }
      let start = trace.then(std::time::Instant::now);
      let mut linked = 0;
 +    let stage = rustc_interface::stage::current();
++    if rustc_interface::stage::unreserved_digest() {
++        return modules;
++    }
 +    if trace && stage.is_some() {
 +        eprintln!("skyforge: msvc stage_reserved=1");
 +    }
      for module in modules
          .modules
          .iter_mut()
-@@ -311,7 +315,9 @@
+@@ -311,7 +318,9 @@
          let Some(path) = &mut module.object else {
              continue;
          };

@@ -184,6 +184,16 @@ class Scaling(unittest.TestCase):
         args.graph_writes = "checkpoint"
         with self.assertRaises(ValueError):
             scaling.experiment(args)
+        args.stage_objects = "digest"
+        self.assertEqual(scaling.experiment(args), dict(SKYFORGE_OBJECT_STAGE="digest",
+                                                        SKYFORGE_GRAPH_WRITES="checkpoint",
+                                                        SKYFORGE_BATCH_CGU="overlap"))
+        scaling.check_digest_inputs([None, dict(digested=52, generated=2)], 2)
+        for case in ([], [dict(digested=1)], [dict(digested=0, generated=0)],
+                     [dict(digested=-1, generated=3)], [dict(digested=True, generated=3)]):
+            with self.assertRaises(ValueError):
+                scaling.check_digest_inputs(case, 1)
+        args.stage_objects = "directory"
         args.graph_writes = None
         self.assertEqual(scaling.experiment(args), dict(SKYFORGE_OBJECT_STAGE="1",
                                                         SKYFORGE_BATCH_CGU="overlap"))

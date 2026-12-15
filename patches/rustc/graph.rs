@@ -8,7 +8,10 @@ use std::{
     io::{self, Read, Seek, SeekFrom, Write},
     os::windows::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 #[path = "spare.rs"]
@@ -155,15 +158,31 @@ static DEFERRED: Mutex<Option<(PathBuf, u8)>> = Mutex::new(None);
 const TURNS: u8 = 2;
 const MAGIC: &[u8] = b"SFCP0002";
 
+// Only the patched MSVC driver can grant this after it has checked the
+// link options and exclusively reserved the digest namespace. A matching
+// environment variable alone must never enable the combination.
+static DIGEST_LINK: AtomicBool = AtomicBool::new(false);
+
+/// Allow deferred publication with content-named, restored linker inputs.
+pub fn digest_link(granted: bool) {
+    DIGEST_LINK.store(granted, Ordering::Relaxed);
+}
+
+/// Does this compilation hold the reservation for content-named inputs?
+pub fn digest_reserved() -> bool {
+    DIGEST_LINK.load(Ordering::Relaxed)
+}
+
 fn checkpoint(sess: &Session) -> bool {
     sess.opts.test && env::var("SKYFORGE_GRAPH_WRITES").as_deref() == Ok("checkpoint")
 }
 
 fn eligible(sess: &Session) -> bool {
-    // A reversion can bring back an object older than the previous
-    // executable. This experiment requires a fresh link on every edit.
+    let digest = digest_reserved();
+    // The sole incremental case distinguishes restored objects from new
+    // LLVM output even when an edit brings back a much older timestamp.
     checkpoint(sess)
-        && env::var_os("SKYFORGE_MSVC_INCREMENTAL").is_none()
+        && (env::var_os("SKYFORGE_MSVC_INCREMENTAL").is_none() || digest)
         && env::var_os("SKYFORGE_SEMANTIC_DIR").is_none()
         && env::var_os("LINK").is_none()
         && env::var_os("_LINK_").is_none()
@@ -175,7 +194,13 @@ fn eligible(sess: &Session) -> bool {
         && sess.opts.cg.linker.is_none()
         && sess.opts.cg.linker_flavor.is_none()
         && sess.opts.cg.link_args.iter().all(|s| {
-            matches!(s.as_str(), "/MANIFEST:EMBED" | "/WX") || s.starts_with("/MANIFESTINPUT:")
+            matches!(s.as_str(), "/MANIFEST:EMBED" | "/WX")
+                || s.starts_with("/MANIFESTINPUT:")
+                || (digest
+                    && matches!(
+                        s.as_str(),
+                        "/OPT:NOREF,NOICF" | "/INCREMENTAL" | "/VERBOSE:INCR"
+                    ))
         })
         && sess.opts.unstable_opts.pre_link_args.is_empty()
         && sess.opts.output_types.contains_key(&OutputType::Exe)

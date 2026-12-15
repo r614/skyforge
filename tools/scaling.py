@@ -125,8 +125,8 @@ def command(project):
 def experiment(args):
     options = {}
     if args.graph_writes:
-        if args.graph_writes == "checkpoint" and args.incremental_link:
-            raise ValueError("--graph-writes checkpoint requires compact links")
+        if args.graph_writes == "checkpoint" and args.incremental_link and args.stage_objects != "digest":
+            raise ValueError("incremental checkpoints require --stage-objects digest")
         options["SKYFORGE_GRAPH_WRITES"] = args.graph_writes
     if args.stage_objects:
         if not args.incremental_link:
@@ -474,6 +474,8 @@ def worker(cfg):
                 if (cfg["options"].get("SKYFORGE_OBJECT_STAGE") in ("group", "delta")
                         and case != "unchanged"):
                     usage["link_inputs"] = [measurement(out, "anchors", "planned") for out in outputs]
+                if cfg["options"].get("SKYFORGE_OBJECT_STAGE") == "digest" and case != "unchanged":
+                    usage["digest_inputs"] = [measurement(out, "digested", "generated") for out in outputs]
                 if "SKYFORGE_PREFETCH_HIR" in cfg["options"] and case != "unchanged":
                     usage["hir_prefetch"] = [measurement(out, "hir_prefetched", "index_us", "prefetch_us")
                                              for out in outputs]
@@ -777,6 +779,15 @@ def check_link_inputs(inputs, layouts):
         raise ValueError("invalid temporary object counts")
 
 
+def check_digest_inputs(inputs, count):
+    if (len(inputs) != count or any(
+            part is not None and (set(part) != {"digested", "generated"}
+                                  or any(type(n) is not int or n < 0 for n in part.values())
+                                  or not sum(part.values()))
+            for part in inputs)):
+        raise ValueError("invalid digest staging counts")
+
+
 def summaries(path):
     with path.open(encoding="utf-8-sig") as stream:
         info, *rows = map(json.loads, stream)
@@ -842,6 +853,14 @@ def summaries(path):
         if (should_record != ("checkpoint_steps" in row) or (should_record and len(steps) != count)
                 or any(type(s) is not int or s not in (0, 1, 2) for s in steps)):
             raise ValueError(f"unexpected checkpoint data in {path}: {key}")
+        digest = (edited and row["mode"] == "session"
+                  and info.get("session_options", {}).get("SKYFORGE_OBJECT_STAGE") == "digest")
+        if digest != ("digest_inputs" in row):
+            raise ValueError(f"unexpected digest data in {path}: {key}")
+        if digest:
+            check_digest_inputs(row["digest_inputs"], count)
+            if any(step and not part for step, part in zip(steps, row["digest_inputs"])):
+                raise ValueError(f"deferred checkpoint without protected inputs in {path}: {key}")
         if row["full"]:
             if row["tests_passed"] < 2 or (info["project"] == "cargo" and row["tests_passed"] != 187):
                 raise ValueError("missing final checks")
@@ -893,6 +912,11 @@ def summaries(path):
                                 stats[key] = sum(c[key] for c in layouts)
                 if "checkpoint_steps" in group[0]:
                     stats["deferred_saves"] = sum(step > 0 for r in group for step in r["checkpoint_steps"])
+                if "digest_inputs" in group[0]:
+                    inputs = [part for r in group for part in r["digest_inputs"] if part]
+                    stats["digest_plans"] = len(inputs)
+                    stats["digested_objects"] = sum(p["digested"] for p in inputs)
+                    stats["fresh_objects"] = sum(p["generated"] for p in inputs)
                 if all("link_inputs" in r for r in group):
                     inputs = [p for r in group for p in r["link_inputs"] if p is not None]
                     stats["naming_plans"] = len(inputs)
@@ -953,7 +977,8 @@ def main():
     for phase in (warm, measure):
         phase.add_argument("--graph-writes", choices=("control", "compare", "verify", "checkpoint"),
                            help="use the isolated Windows compiler from build_experiment.py")
-        phase.add_argument("--stage-objects", nargs="?", const="directory", choices=("directory", "tag", "group", "delta"),
+        phase.add_argument("--stage-objects", nargs="?", const="directory",
+                           choices=("directory", "tag", "group", "delta", "digest"),
                            help="reserve stable temporary names in the experimental MSVC driver")
         phase.add_argument("--object-batch", choices=("control", "after", "overlap"),
                            help="batch copies of post-ThinLTO objects in the experimental driver")

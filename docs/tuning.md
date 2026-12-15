@@ -158,9 +158,10 @@ It grants no permission to reuse compiler data.
 With `--object-batch after` or `overlap`, the deferred builds can also
 omit the second hard link that would put an unchanged native object in
 the disposable cache. They still materialize every temporary LINK input.
-The experiment excludes incremental links because a source reversion
-can restore objects older than the last linked image. It also excludes
-custom linkers and the separate semantic checkpoint exporter.
+An incremental link needs [special handling for reversions](#linking-after-a-source-reversion)
+because a source reversion can restore objects older than the last linked
+image. Custom linkers and the separate semantic checkpoint exporter are
+excluded.
 
 This trades fewer writes for a potentially older compiler baseline.
 Windows logical writes can include the null device. Neither a skipped
@@ -197,6 +198,62 @@ identities per worktree. All six intervening compiles batched 254 native
 objects and left the completed session alone. Those compiles have no
 newly published objects to compare. Their logical job writes were
 339 MiB per wave against 445 MiB on the third edit.
+
+### Linking after a source reversion
+
+An incremental linker can see an older timestamp if edit B links one
+object and the next build restores a cached object from checkpoint A.
+The isolated Windows driver allows checkpoint deferrals with incremental
+links only when it has reserved a separate set of temporary names using
+`--stage-objects digest`. This setting also separates the names of new
+objects from the other staging modes in case the next command switches
+back. A competing reservation disables both staging and deferral.
+
+LLVM still selects which objects need optimization. A freshly optimized
+object newer than the existing image can keep a stable name. The driver
+names other inputs by BLAKE3 of their codegen unit name and actual bytes.
+It uses the symbol list's bytes for that synthetic input. Reverting to
+older contents can now change the input *name*, letting LINK do a full
+link. The names last only until the linker finishes. They never authorize
+reuse or change the names of rustc's work products. As with tag staging,
+an interrupted process may leave a reservation behind and disable the
+optimization. These tests require a trusted local target.
+
+An [instrumented run](results/windows/tuning/digest256-probe3.jsonl) with
+three worktrees switched link settings on entry. The entry wave took
+40.19 s. On the first edit, 254 of 256 inputs per compiler received
+content names and two switched to stable names. All three LINK processes
+reported full links. All six subsequent links reported incremental
+updates. The third edit saved a new checkpoint, retaining 762 of 768
+native objects by file identity. In separate compiler tests we verified
+A → B → A using expected answers external to the binary, switching back
+to ordinary staging before reverting, and recovering after a failed
+link. The tests also check that the completed checkpoint remains intact.
+
+The following trials turned off pass timers. Each used six edited
+waves, three worktrees and batched copies. Both controls at the ends
+use ordinary tag staging and save every build. Time columns are totals
+in seconds except for the median wall time.
+
+| Staging | Saves | First edit | Median wall | Wall total | Job CPU | rustc CPU | Median peak private, GiB |
+|---|---|---:|---:|---:|---:|---:|---:|
+| [Tag](results/windows/tuning/digest256-start3.jsonl) | Every build | 7550 | 4.28 | 25.77 | 89.45 | 78.34 | 3.24 |
+| [Digest](results/windows/tuning/digest256-control3.jsonl) | Every build | 7557 | 4.47 | 26.79 | 92.64 | 81.97 | 3.23 |
+| [Digest](results/windows/tuning/digest256-cycle3.jsonl) | Periodic | 7564 | 4.15 | 25.35 | 83.78 | 72.70 | 3.08 |
+| [Tag](results/windows/tuning/digest256-end3.jsonl) | Every build | 7571 | 4.31 | 25.85 | 90.47 | 79.31 | 3.23 |
+
+Reading and renaming the objects after codegen cost about one second
+over six waves. Fewer saves recovered that time, leaving only a small
+wall-time advantage. Turning diagnostic flags off also cost 39.23 s
+on entry to the first timed series. The other opening waves took
+6.05–6.61 s.
+
+To repeat on the prepared targets, add `--modes session --count 3
+--rounds 6 --timeline --cpu-profile --incremental-link --object-batch
+overlap` to `tools/scaling.py run`. Use the listed `--first-edit`,
+`--stage-objects tag` or `digest` and `--graph-writes control` or
+`checkpoint`. For the diagnostic use digest and checkpoint with
+`--first-edit 7545 --rounds 3 --diagnose`.
 
 ### Keeping a concurrent reader alive
 

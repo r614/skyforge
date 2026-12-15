@@ -329,6 +329,7 @@ impl WriteBackendMethods for Batch {
             })
             .collect();
         let (todo, mut copies) = Llvm::run_thin_lto(c, prof, dcx, symbols, libs, inputs);
+        rustc_interface::stage::optimizing(todo.iter().map(|m| m.name().to_owned()));
         // Observe the real LLVM decision before any changes to scheduling.
         // The files leave the working directory only if rustc publishes it.
         if feedback() {

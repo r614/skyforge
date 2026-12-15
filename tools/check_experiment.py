@@ -302,7 +302,8 @@ def object_test(root):
     inc = root / "objects"
     exe = root / f"objects{extra}.exe"
 
-    def compile(number, mode, *, reserve=None, functions=72, opt="-O", step=None):
+    def compile(number, mode, *, reserve=None, functions=72, opt="-O", step=None, busy=False,
+                require_fresh=False, missing_lib=False):
         # The expected answer comes from the test environment, so a stale
         # program with matching stale constants cannot pass.
         terms = "+".join(f"m{i}::f()" for i in range(functions))
@@ -311,6 +312,8 @@ def object_test(root):
             for i in range(functions))
         code += '\n#[test] fn value() { assert_eq!(std::env::var("EXPECTED").unwrap(), ('
         code += terms + ').to_string()); }'
+        if missing_lib:
+            code += '\n#[link(name="missing_skyforge_9164")] extern "C" {}'
         src.write_text(code, encoding="utf-8")
         compiler = "rustc" if mode == "stock" else driver
         child = dict(env, SKYFORGE_BATCH_CGU=mode)
@@ -323,10 +326,27 @@ def object_test(root):
         cmd = [compiler, src, "--test", "--edition=2021", opt, "-C", f"incremental={inc}",
                "-C", f"extra-filename={extra}", "--out-dir", root]
         result = subprocess.run(cmd, cwd=root, env=child, capture_output=True, text=True)
+        if missing_lib:
+            if (not result.returncode or "missing_skyforge_9164" not in result.stderr
+                    or measurement(result.stderr, "checkpoint_step") != dict(checkpoint_step=step)
+                    or not measurement(result.stderr, "digested", "generated")
+                    or list(root.glob("*.--*")) or marker.exists()):
+                raise RuntimeError(f"failed digest link did not clean up: {result.stderr[-1000:]}")
+            return
         if result.returncode:
             raise RuntimeError(result.stderr)
         if step is not None and measurement(result.stderr, "checkpoint_step") != dict(checkpoint_step=step):
             raise RuntimeError(f"missed expected batch checkpoint step {step} at {number}")
+        digest = measurement(result.stderr, "digested", "generated")
+        if reserve == "digest" and not busy:
+            if not digest or digest["digested"] < 32:
+                raise RuntimeError(f"incomplete object naming at {number}: {digest}")
+            if mode == "control" and digest["generated"] != 0:
+                raise RuntimeError("trusted a fresh object without an LLVM decision")
+            if require_fresh and not digest["generated"]:
+                raise RuntimeError("missing fresh LLVM input for reversion check")
+        elif digest:
+            raise RuntimeError("took the digest path without a reservation")
         if mode == "prefetch":
             counters = measurement(result.stderr, "hir_prefetched", "index_us", "prefetch_us")
             if not counters or counters["hir_prefetched"] < functions:
@@ -428,6 +448,44 @@ def object_test(root):
         raise RuntimeError("checkpoint lost native products")
     compile(23, "overlap", reserve="tag", step=0)
     compile(24, "stock")
+    digest = dict(reserve="digest")
+    # The third command restores an old object after a different program
+    # was linked. The only expected value is outside the executable.
+    compile(25, "overlap", **digest, step=0)
+    baseline = products()
+    for number, step in [(26, 1), (25, 2), (27, 0)]:
+        stats, staged = compile(number, "overlap", **digest, step=step)
+        if not stats or not staged or (products() == baseline) != (step != 0):
+            raise RuntimeError("inconsistent incremental-link checkpoint")
+    # A busy reservation must keep rustc's private temporary names and
+    # force an ordinary save. The next free build must start a new cycle.
+    marker.mkdir()
+    guard.write_bytes(b"alive")
+    _, staged = compile(28, "overlap", **digest, busy=True, step=0)
+    if staged or guard.read_bytes() != b"alive" or list(marker.iterdir()) != [guard]:
+        raise RuntimeError("digest staging disturbed a competing reservation")
+    guard.unlink()
+    marker.rmdir()
+    compile(29, "control", **digest, step=0)
+    compile(30, "control", **digest, step=1)
+    compile(29, "overlap", **digest, step=2)
+    compile(31, "overlap", reserve="tag", step=0)
+    compile(32, "stock")
+    compile(33, "overlap", **digest, step=0)
+    compile(34, "overlap", **digest, step=1, require_fresh=True)
+    compile(33, "overlap", reserve="tag", step=0)
+    compile(35, "overlap", **digest, step=0)
+    saved = next(iter(products().values())).parent
+    def inventory():
+        return {f.name: hashlib.sha256(f.read_bytes()).digest() for f in saved.iterdir() if f.is_file()}
+    hashes = inventory()
+    compile(36, "overlap", **digest, step=1, missing_lib=True)
+    if inventory() != hashes:
+        raise RuntimeError("failed digest link damaged its baseline")
+    compile(35, "overlap", **digest, step=2)
+    if list(root.glob("*.--*")) or marker.exists():
+        raise RuntimeError("a digest input or reservation survived linking")
+    print("Verified incremental checkpoint reversion, competing reservations and stock interchange")
     print(f"Verified {len(old)} objects against stock rustc, batch fallback, staging conflicts and warm tag changes")
 
 

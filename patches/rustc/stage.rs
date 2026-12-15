@@ -2,6 +2,7 @@
 //! A crashed or simultaneous writer leaves the reservation occupied, so
 //! the next compiler uses stock temporary names. Only use trusted targets.
 use crate::interface::Config;
+extern crate blake3;
 use rustc_codegen_ssa::{CompiledModules, CrateInfo};
 pub use rustc_incremental::graph::transient;
 use rustc_middle::dep_graph::WorkProductMap;
@@ -14,7 +15,8 @@ use rustc_structures::CrateType;
 mod cleanup;
 pub use cleanup::Pending;
 use std::{
-    env, fs,
+    collections::BTreeSet,
+    env, fs, io,
     os::windows::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::Mutex,
@@ -23,15 +25,16 @@ use std::{
 
 enum Reservation {
     Directory(PathBuf),
-    Tag(PathBuf),
+    Tag(PathBuf, &'static str),
 }
 
 static OWNED: Mutex<Option<Reservation>> = Mutex::new(None);
+static FRESH: Mutex<Option<BTreeSet<String>>> = Mutex::new(None);
 
 // The pinned compiler only generates alphanumeric invocation tags. Two
 // hyphens cannot collide with it. Check *all* directory entries, including
 // aliases and non-UTF-8 names. Punctuation needs no case folding on NTFS.
-fn reserve_tag(out: &Path) -> Option<Reservation> {
+fn reserve_tag(out: &Path, tag: &'static str) -> Option<Reservation> {
     let marker = out.join(".sf-temporaries");
     fs::create_dir(&marker).ok()?;
     let vacant = fs::read_dir(out).is_ok_and(|mut entries| {
@@ -46,7 +49,7 @@ fn reserve_tag(out: &Path) -> Option<Reservation> {
         })
     });
     if vacant {
-        Some(Reservation::Tag(marker))
+        Some(Reservation::Tag(marker, tag))
     } else {
         let _ = fs::remove_dir(marker);
         None
@@ -82,16 +85,126 @@ pub fn reserve(config: &Config) {
                 .ok()
                 .map(|_| Reservation::Directory(dir))
         }
-        Ok("tag" | "group" | "delta") => reserve_tag(out),
+        Ok("digest") => {
+            // A switch back to tag staging can restore a much older
+            // checkpoint under the original name. Separate *all* inputs,
+            // including freshly generated ones, across those two modes.
+            let reserved = reserve_tag(out, "--d");
+            rustc_incremental::graph::digest_link(reserved.is_some());
+            reserved
+        }
+        Ok("tag" | "group" | "delta") => reserve_tag(out, "--"),
         _ => None,
     };
+}
+
+/// LLVM's actual optimization list, captured before the work is dispatched.
+/// An absent list means every regular input must get a content name.
+pub fn optimizing(names: impl Iterator<Item = String>) {
+    if rustc_incremental::graph::digest_reserved() {
+        assert!(FRESH.lock().unwrap().replace(names.collect()).is_none());
+    }
+}
+
+/// Use rustc's original randomized names if the reservation failed.
+pub fn unreserved_digest() -> bool {
+    env::var("SKYFORGE_OBJECT_STAGE").as_deref() == Ok("digest")
+        && !rustc_incremental::graph::digest_reserved()
+}
+
+// Name the exact LINK input. The name is scoped to the current invocation's
+// reserved tag. It never grants a cache hit or overwrites another object.
+fn digest_name(path: &Path, name: &str) -> io::Result<String> {
+    let mut input = fs::File::open(path)?;
+    let mut hash = blake3::Hasher::new();
+    hash.update(name.as_bytes()).update(&[0]);
+    let size = input.metadata()?.len();
+    if io::copy(&mut input, &mut hash)? != size {
+        return Err(io::Error::other("incomplete native object"));
+    }
+    Ok(format!("-h{}", hash.finalize().to_hex()))
+}
+
+/// Keep the synthesized symbol list disjoint across link modes as well.
+pub fn symbols_name(stem: &str, bytes: &[u8]) -> String {
+    if rustc_incremental::graph::digest_reserved() {
+        format!("{stem}.--d.{}.symbols.o", blake3::hash(bytes).to_hex())
+    } else {
+        format!("{stem}.sf.symbols.o")
+    }
+}
+
+fn digest_inputs(
+    sess: &Session,
+    outputs: &OutputFilenames,
+    info: &CrateInfo,
+    modules: &mut CompiledModules,
+    move_if_vacant: fn(&Path, &Path) -> bool,
+) -> io::Result<()> {
+    let fresh = FRESH.lock().unwrap().take().unwrap_or_default();
+    let prior = match rustc_session::output::out_filename(
+        sess,
+        CrateType::Executable,
+        outputs,
+        info.local_crate_name,
+    ) {
+        OutFileName::Real(path) => path.metadata().and_then(|m| m.modified()).ok(),
+        _ => None,
+    };
+    let mut digested = 0;
+    let mut generated = 0;
+    let stage = current().expect("missing digest reservation");
+    for module in modules
+        .modules
+        .iter_mut()
+        .chain(&mut modules.allocator_module)
+    {
+        for (ext, input) in [
+            ("o", &mut module.object),
+            ("asm.o", &mut module.global_asm_object),
+        ] {
+            let Some(path) = input else { continue };
+            if path.parent() != Some(stage.as_path())
+                || *path != outputs.temp_path_ext_for_cgu(ext, &module.name)
+            {
+                return Err(io::Error::other(
+                    "unexpected object outside the digest reservation",
+                ));
+            }
+            // Preserve one stable path only for a newly generated LLVM object
+            // that is strictly newer than the image. The coarse-clock check
+            // in prepare() still applies. A reversion cannot take that path.
+            if ext == "o"
+                && fresh.contains(&module.name)
+                && prior.is_some_and(|time| {
+                    path.metadata()
+                        .and_then(|m| m.modified())
+                        .is_ok_and(|t| t > time)
+                })
+            {
+                generated += 1;
+                continue;
+            }
+            let name = digest_name(path, &module.name)?;
+            let target = outputs.temp_path_ext_for_cgu(ext, &name);
+            if !move_if_vacant(path, &target) {
+                return Err(io::Error::other("cannot reserve an immutable object name"));
+            }
+            *path = target;
+            digested += 1;
+        }
+    }
+    if env::var_os("SKYFORGE_TRACE").is_some() || env::var_os("SKYFORGE_SESSION_TRACE").is_some() {
+        eprintln!("skyforge: measurements digested={digested} generated={generated}");
+    }
+    Ok(())
 }
 
 /// Expected parent of the compiler's temporary outputs.
 pub fn current() -> Option<PathBuf> {
     match OWNED.lock().unwrap().as_ref()? {
         Reservation::Directory(dir) => Some(dir.clone()),
-        Reservation::Tag(marker) => marker.parent().map(Path::to_owned),
+        Reservation::Tag(marker, _) => marker.parent().map(Path::to_owned),
     }
 }
 
@@ -107,7 +220,8 @@ pub fn separate() -> bool {
 pub fn suffix() -> &'static str {
     match OWNED.lock().unwrap().as_ref() {
         Some(Reservation::Directory(_)) => ".sf.rcgu.o",
-        Some(Reservation::Tag(_)) => ".--.rcgu.o",
+        Some(Reservation::Tag(_, "--d")) => ".--d.rcgu.o",
+        Some(Reservation::Tag(..)) => ".--.rcgu.o",
         None => ".sf.o",
     }
 }
@@ -120,7 +234,7 @@ pub(crate) fn names(
 ) -> (Option<PathBuf>, Option<String>) {
     match OWNED.lock().unwrap().as_ref() {
         Some(Reservation::Directory(dir)) => (Some(dir.clone()), Some("sf".into())),
-        Some(Reservation::Tag(_)) => (temps, Some("--".into())),
+        Some(Reservation::Tag(_, tag)) => (temps, Some((*tag).into())),
         None => (temps, random),
     }
 }
@@ -161,6 +275,14 @@ pub fn anchor(
     products: &WorkProductMap,
     move_if_vacant: fn(&Path, &Path) -> bool,
 ) {
+    if rustc_incremental::graph::digest_reserved() {
+        if let Err(error) = digest_inputs(sess, outputs, info, modules, move_if_vacant) {
+            let _cleanup = pending(modules);
+            sess.dcx()
+                .fatal(format!("could not name LINK inputs: {error}"));
+        }
+        return;
+    }
     let delta = match env::var("SKYFORGE_OBJECT_STAGE").as_deref() {
         Ok("delta") => true,
         Ok("group") => false,
@@ -271,8 +393,12 @@ pub fn prepare(
 pub fn pending(modules: &CompiledModules) -> Pending {
     let mut inputs = Pending::default();
     if let Some(stage) = current() {
-        for module in modules.modules.iter().chain(&modules.allocator_module) {
-            let Some(path) = &module.object else { continue };
+        for path in modules
+            .modules
+            .iter()
+            .chain(&modules.allocator_module)
+            .flat_map(|m| m.object.iter().chain(&m.global_asm_object))
+        {
             if path.parent() == Some(stage.as_path()) {
                 inputs.track(path);
             }
@@ -283,7 +409,9 @@ pub fn pending(modules: &CompiledModules) -> Pending {
 
 /// Remove only the empty directory we created. Never remove a peer's files.
 pub fn clear() {
-    if let Some(Reservation::Directory(path) | Reservation::Tag(path)) =
+    rustc_incremental::graph::digest_link(false);
+    FRESH.lock().unwrap().take();
+    if let Some(Reservation::Directory(path) | Reservation::Tag(path, _)) =
         OWNED.lock().unwrap().take()
     {
         let _ = fs::remove_dir(path);
