@@ -131,6 +131,10 @@ def experiment(args):
         options["SKYFORGE_BATCH_CGU"] = args.object_batch
     if args.isolate_cgu:
         options["SKYFORGE_CGU_ISOLATION"] = args.isolate_cgu
+    if args.cgu_groups:
+        if args.isolate_cgu:
+            raise ValueError("choose either --cgu-groups or --isolate-cgu")
+        options["SKYFORGE_CGU_GROUPS"] = args.cgu_groups
     if args.prefetch_hir:
         if args.frontend_jobs is None or args.frontend_jobs < 2:
             raise ValueError("--prefetch-hir requires at least two --frontend-jobs")
@@ -142,7 +146,7 @@ def experiment(args):
 
 def launcher(options):
     switches = {"SKYFORGE_GRAPH_WRITES", "SKYFORGE_OBJECT_STAGE", "SKYFORGE_BATCH_CGU",
-                "SKYFORGE_PREFETCH_HIR", "SKYFORGE_CGU_ISOLATION"}
+                "SKYFORGE_PREFETCH_HIR", "SKYFORGE_CGU_ISOLATION", "SKYFORGE_CGU_GROUPS"}
     if switches.isdisjoint(options):
         return LAUNCHER
     from build_experiment import DEST
@@ -438,6 +442,9 @@ def worker(cfg):
                 if "SKYFORGE_CGU_ISOLATION" in cfg["options"] and case != "unchanged":
                     usage["isolations"] = [measurement(out, "isolated_cgu", "retained_cgu", "inline_copies")
                                            for out in outputs]
+                if "SKYFORGE_CGU_GROUPS" in cfg["options"] and case != "unchanged":
+                    usage["layouts"] = [measurement(out, "group_inputs", "group_count", "plan_reused",
+                                                     "plan_bytes") for out in outputs]
                 if "SKYFORGE_PREFETCH_HIR" in cfg["options"] and case != "unchanged":
                     usage["hir_prefetch"] = [measurement(out, "hir_prefetched", "index_us", "prefetch_us")
                                              for out in outputs]
@@ -663,6 +670,19 @@ def check_compiler_observations(row, count):
         raise ValueError(f"incomplete compiler or linker CPU attribution for {count} worktrees")
 
 
+def check_layouts(layouts, count, mode):
+    if len(layouts) != count or mode not in ("record", "keep"):
+        raise ValueError("incomplete grouping counters")
+    for sample in layouts:
+        if sample is None:
+            continue  # Outside the experimental driver's eligibility rules.
+        inputs, groups = sample["group_inputs"], sample["group_count"]
+        if (not 2 <= groups < inputs <= 8192 or sample["plan_reused"] not in (0, 1)
+                or (sample["plan_reused"] and mode != "keep")
+                or sample["plan_bytes"] not in (0, 12 + 2 * (inputs + groups))):
+            raise ValueError("inconsistent grouping counters")
+
+
 def summaries(path):
     with path.open(encoding="utf-8-sig") as stream:
         info, *rows = map(json.loads, stream)
@@ -713,6 +733,8 @@ def summaries(path):
                            or c.get("retained_cgu") not in (0, 1) or c.get("inline_copies", -1) < 0)
                            for c in choices)):
                 raise ValueError(f"invalid placement counters in {path}: {key}")
+        if edited and row["mode"] == "session" and "SKYFORGE_CGU_GROUPS" in info.get("session_options", {}):
+            check_layouts(row.get("layouts", []), count, info["session_options"]["SKYFORGE_CGU_GROUPS"])
         if row["full"]:
             if row["tests_passed"] < 2 or (info["project"] == "cargo" and row["tests_passed"] != 187):
                 raise ValueError("missing final checks")
@@ -748,6 +770,10 @@ def summaries(path):
                     choices = [c for r in group for c in r["isolations"] if c]
                     stats["isolated_compiles"] = len(choices)
                     stats["retained_compiles"] = sum(c["retained_cgu"] for c in choices)
+                if "layouts" in group[0]:
+                    layouts = [c for r in group for c in r["layouts"] if c]
+                    stats["plans_stored"] = sum(c["plan_bytes"] > 0 for c in layouts)
+                    stats["plans_reused"] = sum(c["plan_reused"] for c in layouts)
                 probes = [compiler_cpu(r) for r in group]
                 if all(probes):
                     for start, end in zip(CPU_MARKS, CPU_MARKS[1:]):
@@ -808,6 +834,8 @@ def main():
                            help="batch copies of post-ThinLTO objects in the experimental driver")
         phase.add_argument("--isolate-cgu", choices=("control", "one"),
                            help="give one changed function a private unit in a full partition")
+        phase.add_argument("--cgu-groups", choices=("record", "keep"),
+                           help="record the normal module grouping or try to keep the last one")
         phase.add_argument("--incremental-link", action="store_true",
                            help="try MSVC development linking on Skyforge test targets")
         phase.add_argument("--host-opt-level", type=int, choices=range(4),

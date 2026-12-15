@@ -526,6 +526,45 @@ the three-site test during the opening command and verifies the full
 suite only after the last unchanged build. These diagnostic trials are
 separate from the [timed three-way measurements](scaling.md).
 
+### Preserving codegen groups across helper edits
+
+The same three-worktree extraction sequence behaved very differently
+with a **64-unit** limit. Each compile kept just one of 64 objects.
+Rustc had 456 initial units to fit in those 64 slots. Its
+[merger](https://github.com/rust-lang/rust/blob/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/compiler/rustc_monomorphize/src/partitioning.rs#L317-L461)
+uses estimated size and overlap of inline items. Even a small size change
+can move unrelated modules between groups and change their LLVM keys.
+Isolating the first edited function did little to stop this.
+
+The [grouping hook](../patches/rustc/groups.rs) stores an ordered list of
+indices into rustc's sorted input units with the other incremental files.
+Each compile can reconstruct the previous grouping from **current** items.
+Every input must occur once. Every resulting name must match a distinct
+previous work product. A missing, stale or malformed plan falls back to
+ordinary merging. Rustc still determines linkage and checks dependencies.
+LLVM still checks the new ThinLTO keys. The experiment changes code
+placement and can affect optimization. It is off by default.
+
+| Three simultaneous compiles | Unchanged object identities per compile | Median wall, s | Job CPU, s | Compiler CPU, s | Peak private, GiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [Ordinary](results/windows/tuning/extract64-ctrl.jsonl) | 1 | 19.97 | 151.72 | 144.41 | 3.34 |
+| [One function isolated when eligible](results/windows/tuning/extract64-one.jsonl) | 1 | 20.27 | 152.34 | 145.38 | 3.33 |
+| [Retain groups](results/windows/tuning/group64-probe.jsonl) | 33–43 | 12.04 | 74.64 | 67.09 | 3.28 |
+
+These are separate **diagnostic** runs with seven edited waves per row.
+All 21 invocations in the last row accepted a 1,052-byte plan. They kept
+all 64 group names. They still changed 21–31 LLVM keys per compile.
+All 63 edited programs passed the three-site check. Each run ended with
+187 tests passing in each worktree. The [small compiler tests](../tools/check_experiment.py)
+also compare recording with stock rustc, reject malformed membership
+and check calls between modules, signature changes and failed edits.
+
+Use the same three primed worktrees with `--codegen-units 64`.
+Run `--modes session --cpu-profile --diagnose --edit-pattern extract --rounds 7`
+with `--isolate-cgu control --first-edit 6920`, then
+`--isolate-cgu one --first-edit 6930`, then
+`--cgu-groups keep --first-edit 6940`.
+
 ## Keeping Cargo warm
 
 The prepared Cargo now discards the default sparse registry's in-memory

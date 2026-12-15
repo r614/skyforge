@@ -490,6 +490,118 @@ mod m{i} {{
     print("Verified full partitions, shared inline copies, failed edits, removal and stock interchange")
 
 
+def group_test(root):
+    """Require a complete old grouping and validate every newly compiled answer."""
+    driver = DEST / "skyforge-rustc.exe"
+    base = dict(benchmark.environment(STABLE), SKYFORGE_TRACE="1")
+    src = root / "groups.rs"
+    inc = root / "layout"
+    count = 92
+
+    def compile(value, *, heavy=False, renamed=False, mode="keep", reused=False, fail=False,
+                helper=None):
+        names = [f"m{i}" for i in range(count)]
+        if renamed:
+            names[0] = "changed"
+        steps = 72 if heavy else 0
+        callers = {None: 0, "inside": 1, "across": 2, "abi": 2}[helper]
+        code = "#[inline(always)] fn copy<T>(x: T) -> T { std::hint::black_box(x) }\n"
+        for i, name in enumerate(names):
+            code += f"mod {name} {{"
+            if i == 0 and helper:
+                arg = "n: u32" if helper == "abi" else ""
+                expr = "n" if helper == "abi" else "3u32"
+                code += f"#[inline(never)] pub fn helper({arg}) -> u32 {{ super::copy({expr}) }}"
+            code += "#[inline(never)] pub fn f() -> u32 {"
+            code += "let copy = std::hint::black_box(super::copy::<u32> as fn(u32) -> u32);"
+            code += f"let x = copy(0x{(i or value):04x}u32);"
+            if i < callers:
+                arg = "std::hint::black_box(5u32)" if helper == "abi" else ""
+                code += f"let x = x + super::m0::helper({arg});"
+            if not i:
+                code += "let x = x + super::copy(1);" * steps
+            code += "x }}\n"
+        code += "#[test] fn actual() { let result = " + "+".join(name + "::f()" for name in names)
+        code += '; assert_eq!(result.to_string(), std::env::var("VALUE").unwrap()); }'
+        if fail:
+            code += 'const BROKEN: u32 = "rejected";'
+        src.write_bytes(code.encode())
+        expected = value + sum(range(count)) + steps + callers * (5 if helper == "abi" else 3)
+        env = dict(base, SKYFORGE_CGU_GROUPS=mode, VALUE=str(expected))
+        cmd = ["rustc" if mode == "stock" else driver, src, "--test", "--edition=2021", "-O",
+               "-C", "codegen-units=8", "-C", f"incremental={inc}", "--out-dir", root]
+        result = subprocess.run(cmd, env=env, cwd=root, capture_output=True, text=True)
+        if fail:
+            if result.returncode != 1 or "mismatched types" not in result.stderr:
+                raise RuntimeError(result.stderr[-1800:])
+            return
+        if result.returncode:
+            raise RuntimeError(result.stderr[-1800:])
+        subprocess.run([root / "groups.exe"], cwd=root, env=env, check=True, stdout=subprocess.PIPE)
+        folder, = (p for p in inc.glob("*/s-*") if p.is_dir() and not p.name.endswith("-working"))
+        objects = {p.name: hashlib.sha256(p.read_bytes()).digest() for p in folder.glob("*.o")}
+        path = folder / "skyforge-groups-v1.bin"
+        metrics = measurement(result.stderr, "group_inputs", "group_count", "plan_reused", "plan_bytes")
+        if len(objects) != 8:
+            raise RuntimeError("changed the requested partition size")
+        if mode == "stock":
+            if metrics or path.exists():
+                raise RuntimeError("found grouping metadata on a stock build")
+        elif (not metrics or metrics["group_inputs"] < count or metrics["group_count"] != 8
+              or metrics["plan_reused"] != int(reused) or path.stat().st_size != metrics["plan_bytes"]
+              or metrics["plan_bytes"] != 12 + 2 * (metrics["group_inputs"] + 8)):
+            raise RuntimeError(f"unexpected grouping counters for value={value}: {metrics}")
+        return objects, path
+
+    stock, _ = compile(1, mode="stock")
+    recorded, path = compile(1, mode="record")
+    if recorded != stock:
+        raise RuntimeError("recording changed native objects")
+    heavy, _ = compile(2, heavy=True, mode="record")
+    if heavy.keys() == stock.keys():
+        raise RuntimeError("fixture did not disturb rustc's normal grouping")
+    held, path = compile(3, reused=True)
+    if held.keys() != heavy.keys():
+        raise RuntimeError("regrouped the modules despite identical inputs")
+    data = path.read_bytes()
+    compile(4, fail=True)
+    if not path.is_file() or path.read_bytes() != data:
+        raise RuntimeError("failed build modified the published layout")
+    compile(4, heavy=True, reused=True)
+    _, path = compile(5, renamed=True)
+    _, path = compile(6)
+    # Swap two intact member IDs between groups. This remains a permutation
+    # but would no longer produce the previously published group names.
+    data = path.read_bytes()
+    offsets = []
+    at = 12
+    for _ in range(8):
+        length = int.from_bytes(data[at:at+2], "little")
+        offsets.append((length, at + 2))
+        at += 2 + 2 * length
+    size, first = max(offsets)
+    if at != len(data) or size <= 1:
+        raise RuntimeError("fixture requires a non-singleton group")
+    # Swapping two singleton groups would only reorder the same valid partition.
+    second = next(start for _, start in offsets if start != first)
+    swapped = bytearray(data)
+    swapped[first:first+2], swapped[second:second+2] = data[second:second+2], data[first:first+2]
+    duplicate = data[:second] + data[first:first+2] + data[second+2:]
+    for i, invalid in enumerate((data[:-1], data + b"!", b"?" + data[1:], data[:10] + b"\x01\0" + data[12:],
+                                 data[:12] + b"\0\0" + data[14:], data[:14] + b"\xff\xff" + data[16:],
+                                 duplicate, swapped)):
+        path.write_bytes(invalid)
+        objects, path = compile(7 + i)
+        if objects.keys() != stock.keys():
+            raise RuntimeError("invalid layout disturbed the ordinary partition")
+    for helper in ("inside", "across", "abi", None):
+        objects, _ = compile(21, helper=helper, reused=True)
+        if objects.keys() != stock.keys():
+            raise RuntimeError("helper extraction disturbed a retained grouping")
+    compile(22, mode="stock")
+    print("Verified group retention across MIR changes, input changes, corrupt layouts and stock rustc")
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(dir=ROOT / "target", prefix="compiler-test-") as tmp:
         claim_test(Path(tmp))
@@ -497,3 +609,4 @@ if __name__ == "__main__":
         object_test(Path(tmp))
         lowering_test(Path(tmp))
         partition_test(Path(tmp))
+        group_test(Path(tmp))

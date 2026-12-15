@@ -84,9 +84,21 @@ class Scaling(unittest.TestCase):
             with self.assertRaises(ValueError):
                 scaling.graph_counters(malformed)
 
+    def test_grouping_telemetry(self):
+        plan = dict(group_inputs=100, group_count=32, plan_reused=1, plan_bytes=276)
+        scaling.check_layouts([None, plan], 2, "keep")
+        scaling.check_layouts([{**plan, "plan_reused": 0, "plan_bytes": 0}], 1, "record")
+        for layouts, count, mode in (([plan], 1, "record"), ([plan], 2, "keep"),
+                                     ([{**plan, "plan_bytes": 275}], 1, "keep"),
+                                     ([{**plan, "plan_reused": 2}], 1, "keep"),
+                                     ([{**plan, "group_inputs": 32, "plan_bytes": 140}], 1, "keep")):
+            with self.assertRaises(ValueError):
+                scaling.check_layouts(layouts, count, mode)
+
     def test_experimental_compiler_options(self):
         args = SimpleNamespace(stage_objects="directory", incremental_link=False, prefetch_hir=False,
-                               graph_writes=None, object_batch="overlap", isolate_cgu=None, modes=["session"])
+                               graph_writes=None, object_batch="overlap", isolate_cgu=None, cgu_groups=None,
+                               modes=["session"])
         with self.assertRaises(ValueError):
             scaling.experiment(args)
         args.incremental_link = True
@@ -102,6 +114,11 @@ class Scaling(unittest.TestCase):
         self.assertEqual(scaling.experiment(args)["SKYFORGE_PREFETCH_HIR"], "1")
         args.isolate_cgu = "one"
         self.assertEqual(scaling.experiment(args)["SKYFORGE_CGU_ISOLATION"], "one")
+        args.cgu_groups = "keep"
+        with self.assertRaises(ValueError):
+            scaling.experiment(args)
+        args.isolate_cgu = None
+        self.assertEqual(scaling.experiment(args)["SKYFORGE_CGU_GROUPS"], "keep")
         args.modes = ["cargo"]
         with self.assertRaises(ValueError):
             scaling.experiment(args)

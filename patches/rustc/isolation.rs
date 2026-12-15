@@ -119,27 +119,32 @@ fn ordinary<'tcx>(tcx: TyCtxt<'tcx>, unit: &CodegenUnit<'tcx>) -> bool {
     true
 }
 
+pub(super) fn supported(tcx: TyCtxt<'_>) -> bool {
+    let opts = &tcx.sess.opts;
+    opts.test
+        && opts.incremental.is_some()
+        && opts.target_triple.to_string() == "x86_64-pc-windows-msvc"
+        && tcx.dep_graph.is_fully_enabled()
+        && env::var("SKYFORGE_FUNCTIONS").as_deref() != Ok("1")
+        && !tcx.sess.instrument_coverage()
+        && opts.unstable_opts.codegen_backend.is_none()
+        && !opts.unstable_opts.human_readable_cgu_names
+        && !opts.cg.profile_generate.enabled()
+        && opts.cg.profile_use.is_none()
+        && opts.cg.profile_sample_use.is_none()
+        && !opts.cg.linker_plugin_lto.enabled()
+        && tcx.sess.sanitizers().is_empty()
+        && opts.unstable_opts.offload.is_empty()
+}
+
 pub(super) fn place<'tcx>(
     cx: &PartitioningCx<'_, 'tcx>,
     units: &mut [CodegenUnit<'tcx>],
     contents: &mut UnordMap<Symbol, Vec<Symbol>>,
 ) {
     let tcx = cx.tcx;
-    let opts = &tcx.sess.opts;
-    if !opts.test
-        || opts.incremental.is_none()
-        || opts.target_triple.to_string() != "x86_64-pc-windows-msvc"
-        || !tcx.dep_graph.is_fully_enabled()
-        || env::var("SKYFORGE_CGU_ISOLATION").as_deref() != Ok("one")
-        || env::var("SKYFORGE_FUNCTIONS").as_deref() == Ok("1")
-        || tcx.sess.instrument_coverage()
-        || opts.unstable_opts.human_readable_cgu_names
-        || opts.cg.profile_generate.enabled()
-        || opts.cg.profile_use.is_some()
-        || opts.cg.profile_sample_use.is_some()
-        || opts.cg.linker_plugin_lto.enabled()
-        || !tcx.sess.sanitizers().is_empty()
-        || !opts.unstable_opts.offload.is_empty()
+    if env::var("SKYFORGE_CGU_ISOLATION").as_deref() != Ok("one")
+        || !supported(tcx)
         || units.len() < 2
         || units.len() != tcx.sess.codegen_units().as_usize()
     {

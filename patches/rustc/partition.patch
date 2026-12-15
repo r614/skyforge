@@ -13,17 +13,19 @@ diff --git a/rustc_monomorphize/src/lib.rs b/rustc_monomorphize/src/lib.rs
 diff --git a/rustc_monomorphize/src/partitioning.rs b/rustc_monomorphize/src/partitioning.rs
 --- a/rustc_monomorphize/src/partitioning.rs
 +++ b/rustc_monomorphize/src/partitioning.rs
-@@ -91,6 +91,9 @@
+@@ -91,6 +91,11 @@
  //! Note though that as a side-effect of creating a codegen units per
  //! source-level module, functions from the same module will be available for
  //! inlining, even when they are not marked `#[inline]`.
 +
 +#[path = "isolation.rs"]
 +mod isolation;
++#[path = "groups.rs"]
++mod groups;
  
  use std::cmp;
  use std::collections::hash_map::Entry;
-@@ -295,21 +298,21 @@
+@@ -295,21 +300,21 @@
          cgu.compute_size_estimate();
      }
  
@@ -60,11 +62,22 @@ diff --git a/rustc_monomorphize/src/partitioning.rs b/rustc_monomorphize/src/par
  }
  
  // This function requires the CGUs to be sorted by name on input, and ensures
-@@ -418,6 +421,8 @@
+@@ -342,6 +347,7 @@
+     // then at least one of the biggest N will have to grow. codegen_units[N-1]
+     // is the smallest of those, and so has the most room to grow.
+     let max_codegen_units = cx.tcx.sess.codegen_units().as_usize();
++    let plan = groups::prepare(cx.tcx, codegen_units, &mut cgu_contents, max_codegen_units);
+     while codegen_units.len() > max_codegen_units {
+         // Sort small CGUs to the back.
+         codegen_units.sort_by_key(|cgu| cmp::Reverse(cgu.size_estimate()));
+@@ -418,6 +424,11 @@
      }
  
      let cgu_name_builder = &mut CodegenUnitNameBuilder::new(cx.tcx);
 +
++    if let Some(plan) = plan {
++        plan.save(cx.tcx, codegen_units, &cgu_contents);
++    }
 +    isolation::place(cx, codegen_units, &mut cgu_contents);
  
      // Rename the newly merged CGUs.
