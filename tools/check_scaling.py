@@ -276,6 +276,14 @@ class Scaling(unittest.TestCase):
                 scaling.object_counters(error)
         self.assertFalse(scaling.valid_aliases(dict(retained_objects=2, new_aliases=1,
                                                    equal_aliases=True, batched_cgus=3)))
+        self.assertFalse(scaling.valid_aliases(dict(retained_objects=513, new_aliases=1,
+                                                   equal_aliases=0, batched_cgus=514)))
+        slots = dict(retained_objects=254, new_aliases=0, equal_aliases=1, batched_cgus=255)
+        journal = dict(compared=256, matching=254, refreshed=1, renamed=1)
+        scaling.check_slots([slots, None], [journal, None])
+        for bad in ([], [None], [dict(journal, compared=1)], [dict(journal, refreshed=2)]):
+            with self.assertRaises(ValueError):
+                scaling.check_slots([slots], bad)
         args.object_batch = "fused"
         scaling.check_digest_inputs([None, dict(digested=52, generated=2)], 2)
         for case in ([], [dict(digested=1)], [dict(digested=0, generated=0)],

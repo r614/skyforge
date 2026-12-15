@@ -33,6 +33,7 @@ fn path(key: &str) -> std::path::PathBuf {
 pub struct Owner {
     dir: std::path::PathBuf,
     file: Option<File>,
+    id: String,
 }
 
 fn directory(token: &str) -> Option<std::path::PathBuf> {
@@ -68,10 +69,15 @@ pub fn create_slots(token: &str) -> Option<(Owner, String)> {
         let _ = std::fs::remove_dir(dir);
         return None;
     };
+    let dir = dir.canonicalize().ok()?;
+    if guard(&dir)?.1 != id {
+        return None;
+    }
     Some((
         Owner {
             dir,
             file: Some(file),
+            id: id.clone(),
         },
         id,
     ))
@@ -86,6 +92,9 @@ pub fn slots() -> Option<(std::path::PathBuf, File)> {
 
 impl Drop for Owner {
     fn drop(&mut self) {
+        if !guard(&self.dir).is_some_and(|(_, id)| id == self.id) {
+            return;
+        }
         // Do not recurse, change file attributes or touch unexpected
         // entries. The files can have other names in rustc's cache.
         if let Ok(items) = std::fs::read_dir(&self.dir) {

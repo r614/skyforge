@@ -128,6 +128,20 @@ impl Plan {
             return self.ordinary(source, name).map(Prepared::Journal);
         }
         let (mut guard, digest) = stage::digest_name(source, name)?;
+        // A read-only hardlink would also be read-only under the output
+        // name. Never try to change the attributes of a cached object.
+        if guard.metadata()?.permissions().readonly() {
+            let dest = self.outputs.temp_path_for_cgu(
+                OutputType::Object,
+                if self.journal { name } else { &digest },
+            );
+            copy_private(source, &dest)?;
+            return Ok(if self.journal {
+                Prepared::Journal(dest)
+            } else {
+                Prepared::Temporary(dest)
+            });
+        }
         if let Some(pin) = candidate.and_then(|pool| pool.pin(&guard, source, name, &digest)) {
             return Ok(Prepared::Kept(pin));
         }

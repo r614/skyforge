@@ -665,7 +665,18 @@ def valid_aliases(batch):
     if any(type(x) is not int or x < 0 for x in counts):
         return False
     retained, new, equal, total = counts
-    return new + equal <= retained < total
+    return new + equal <= retained < total and retained <= 512
+
+
+def check_slots(batches, histories):
+    if len(batches) != len(histories):
+        raise ValueError("slot counts need a link history for each compiler")
+    for batch, history in zip(batches, histories):
+        # A failed reservation or a full rebuild can have no slots.
+        retained = (batch or {}).get("retained_objects", 0)
+        if retained and (not history or retained + history["renamed"] + history.get("refreshed", 0)
+                         > history["compared"]):
+            raise ValueError("retained linker inputs missing from the journal")
 
 
 def checkpoint_interval(options):
@@ -1128,6 +1139,10 @@ def summaries(path):
                     raise ValueError(f"invalid retained object counts in {path}: {key}")
             elif any(k in b for k in ("new_aliases", "retained_objects", "equal_aliases")):
                 raise ValueError(f"unexpected retained object counts in {path}: {key}")
+        if retain and info["session_options"]["SKYFORGE_BATCH_CGU"] == "slots":
+            if not history:
+                raise ValueError(f"expected journal staging for linker slots in {path}: {key}")
+            check_slots(batches, row["input_history"])
         borrow = (edited and row["mode"] == "session"
                   and info.get("session_options", {}).get("SKYFORGE_BORROW_BITCODE") == "1")
         if borrow != ("bitcode_inputs" in row):

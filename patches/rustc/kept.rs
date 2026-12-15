@@ -10,7 +10,10 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::{self, Seek},
-    os::windows::fs::{MetadataExt, OpenOptionsExt},
+    os::windows::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt},
+    },
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -99,6 +102,11 @@ impl Pool {
         if !dir.is_absolute() || dir.to_str().is_none() {
             return None;
         }
+        // LINK need not be long-path aware even if the compiler is.
+        // Leave room for the separator, -h, 64 hexadecimal digits and .o.
+        if dir.as_os_str().encode_wide().count() + 1 + 68 >= 260 {
+            return None;
+        }
         let meta = guard.metadata().ok()?;
         if !meta.is_dir() || meta.file_attributes() & REPARSE_POINT != 0 || !local_ntfs(&guard) {
             return None;
@@ -166,6 +174,9 @@ impl Pool {
         // While rustc collects old session names, allow unlink but exclude
         // writers. Keep this handle alive so file IDs cannot be recycled.
         let mut file = open(&path, READ | DELETE).ok()?;
+        if file.metadata().ok()?.permissions().readonly() {
+            return None;
+        }
         let compared = cleanup::identity(&file)? != cleanup::identity(original)?;
         if compared {
             // A rebuilt incremental directory can have identical native
@@ -204,6 +215,10 @@ impl Pool {
         logical: &Path,
     ) -> Option<(Input, std::time::SystemTime)> {
         assert!(self.slots);
+        let meta = source.file.metadata().ok()?;
+        if meta.permissions().readonly() || !super::precise(meta.modified().ok()?) {
+            return None;
+        }
         let digest = format!("-h{}", source.hash.to_hex());
         let pin = self.link(
             &source.file,
@@ -213,7 +228,9 @@ impl Pool {
             Self::leaf(logical)?,
         )?;
         let time = pin.file.metadata().ok()?.modified().ok()?;
-        Some((pin, time))
+        // A byte-identical alias can have a different file ID and
+        // timestamp. Keep future times out of the journal watermark.
+        super::precise(time).then_some((pin, time))
     }
 
     // A name carrying different bytes needs a newly written input on

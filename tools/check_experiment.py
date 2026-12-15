@@ -1,15 +1,18 @@
 """Check the isolated compiler and compare its output with the pinned rustc."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import hashlib
 import os
 from pathlib import Path
 import shutil
+import stat
 import struct
 import subprocess
 import tempfile
 from threading import Barrier
+import time
+from unittest.mock import patch
 
 import benchmark
 from build_experiment import DEST, PATCHES
@@ -546,8 +549,11 @@ fn main() {
 """, encoding="utf-8")
     subprocess.run(["rustc", "--crate-name", "owner", "owner.rs", "--edition=2024"],
                    cwd=root, env=dict(env, RUSTC_BOOTSTRAP="owner"), check=True)
-    with subprocess.Popen([root / "owner.exe", "slots" if slots else "plain"], cwd=root, env=env, text=True,
-                          stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+    # CI checkouts and the ambient temp folder can be on different
+    # volumes. Exercise the hardlink path on the fixture's own volume.
+    local = patch.dict(env, TMP=str(root), TEMP=str(root)) if slots else nullcontext()
+    with local, subprocess.Popen([root / "owner.exe", "slots" if slots else "plain"], cwd=root,
+                                 env=env, text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
         slot_id = proc.stdout.readline().strip() if slots else None
         token = proc.stdout.readline().strip()
         path = Path(proc.stdout.readline().strip())
@@ -963,9 +969,35 @@ def object_test(root, *, bitcode=False):
         initial = slotted(51, 0, "new")
         if initial["new_aliases"] != initial["retained_objects"]:
             raise RuntimeError("the new session inherited someone else's slots")
+        # Replace only disposable aliases. Equal content with a future
+        # mtime must not move the journal watermark past all later edits.
+        slots = root / ("skyforge-objects-" + env["SKYFORGE_LINK_RECEIPT"][:32])
+        aliases = sorted(slots.glob("-h*.o"))
+        if len(aliases) < 12:
+            raise RuntimeError("no persistent session inputs to exercise")
+        future = time.time() + 86400
+        for alias in aliases[:6]:
+            private = root / "future-object"
+            shutil.copyfile(alias, private)
+            os.utime(private, (future, future))
+            private.replace(alias)
         for path in images:
             shutil.copy2(path, root / ("saved" + path.suffix))
-        again = slotted(52, 1, "repeat")
+        # Mark a private snapshot input read-only. Neither its mode nor its
+        # bytes should change, and no extra alias may survive this edit.
+        immutable = next(p for p in products().values() if p.samefile(aliases[10]))
+        private = root / "readonly-object"
+        shutil.copyfile(immutable, private)
+        private.replace(immutable)
+        immutable.chmod(stat.S_IREAD)
+        try:
+            protected = snapshot()
+            again = slotted(52, 1, "repeat")
+            if (snapshot() != protected or immutable.stat().st_nlink != 1
+                    or immutable.stat().st_mode & stat.S_IWRITE):
+                raise RuntimeError("read-only work product was linked or mutated")
+        finally:
+            immutable.chmod(stat.S_IWRITE)
         if again["new_aliases"] >= again["retained_objects"]:
             raise RuntimeError("did not preserve any names across edits")
         slotted(51, 2, "replay")

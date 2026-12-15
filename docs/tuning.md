@@ -434,7 +434,7 @@ use the learned partition and the compiler's default number of units.
 In the ten-way run 14,927 objects reached LINK through a verified
 slot. Of these, 271 needed a new name and 14,656 reused an existing
 one. The compiler still read and checked the inputs. It refreshed
-90 private files compared with 20 in the overlap arm. Total job CPU
+90 private files compared with 30 in the overlap arm. Total job CPU
 fell 9.8% and edit time fell 6.6%. Entry plus edits took 66.84 s with
 slots versus 66.15 s with overlap. Seven worktrees were switching
 from a different edit pattern on entry to the slots run. Their
