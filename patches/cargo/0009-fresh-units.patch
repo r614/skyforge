@@ -1,0 +1,216 @@
+diff --git a/src/compiler/build_runner/mod.rs b/src/compiler/build_runner/mod.rs
+--- a/src/compiler/build_runner/mod.rs
++++ b/src/compiler/build_runner/mod.rs
+@@ -91,6 +91,7 @@
+     pub failed_scrape_units: Arc<Mutex<HashSet<UnitHash>>>,
+ 
+     pub unused_dep_state: UnusedDepState,
++    skyforge_fresh_units: bool,
+ 
+     /// Manages locks for build units when fine grain locking is enabled.
+     pub lock_manager: Arc<LockManager>,
+@@ -141,8 +142,22 @@
+             metadata_for_doc_units: HashMap::default(),
+             failed_scrape_units: Arc::new(Mutex::new(HashSet::default())),
+             unused_dep_state: UnusedDepState::new(bcx),
++            // Only the validated session loop provides a jobserver from a prior cycle.
++            skyforge_fresh_units: server.is_some()
++                && crate::skyforge::since().is_some()
++                && bcx.gctx.get_env_os("SKYFORGE_FRESH_UNITS") == Some("1".as_ref())
++                && !bcx.gctx.cli_unstable().fine_grain_locking
++                && !bcx.gctx.cli_unstable().mtime_on_use,
+             lock_manager: Arc::new(LockManager::new()),
+         })
++    }
++
++    pub(super) fn skyforge_fresh(&self, unit: &Unit) -> bool {
++        self.skyforge_fresh_units
++            && matches!(
++                unit.mode,
++                CompileMode::Build | CompileMode::Test | CompileMode::Check { .. }
++            )
+     }
+ 
+     /// Dry-run the compilation without actually running it.
+diff --git a/src/compiler/mod.rs b/src/compiler/mod.rs
+--- a/src/compiler/mod.rs
++++ b/src/compiler/mod.rs
+@@ -224,7 +224,14 @@
+     if !unit.skip_non_compile_time_dep {
+         // Build up the work to be done to compile this unit, enqueuing it once
+         // we've got everything constructed.
+-        fingerprint::prepare_init(build_runner, unit)?;
++        // A dependency already fingerprinted by this runner needs no further
++        // directory probe if its on-disk fingerprint reads back fresh. Keep
++        // the original order whenever calculation still has to inspect inputs.
++        let defer_init = build_runner.skyforge_fresh(unit)
++            && build_runner.fingerprints.contains_key(unit);
++        if !defer_init {
++            fingerprint::prepare_init(build_runner, unit)?;
++        }
+ 
+         let job = if unit.mode.is_run_custom_build() {
+             custom_build::prepare(build_runner, unit)?
+@@ -235,12 +242,18 @@
+             let force = exec.force_rebuild(unit) || force_rebuild;
+             let mut job = fingerprint::prepare_target(build_runner, unit, force)?;
+             job.before(if job.freshness().is_dirty() {
++                if defer_init {
++                    fingerprint::prepare_init(build_runner, unit)?;
++                }
+                 let work = if unit.mode.is_doc() || unit.mode.is_doc_scrape() {
+                     rustdoc(build_runner, unit)?
+                 } else {
+                     rustc(build_runner, unit, exec)?
+                 };
+                 work.then(link_targets(build_runner, unit, false)?)
++            } else if build_runner.skyforge_fresh(unit) {
++                // The queue can borrow the runner while replaying a fresh job.
++                link_targets(build_runner, unit, true)?
+             } else {
+                 let output_options = OutputOptions::for_fresh(build_runner, unit);
+                 let manifest = ManifestErrorContext::new(build_runner, unit);
+@@ -2598,30 +2611,64 @@
+             // No cached output, probably didn't emit anything.
+             return Ok(());
+         }
+-        // We sometimes have gigabytes of output from the compiler, so avoid
+-        // loading it all into memory at once, as that can cause OOM where
+-        // otherwise there would be none.
+-        let file = paths::open(&path)?;
+-        let mut reader = std::io::BufReader::new(file);
+-        let mut line = String::new();
+-        loop {
+-            let length = reader.read_line(&mut line)?;
+-            if length == 0 {
+-                break;
+-            }
+-            let trimmed = line.trim_end_matches(&['\n', '\r'][..]);
++        replay_cache_lines(paths::open(&path)?, |line| {
+             on_stderr_line(
+                 state,
+-                trimmed,
++                line,
+                 package_id,
+                 &manifest,
+                 &target,
+                 &mut output_options,
+-            )?;
+-            line.clear();
+-        }
+-        Ok(())
++            )
++        })
+     })
++}
++
++// Fresh jobs run synchronously. Build their diagnostic context only if the
++// stream contains a record that needs it, without retaining files across jobs.
++fn skyforge_replay(
++    state: &JobState<'_, '_>,
++    build_runner: &BuildRunner<'_, '_>,
++    unit: &Unit,
++) -> CargoResult<()> {
++    let path = build_runner.files().message_cache_path(unit);
++    let file = match paths::open(&path) {
++        Ok(file) => file,
++        Err(_) if !path.exists() => return Ok(()),
++        Err(err) => return Err(err),
++    };
++    let manifest = OnceCell::new();
++    let mut options = OutputOptions::for_fresh(build_runner, unit);
++    replay_cache_lines(file, |line| {
++        // An empty list still participates in Cargo's unused-dependency lint.
++        const EMPTY: &str = r#"{"$message_type":"unused_extern","lint_level":"force-warn","unused_extern_names":[]}"#;
++        if line == EMPTY && !tracing::enabled!(tracing::Level::TRACE) {
++            state.unused_externs(Default::default());
++            return Ok(());
++        }
++        on_stderr_line(
++            state,
++            line,
++            unit.pkg.package_id(),
++            manifest.get_or_init(|| ManifestErrorContext::new(build_runner, unit)),
++            &unit.target,
++            &mut options,
++        )
++    })
++}
++
++fn replay_cache_lines(
++    file: File,
++    mut replay: impl FnMut(&str) -> CargoResult<()>,
++) -> CargoResult<()> {
++    // Compiler output can be gigabytes. Keep streaming it one line at a time.
++    let mut reader = std::io::BufReader::new(file);
++    let mut line = String::new();
++    while reader.read_line(&mut line)? != 0 {
++        replay(line.trim_end_matches(&['\n', '\r'][..]))?;
++        line.clear();
++    }
++    Ok(())
+ }
+ 
+ /// Provides a package name with descriptive target information,
+diff --git a/src/compiler/job_queue/mod.rs b/src/compiler/job_queue/mod.rs
+--- a/src/compiler/job_queue/mod.rs
++++ b/src/compiler/job_queue/mod.rs
+@@ -1018,7 +1018,7 @@
+         let lock_manager = build_runner.lock_manager.clone();
+         let warning_handling = build_runner.bcx.gctx.warning_handling().unwrap_or_default();
+ 
+-        let doit = move |diag_dedupe| {
++        let doit = move |diag_dedupe, replay| {
+             let state = JobState::new(
+                 id,
+                 messages,
+@@ -1027,17 +1027,23 @@
+                 lock_manager,
+                 warning_handling,
+             );
+-            state.run_to_finish(job);
++            state.run_to_finish(job, |state| {
++                if let Some((runner, unit)) = replay {
++                    super::skyforge_replay(state, runner, unit)?;
++                }
++                Ok(())
++            });
+         };
+ 
+         match is_fresh {
+             true => {
+                 // Running a fresh job on the same thread is often much faster than spawning a new
+                 // thread to run the job.
+-                doit(Some(&self.diag_dedupe));
++                let replay = build_runner.skyforge_fresh(unit).then_some((build_runner, unit));
++                doit(Some(&self.diag_dedupe), replay);
+             }
+             false => {
+-                scope.spawn(move || doit(None));
++                scope.spawn(move || doit(None, None));
+             }
+         }
+     }
+diff --git a/src/compiler/job_queue/job_state.rs b/src/compiler/job_queue/job_state.rs
+--- a/src/compiler/job_queue/job_state.rs
++++ b/src/compiler/job_queue/job_state.rs
+@@ -169,13 +169,17 @@
+ 
+     /// Drives a [`Job`] to finish. This ensures that a [`Message::Finish`] is
+     /// sent even if our job panics.
+-    pub(super) fn run_to_finish(self, job: Job) {
++    pub(super) fn run_to_finish(
++        self,
++        job: Job,
++        before: impl FnOnce(&Self) -> CargoResult<()>,
++    ) {
+         let mut sender = FinishOnDrop {
+             messages: &self.messages,
+             id: self.id,
+             result: None,
+         };
+-        sender.result = Some(job.run(&self));
++        sender.result = Some(before(&self).and_then(|()| job.run(&self)));
+ 
+         // If the `rmeta_required` wasn't consumed but it was set
+         // previously, then we either have:

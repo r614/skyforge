@@ -30,6 +30,7 @@ pub struct Guard {
     cwd: PathBuf,
     home: PathBuf,
     compiler: PathBuf,
+    streamed_compiler: Option<blake3::Hash>,
     inputs: Inputs,
     shared: Option<batch::Registry>,
     directories: BTreeMap<PathBuf, Vec<(OsString, bool)>>,
@@ -51,6 +52,7 @@ impl Start {
             cwd: cwd.clone(),
             home: home.clone(),
             compiler: paths::resolve_executable(Path::new(&compiler))?,
+            streamed_compiler: None,
             inputs: Inputs::default(),
             shared: None,
             directories: BTreeMap::new(),
@@ -101,8 +103,12 @@ impl Start {
             }
         }
         guard.ancestors(&cwd)?;
-        let compiler = guard.compiler.clone();
-        guard.file(&compiler)?;
+        if env::var_os("SKYFORGE_STREAM_DRIVER").as_deref() == Some("1".as_ref()) {
+            guard.streamed_compiler = Some(hash_compiler(&guard.compiler)?);
+        } else {
+            let compiler = guard.compiler.clone();
+            guard.file(&compiler)?;
+        }
         let mut active = RECORDING
             .lock()
             .map_err(|_| anyhow::anyhow!("invalid capture"))?;
@@ -413,6 +419,9 @@ impl Guard {
             Some(registry) => registry.check()?,
             None => (false, false),
         };
+        if let Some(expected) = self.streamed_compiler {
+            ensure!(hash_compiler(&self.compiler)? == expected, "compiler contents changed");
+        }
         self.inputs.check()?;
         for (path, entries) in &self.directories {
             ensure!(
@@ -503,8 +512,7 @@ fn read(path: &Path) -> Result<Option<Vec<u8>>> {
     Ok(present.then_some(bytes))
 }
 
-fn read_into<'a>(path: &Path, bytes: &'a mut Vec<u8>) -> Result<Option<&'a [u8]>> {
-    const LIMIT: u64 = 16 * 1024 * 1024;
+fn open_input(path: &Path) -> Result<Option<(fs::File, u64)>> {
     #[cfg(windows)]
     let (file, meta) = {
         use std::os::windows::fs::OpenOptionsExt;
@@ -535,10 +543,30 @@ fn read_into<'a>(path: &Path, bytes: &'a mut Vec<u8>) -> Result<Option<&'a [u8]>
     );
     #[cfg(not(windows))]
     let file = fs::File::open(path)?;
+    Ok(Some((file, meta.len())))
+}
+
+// Read the actual executable on every validation. The compiler can be
+// much larger than the manifests and index files that need parsing.
+// The stream is bounded even when its length changes under us.
+fn hash_compiler(path: &Path) -> Result<blake3::Hash> {
+    const LIMIT: u64 = 128 * 1024 * 1024;
+    let (file, _) = open_input(path)?.context("missing compiler")?;
+    let mut hash = blake3::Hasher::new();
+    hash.update_reader(file.take(LIMIT + 1))?;
+    ensure!(hash.count() <= LIMIT, "compiler too large");
+    Ok(hash.finalize())
+}
+
+fn read_into<'a>(path: &Path, bytes: &'a mut Vec<u8>) -> Result<Option<&'a [u8]>> {
+    const LIMIT: u64 = 16 * 1024 * 1024;
+    let Some((file, len)) = open_input(path)? else {
+        return Ok(None);
+    };
     // Size is only a hint. Leave space for the EOF probe and check the actual
     // bytes read even if the file grows between opening and reading.
     bytes.clear();
-    bytes.reserve_exact(meta.len().min(LIMIT) as usize + 1);
+    bytes.reserve_exact(len.min(LIMIT) as usize + 1);
     file.take(LIMIT + 1).read_to_end(bytes)?;
     ensure!(bytes.len() as u64 <= LIMIT, "graph input too large");
     Ok(Some(bytes))

@@ -802,6 +802,10 @@ def run(args):
         options["SKYFORGE_MSVC_INCREMENTAL"] = "force"
     if args.batch_validation is not None:
         options["SKYFORGE_BATCH_VALIDATION"] = str(args.batch_validation)
+    if args.fresh_units:
+        options["SKYFORGE_FRESH_UNITS"] = "1"
+    if args.stream_driver:
+        options["SKYFORGE_STREAM_DRIVER"] = "1"
     options.update(experiment(args))
     if args.phase_profile:
         options["SKYFORGE_PHASE_PROFILE"] = "1"
@@ -1366,6 +1370,10 @@ def main():
     measure.add_argument("--edit-pattern", choices=rotating.PATTERNS,
                          default="single", help="choose the Cargo fixture's function and module changes")
     measure.add_argument("--cpu-profile", action="store_true")
+    measure.add_argument("--fresh-units", action="store_true",
+                         help="defer fresh diagnostic setup in validated sessions")
+    measure.add_argument("--stream-driver", action="store_true",
+                         help="bound compiler hashing memory during graph validation")
     measure.add_argument("--timeline", action="store_true",
                          help="record Job and system counters every 250 ms for diagnosing stalls")
     measure.add_argument("--diagnose", action="store_true", help="separate instrumented rustc study")
