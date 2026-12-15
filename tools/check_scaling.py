@@ -112,6 +112,34 @@ class Scaling(unittest.TestCase):
         with self.assertRaises(ValueError):
             changed(pair, decode(head.replace(base, upstream)))
 
+    def test_identical_digest_and_identical_file_are_different_counts(self):
+        from dependency_hashes import byte_totals, content_inventory
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder).resolve()
+            trees = [base / str(i) for i in range(3)]
+            outputs = [tree / "target/a/release/build/name/identity/out" for tree in trees]
+            for i, out in enumerate(outputs):
+                out.mkdir(parents=True)
+                (out / "libfoo.rmeta").write_bytes(b"abc")
+                (out / "libfoo.rlib").write_bytes(bytes([i]) * 5)
+            (outputs[1] / "libfoo.rmeta").unlink()
+            (outputs[1] / "libfoo.rmeta").hardlink_to(outputs[0] / "libfoo.rmeta")
+            entries = [content_inventory(t, "cargo") for t in trees]
+            with patch.object(Path, "read_bytes", side_effect=AssertionError("expected a streaming hash")):
+                meta = byte_totals(entries, ".rmeta")
+            self.assertEqual(meta, dict(files_per_tree=1, paths=3, identities=2, contents=1,
+                                        same_in_every_tree=1, common_bytes_per_tree=3, logical_bytes=9,
+                                        bytes_by_identity=6, bytes_by_digest=3, already_shared_bytes=3,
+                                        duplicate_bytes=3))
+            libs = byte_totals(entries, ".rlib")
+            self.assertEqual(libs["same_in_every_tree"], 0)
+            self.assertEqual(libs["duplicate_bytes"], 0)
+            with self.assertRaises(ValueError):
+                byte_totals(entries + [{}], ".rmeta")
+            with patch.object(scaling, "sha", side_effect=lambda path: path.write_bytes(b"changed")):
+                with self.assertRaisesRegex(ValueError, "changed during audit"):
+                    byte_totals(entries, ".rlib")
+
     def test_seed_pairs(self):
         import bench_seeds as seeds
         self.assertEqual(list(seeds.design(12, 4)), [

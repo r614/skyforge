@@ -1494,6 +1494,43 @@ python @stock --wrapper-maps --borrow-bitcode --queue-seeds --follow-up > target
 python tools/bench_seeds.py --summarize target/guard256-queue-warm3.jsonl
 ```
 
+#### Accounting for duplicate dependency files
+
+Run this read-only check on an idle, prepared Cargo scaling fixture.
+It streams SHA-256 over the matched dependencies after the timed builds.
+It refuses inconsistent layouts, redirected files and observed changes
+in identity, length or modification time while reading. Cargo files can
+change in place, so a digest match from this report never authorizes
+a link, substitution or cache hit.
+
+```powershell
+python tools/dependency_hashes.py --root target/sf-scale --content cargo --count 10
+python tools/dependency_hashes.py --root target/sf-scale --content session --count 10
+```
+
+[Ordinary Cargo](results/windows/tuning/outputs256-cargo10.json) and
+[Skyforge](results/windows/tuning/outputs256-session10.json) each had
+321 dependency archives and 321 separate metadata files per checkout.
+All 6,420 paths had distinct file identities. In every checkout 242
+archives and 248 metadata files matched their counterparts by length
+and digest. Out of 5.32 GiB per mode, **3.23 GiB** was repeated content
+on distinct files. This counts file lengths. Allocation, filesystem
+deduplication, physical I/O and CPU savings are separate questions.
+Hardlinking writable Cargo outputs could propagate a later write to
+another checkout. The audit leaves every file in place.
+
+The same streaming hash validates the executable after each wave and
+checks the donor before and after use. A [local check](results/windows/tuning/dependency-stream.json)
+on a 106,351,317-byte previous dependency graph compared
+`hashlib.sha256(path.read_bytes()).hexdigest()` with
+`hashlib.file_digest(stream, "sha256").hexdigest()`. After warming the
+file once, three blocks each ran buffer, stream, stream, buffer.
+All digests agreed. Median peak traced Python allocation fell from
+101.43 MiB to 266 KiB and median elapsed time from 80.74 to 65.29 ms.
+The probe calls `gc.collect()` before each hash and uses a fresh
+`tracemalloc.start()` and `tracemalloc.get_traced_memory()` around
+each operation. This affects benchmark overhead outside compilation.
+
 ### Opening the previous graph without a private copy
 
 Rust's pinned Windows file mapping for incremental state reserves private

@@ -1,0 +1,33 @@
+{
+  "project": "cargo",
+  "revision": "3acc79c0c841844675bc53a605922dbfc441e750",
+  "mode": "cargo",
+  "checkouts": 10,
+  "algorithm": "sha256",
+  "rlib": {
+    "files_per_tree": 321,
+    "paths": 3210,
+    "identities": 3210,
+    "contents": 1032,
+    "same_in_every_tree": 242,
+    "common_bytes_per_tree": 219750200,
+    "logical_bytes": 3428938104,
+    "bytes_by_identity": 3428938104,
+    "bytes_by_digest": 1451186304,
+    "already_shared_bytes": 0,
+    "duplicate_bytes": 1977751800
+  },
+  "rmeta": {
+    "files_per_tree": 321,
+    "paths": 3210,
+    "identities": 3210,
+    "contents": 978,
+    "same_in_every_tree": 248,
+    "common_bytes_per_tree": 165505051,
+    "logical_bytes": 2285465550,
+    "bytes_by_identity": 2285465550,
+    "bytes_by_digest": 795920091,
+    "already_shared_bytes": 0,
+    "duplicate_bytes": 1489545459
+  }
+}

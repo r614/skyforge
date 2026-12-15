@@ -31,7 +31,10 @@ GROUP_LAYOUTS = ("record", "keep", *NAMED_LAYOUTS)
 
 
 def sha(path):
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    # Some inputs are 100+ MiB dep graphs. Keep validation outside the wave
+    # and stream from a bounded buffer, even for a single large file.
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def environment(root, host_opt_level=None, codegen_units=None, lto_off=False):
