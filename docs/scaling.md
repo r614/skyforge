@@ -217,6 +217,74 @@ files across all three modes. We also compressed inactive Skyforge
 registry files and temporarily limited the private sccache to 512 MiB
 between warm-ups. Neither changed the edited crate's incremental files.
 
+### Paying less for the first edit
+
+Can a small shared hint help a warm checkout adopt the experimental
+compiler? We recorded the original placement in one checkout as it
+warmed up. The [layout file](tuning.md#sharing-a-layout-across-warm-checkouts)
+was **12,836 bytes**. Two other checkouts could read it. At five and
+ten worktrees, we started *every* checkout with a private incremental
+history produced by ordinary placement and no local layout file.
+
+All 17 receiving compilers validated the same published hint on entry.
+The donor used its own private copy. The opening command still installed
+the three-site check and compiled and linked a new test program in each
+checkout. All 18 Skyforge compilers selected 221 of 256 objects for
+copying. The six subsequent edits used private layouts in all 108
+compilations. Four distinct shared files occupied 51,425 logical bytes
+at the end of the study, in addition to each checkout's own history.
+
+| Worktrees | Mode | First, s | First CPU, s | Median edit, s | Job CPU, s | rustc CPU, s | Peak private, GiB | Entry + six edits, s | CPU with entry, s |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [3](results/windows/tuning/pool256-wide3.jsonl) | Cargo | 15.04 | 199.80 | 15.00 | 199.75 | 194.70 | 3.61 | 105.00 | 1,401.45 |
+| | sccache | 15.45 | 199.86 | 15.04 | 200.38 | 195.34 | 3.62 | 105.53 | 1,400.47 |
+| | Skyforge | 10.07 | 51.56 | 5.56 | 19.84 | 16.44 | 3.24 | 43.38 | 170.56 |
+| [5](results/windows/tuning/pool256-wide5.jsonl) | Cargo | 22.24 | 345.23 | 22.14 | 345.38 | 335.54 | 5.88 | 165.80 | 2,419.53 |
+| | sccache | 22.68 | 348.45 | 22.04 | 345.68 | 335.15 | 5.96 | 155.29 | 2,426.02 |
+| | Skyforge | 13.50 | 111.39 | 6.93 | 43.07 | 36.06 | 5.40 | 55.20 | 370.39 |
+| [10](results/windows/tuning/pool256-wide10.jsonl) | Cargo | 49.39 | 723.36 | 40.27 | 723.66 | 695.41 | 11.52 | 291.28 | 5,072.58 |
+| | sccache | 41.34 | 735.06 | 40.36 | 724.42 | 695.75 | 11.46 | 291.39 | 5,093.38 |
+| | Skyforge | 22.84 | 278.77 | 10.80 | 116.92 | 97.83 | 10.50 | 87.93 | 979.78 |
+
+The four columns beginning with median edit describe the six edited
+waves after opening. Skyforge finished first on entry at each width
+and in all 18 repeat waves. Median repeat speedups were **2.70×, 3.20×
+and 3.73×**. Including the opening command gave **2.42×, 3.00× and
+3.31×**. None of the 108 edited sccache requests was cacheable. All
+324 edits and all 54 final test programs passed.
+
+Compared with the [earlier compiler](#first-use-of-the-compiler), ten-way
+Skyforge opening time fell from 42.71 to 22.84 s and opening CPU from
+727.94 to 278.77 s. The six repeats took 65.09 s and 701.02 CPU seconds,
+up from 64.60 s and 671.42 CPU seconds. The gain was concentrated on
+entry. A first command is one observation per mode and width. The
+separate runs used different driver builds and fresh edit values.
+For example, the ten-way Cargo opening also varied from 41.51 to
+49.39 s. Compare each Skyforge row with its paired controls.
+
+In a [separate diagnostic run](results/windows/tuning/pool256-probe3.jsonl)
+we held links to the previous objects and checked file identities after
+each compilation. All three Skyforge worktrees started with ordinary
+placement and no local layout hint. Each column counts retained native
+objects out of 256 in one worktree. The two controls produced identical
+counts. Adding and then removing the module gave the same counts on
+both edits.
+
+| Phase | Mode | Edit distance | Duration parsing | URL normalization |
+| --- | --- | ---: | ---: | ---: |
+| Entry | Cargo or sccache | 42 | 42 | 42 |
+| Entry | Skyforge | 221 | 221 | 221 |
+| Add or remove | Cargo or sccache | 41 | 42 | 57 |
+| Add or remove | Skyforge | 252 | 250 | 252 |
+
+The nine Skyforge identity counts matched LLVM's copy decisions.
+For example, the edit distance change kept 255 group names and 254
+ThinLTO keys, but only **252** object files. Use the three warm
+checkouts after the pool study. Run `tools/scaling.py prime` with
+`--count 3 --batch 1` and then `tools/scaling.py run` with
+`--count 3 --rounds 2 --first-edit 7315 --edit-pattern module --cgu-groups pool --diagnose --cpu-profile`.
+Pass the same `--root` to both. Diagnostic timings are separate.
+
 ### One module change in ten worktrees
 
 In the [mixed comparison](results/windows/tuning/mixed256-wide10.jsonl),
@@ -430,6 +498,7 @@ if ($LASTEXITCODE) { throw 'Experimental compiler build failed' }
 python tools/check_experiment.py
 if ($LASTEXITCODE) { throw 'Compiler checks failed' }
 python tools/bench_warm.py cargo --root target/sf-mod --worktrees-root C:\sf-mod --study module --batch 1 --timeline --first-edit 7200
+python tools/bench_warm.py cargo --root target/sf-pool --worktrees-root C:\sf-pool --study pool --batch 1 --timeline --first-edit 7290
 python tools/bench_warm.py cargo --root target/sf-mix --worktrees-root C:\sf-mix --study mixed --widths 10 --batch 1 --timeline --first-edit 7230
 python tools/bench_warm.py cargo --root target/sf-fn --worktrees-root C:\sf-fn --study function64 --batch 1 --timeline --first-edit 7103
 python tools/bench_warm.py cargo --root target/sf-fed --worktrees-root C:\sf-fed --study feedback64 --widths 3 --batch 1 --timeline --first-edit 7180
@@ -611,9 +680,14 @@ The [module experiments](tuning.md#adding-or-removing-a-rust-module) use
 ordinary merger or `keep` to preserve a grouping with the same inputs.
 `adapt` adds support for a small number of new or removed modules.
 `caller` tries to put a new module beside its only caller. `focus` can
-isolate one changed module when the input set stays the same. All
-five settings need the experimental compiler. `plans_reused` counts
-accepted placements. Use `--diagnose` separately for object reuse.
+isolate one changed module when the input set stays the same.
+`feedback` waits for a repeated change and a high measured LLVM
+optimization count before separating a module. `pool` also permits
+the first layout to come from a compatible peer. All these settings
+need the experimental compiler. `plans_reused` counts accepted placements.
+`layout_shared` counts those taken from the shared directory and
+`layout_published` counts successful publications. Use `--diagnose`
+separately for object reuse.
 
 For the [parallel lowering experiment](tuning.md#asking-rustc-to-lower-items-in-parallel),
 use `--prefetch-hir --frontend-jobs 4` on the session run. Compare with
