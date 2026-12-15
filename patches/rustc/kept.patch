@@ -17,21 +17,30 @@ diff --git a/driver/src/main.rs b/driver/src/main.rs
      limit_backend: bool,
      views: Option<Arc<views::Policy>>,
      inputs: Option<Arc<inputs::Stats>>,
-@@ -398,7 +400,12 @@
+@@ -399,16 +401,20 @@
          let (work, _slot) = gate::split(work);
          let mut names = rustc_interface::stage::DigestInputs::default();
++        let mut kept = rustc_interface::stage::kept::Inputs::default();
          let mut result = if batch::handles(&*work) {
 -            batch::join(work, sess, incr, outputs, info, &mut names)
-+            let mut kept = rustc_interface::stage::kept::Inputs::default();
-+            let result = batch::join(work, sess, incr, outputs, info, &mut names, &mut kept);
-+            if !kept.modules.is_empty() {
-+                assert!(self.kept.set(kept).is_ok());
-+            }
-+            result
++            batch::join(work, sess, incr, outputs, info, &mut names, &mut kept)
          } else {
              self.inner.join_codegen(work, sess, incr, outputs, info)
          };
-@@ -441,18 +448,22 @@
+         views::report(&self.views);
+         rustc_interface::phases::mark("joined");
+         if self.incremental_link {
+             rustc_interface::stage::anchor(
+-                sess, incr, outputs, info, &mut result.0, &result.1, names, link::move_if_vacant,
++                sess, incr, outputs, info, &mut result.0, &result.1, names, &mut kept, link::move_if_vacant,
+             );
++            if kept.active() {
++                assert!(self.kept.set(kept).is_ok());
++            }
+         }
+         rustc_interface::phases::mark("anchored");
+         if self.trace {
+@@ -441,18 +447,22 @@
          if sess.opts.test && env::var_os("SKYFORGE_TEST_RUNTIME").as_deref() == Some("1".as_ref()) {
              link::runtime::attach(&mut info);
          }

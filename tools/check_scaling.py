@@ -240,6 +240,13 @@ class Scaling(unittest.TestCase):
         args.borrow_bitcode = False
         args.object_batch = "retain"
         self.assertEqual(scaling.experiment(args)["SKYFORGE_BATCH_CGU"], "retain")
+        args.object_batch = "slots"
+        args.stage_objects = "digest"
+        with self.assertRaises(ValueError):
+            scaling.experiment(args)
+        args.stage_objects = "journal"
+        self.assertEqual(scaling.experiment(args)["SKYFORGE_BATCH_CGU"], "slots")
+        args.object_batch = "retain"
         args.stage_objects = "tag"
         args.graph_writes = None
         with self.assertRaises(ValueError):
@@ -281,6 +288,14 @@ class Scaling(unittest.TestCase):
         names = prefix + "compared=256 matching=254 renamed=1"
         private = prefix + "refreshed=1"
         self.assertEqual(scaling.input_history(names + "\n" + private), dict(sample, refreshed=1))
+        duplicate = prefix + "refreshed_matches=1"
+        self.assertEqual(scaling.input_history("\n".join((names, private, duplicate))),
+                         dict(sample, refreshed=1, refreshed_matches=1))
+        scaling.check_history([dict(sample, refreshed=2, refreshed_matches=1)], 1)
+        for invalid in (dict(sample, refreshed_matches=1), dict(sample, refreshed=1, refreshed_matches=2),
+                        dict(sample, matching=0, refreshed=1, refreshed_matches=1)):
+            with self.assertRaises(ValueError):
+                scaling.check_history([invalid], 1)
         self.assertIsNone(scaling.input_history(""))
         for half in (names, private):
             with self.assertRaises(ValueError):
@@ -457,6 +472,12 @@ class Scaling(unittest.TestCase):
         self.assertEqual(decision(""), (0, 0))
         self.assertEqual(decision("2 modules have changed"), (1, 0))
         self.assertEqual(decision("2 modules have changed\nPerforming full link"), (0, 1))
+        log = ("skyforge: msvc stable_objects=256\nwarning: LINK : Removed file: old.o\n"
+               "LINK : New file: new.o\nLINK : object file added; performing full link")
+        counts = scaling.diagnostics(log, None, None, None, compiler_trace=False)["counters"]
+        self.assertEqual([counts[k] for k in ("link_added_files", "link_removed_files",
+                                              "link_added_fallback", "full_link", "link_update")],
+                         [1, 1, 1, 1, 0])
 
     def test_wave_counters(self):
         metrics = scaling.wave_metrics(dict(

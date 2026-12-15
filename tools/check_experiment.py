@@ -513,7 +513,7 @@ fn main() {
 
 
 @contextmanager
-def hold_receipt(root, env):
+def hold_receipt(root, env, *, slots=False):
     """Run the same lifetime owner as the experimental session launcher."""
     shutil.copyfile(PATCHES / "receipt.rs", root / "receipt.rs")
     (root / "owner.rs").write_text("""
@@ -522,6 +522,11 @@ mod receipt;
 use std::io::{BufRead, Seek, Write};
 fn main() {
     let (mut f, token) = receipt::create().unwrap();
+    let _slots = if std::env::args().nth(1).as_deref() == Some("slots") {
+        let (owner, id) = receipt::create_slots(&token).unwrap();
+        println!("{}", id);
+        Some(owner)
+    } else { None };
     println!("{}", token);
     println!("{}", std::env::temp_dir().join(format!("skyforge-link-{}.tmp", &token[..32])).display());
     for command in std::io::stdin().lock().lines() {
@@ -541,13 +546,19 @@ fn main() {
 """, encoding="utf-8")
     subprocess.run(["rustc", "--crate-name", "owner", "owner.rs", "--edition=2024"],
                    cwd=root, env=dict(env, RUSTC_BOOTSTRAP="owner"), check=True)
-    with subprocess.Popen([root / "owner.exe"], cwd=root, env=env, text=True,
+    with subprocess.Popen([root / "owner.exe", "slots" if slots else "plain"], cwd=root, env=env, text=True,
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+        slot_id = proc.stdout.readline().strip() if slots else None
         token = proc.stdout.readline().strip()
         path = Path(proc.stdout.readline().strip())
         if len(token) != 56 or not path.is_file():
             raise RuntimeError("could not open session receipt")
         env["SKYFORGE_LINK_RECEIPT"] = token
+        if slots:
+            env["SKYFORGE_LINK_SLOTS"] = slot_id
+            pool = path.with_name("skyforge-objects-" + token[:32])
+            if not pool.is_dir() or len(slot_id) != 24:
+                raise RuntimeError("missing slot directory")
 
         def command(text):
             proc.stdin.write(text + "\n")
@@ -557,9 +568,11 @@ fn main() {
         try:
             yield command
         finally:
+            if slots:
+                env.pop("SKYFORGE_LINK_SLOTS")
             env.pop("SKYFORGE_LINK_RECEIPT")
             proc.stdin.close()
-            if proc.wait(timeout=10) or path.exists():
+            if proc.wait(timeout=10) or path.exists() or (slots and pool.exists()):
                 raise RuntimeError("session receipt survived shutdown")
 
 
@@ -587,7 +600,7 @@ def object_test(root, *, bitcode=False):
         src.write_text(code, encoding="utf-8")
         compiler = "rustc" if mode == "stock" else driver
         child = dict(env, SKYFORGE_BATCH_CGU=mode)
-        if mode == "retain":
+        if mode in ("retain", "slots"):
             child["SKYFORGE_RELEASE_GRAPH"] = "early"
             if bitcode:
                 child.update(SKYFORGE_BORROW_BITCODE="1", SKYFORGE_VERIFY_BITCODE="1")
@@ -602,10 +615,10 @@ def object_test(root, *, bitcode=False):
         cmd = [compiler, src, "--test", "--edition=2021", opt, "-C", f"incremental={inc}",
                "-C", f"extra-filename={extra}", "--out-dir", output]
         result = subprocess.run(cmd, cwd=root, env=child, capture_output=True, text=True)
-        if (mode == "retain") != (measurement(result.stderr, "early_graph") == {"early_graph": 1}):
+        if (mode in ("retain", "slots")) != (measurement(result.stderr, "early_graph") == {"early_graph": 1}):
             raise RuntimeError(f"unexpected graph lifetime at edit {number}: {result.stderr[-1000:]}")
         borrowed = measurement(result.stderr, "borrowed_bitcode")
-        if mode == "retain" and bitcode:
+        if mode in ("retain", "slots") and bitcode:
             count = borrowed["borrowed_bitcode"] if borrowed else -1
             if (step and count < 32) or (not step and count != 0):
                 raise RuntimeError(f"unexpected pre-LTO input count at edit {number}: {borrowed}")
@@ -940,6 +953,41 @@ def object_test(root, *, bitcode=False):
             raise RuntimeError("abandoned a long journal path after reversion")
         compile(48, "overlap", reserve="tag", step=0)
     print("Verified link history, reversion, failed links, busy sessions, restored EXE/ILK and immutable inputs")
+    with hold_receipt(root, env, slots=True) as receipt:
+        def slotted(n, step, history, **opts):
+            batch, staged = compile(n, "slots", reserve="journal", step=step, history=history, **opts)
+            if not staged or not batch or batch.get("retained_objects", 0) < 32:
+                raise RuntimeError(f"did not retain session links: {batch}")
+            return batch
+
+        initial = slotted(51, 0, "new")
+        if initial["new_aliases"] != initial["retained_objects"]:
+            raise RuntimeError("the new session inherited someone else's slots")
+        for path in images:
+            shutil.copy2(path, root / ("saved" + path.suffix))
+        again = slotted(52, 1, "repeat")
+        if again["new_aliases"] >= again["retained_objects"]:
+            raise RuntimeError("did not preserve any names across edits")
+        slotted(51, 2, "replay")
+        slotted(52, 0, "repeat")
+        for path in images:
+            shutil.copy2(root / ("saved" + path.suffix), path)
+        prior = snapshot()
+        slotted(52, 1, "replay")
+        if snapshot() != prior:
+            raise RuntimeError("restoring an old image changed a compiler input")
+        compile(53, "slots", reserve="journal", step=2, missing_lib=True)
+        if receipt("size") != 40:
+            raise RuntimeError("failed link left the slot namespace valid")
+        slotted(54, 0, "new")
+        slot_id = env["SKYFORGE_LINK_SLOTS"]
+        env["SKYFORGE_LINK_SLOTS"] = "0" * 24
+        batch, _ = compile(55, "slots", reserve="journal", step=1, history="repeat")
+        if not batch or batch.get("retained_objects") != 0:
+            raise RuntimeError("used a directory with an unverified ID")
+        env["SKYFORGE_LINK_SLOTS"] = slot_id
+        slotted(56, 2, "repeat")
+    print("Verified session slot identity, reuse, reversion, restored EXE/ILK, failed links and cleanup")
     if list(root.glob("*.--*")) or marker.exists():
         raise RuntimeError("a digest input or reservation survived linking")
     print("Verified incremental checkpoint reversion, competing reservations and stock interchange")
@@ -1273,7 +1321,7 @@ def group_test(root):
     def compile(value, *, second=1, heavy=False, renamed=False, mode="keep", reused=False, fail=False,
                 helper=None, extra=0, delta=(0, 0, 0), drop_first=False, direct=0, colocated=0,
                 shared=0, published=0, bad_link=False, anchors=None, stage="group", missing_lib=False,
-                step=None, retain=False):
+                step=None, retain=None):
         names = [f"m{i}" for i in range(count + extra)]
         if drop_first:
             names.pop(0)
@@ -1314,7 +1362,7 @@ def group_test(root):
         units = 32 if stage == "journal" else 8
         if step is not None:
             env.update(SKYFORGE_GRAPH_WRITES="checkpoint",
-                       SKYFORGE_BATCH_CGU="retain" if retain else "overlap")
+                       SKYFORGE_BATCH_CGU=retain or "overlap")
         cmd = ["rustc" if mode == "stock" else driver, src, "--test", "--edition=2021", "-O",
                "-C", f"codegen-units={units}", "-C", f"incremental={inc}", "--out-dir", root]
         suffix = ""
@@ -1348,7 +1396,8 @@ def group_test(root):
                 batch = object_counters(result.stderr)
                 if not batch or batch.get("retained_objects", 0) < 8:
                     raise RuntimeError(f"missing retained journal inputs at {value}: {batch}")
-                kept = batch["retained_objects"]
+                if retain == "retain":
+                    kept = batch["retained_objects"]
             if (not history or history["compared"] + kept < units
                     or measurement(result.stderr, "checkpoint_step") != dict(checkpoint_step=step)):
                 raise RuntimeError(f"missing group history at {value}: {result.stderr[-1200:]}")
@@ -1630,7 +1679,7 @@ def group_test(root):
     # Start a fresh namespace with a warm checkpoint, then change a
     # codegen unit whose original object may still be held by the pool.
     with hold_receipt(root, base):
-        keep = dict(journal, retain=True, reused=True)
+        keep = dict(journal, retain="retain", reused=True)
         baseline, _ = compile(91, **keep, anchors=0, step=0, delta=(0, 1, 0))
         change = dict(extra=1, anchors=1, delta=(1, 0, 0))
         added, _ = compile(92, **keep, **change, step=1)
@@ -1640,6 +1689,16 @@ def group_test(root):
         compile(93, **keep, **change, step=0)
         compile(94, **keep, anchors=0, step=1, delta=(0, 1, 0))
         compile(93, **keep, anchors=1, step=2, extra=1)
+    with hold_receipt(root, base, slots=True):
+        keep = dict(journal, retain="slots", reused=True)
+        start, _ = compile(95, **keep, anchors=0, step=0, delta=(0, 1, 0))
+        added, _ = compile(96, **keep, **change, step=1)
+        restored, _ = compile(95, **keep, anchors=0, step=2)
+        if start != added or start != restored:
+            raise RuntimeError("link slots changed a deferred work product")
+        compile(97, **keep, **change, step=0)
+        compile(98, **keep, anchors=0, step=1, delta=(0, 1, 0))
+        compile(97, **keep, anchors=1, step=2, extra=1)
     if list(root.glob("*.--j*.rcgu.o")) or (root / ".sf-temporaries").exists():
         raise RuntimeError("journal reservation survived retained linking")
     print("Verified journal names and retained objects across edits and reversions")

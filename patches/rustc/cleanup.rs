@@ -37,6 +37,13 @@ pub struct Pending {
 }
 
 impl Pending {
+    pub(super) fn retire(path: &Path, previous: File) -> bool {
+        let mut old = Self::default();
+        old.paths.push((path.to_owned(), previous));
+        old.remove();
+        old.missed == 0
+    }
+
     pub(super) fn clean_after_link(&mut self) {
         self.after_link = true;
     }

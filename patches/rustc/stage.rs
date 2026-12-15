@@ -122,6 +122,8 @@ pub fn reserve(config: &Config) {
 /// An absent plan requires hashing every input at the end of codegen.
 #[derive(Default)]
 pub struct DigestInputs {
+    /// Prehashed objects awaiting the validated journal layout.
+    pub slots: BTreeMap<String, kept::Source>,
     /// Input names pinned and verified through the end of LINK.
     pub retained: usize,
     /// Modules that LLVM actually optimized this invocation.
@@ -225,6 +227,7 @@ fn digest_inputs(
     info: &CrateInfo,
     modules: &mut CompiledModules,
     mut names: DigestInputs,
+    kept: &mut kept::Inputs,
     aliases: Option<BTreeMap<String, String>>,
     move_if_vacant: fn(&Path, &Path) -> bool,
 ) -> io::Result<()> {
@@ -238,15 +241,19 @@ fn digest_inputs(
         OutFileName::Real(path) => path.metadata().and_then(|m| m.modified()).ok(),
         _ => None,
     };
-    // A retained input has its own immutable name. It never went
-    // through the journal's comparison or rename path.
+    // Only the persistent pool bypasses the journal. Session slots
+    // must record every use, even for fully retained objects.
     let mut digested = if journal.is_some() { 0 } else { names.retained };
     let mut generated = 0;
     let stage = current().expect("missing digest reservation");
     let mut compared = 0;
     let mut refreshed = 0;
+    let mut refreshed_matches = 0;
     let mut planned = 0;
     let mut anchored = 0;
+    let mut created = 0;
+    let mut checked = 0;
+    let mut used = BTreeSet::new();
     if journal.is_some() && !names.copied.is_empty() {
         return Err(io::Error::other("cannot journal pre-named inputs"));
     }
@@ -259,6 +266,46 @@ fn digest_inputs(
             ("o", &mut module.object),
             ("asm.o", &mut module.global_asm_object),
         ] {
+            let alias = aliases
+                .as_ref()
+                .and_then(|m| m.get(&module.name))
+                .filter(|n| **n != module.name);
+            // Consult the definitive layout after the backend has
+            // provided the complete WorkProductMap. Even hits must
+            // enter the journal under the name LINK will actually see.
+            if ext == "o"
+                && let Some(source) = names.slots.remove(&module.name)
+            {
+                assert!(input.is_none() && kept.slots());
+                let entry = journal.as_mut().expect("session inputs require a journal");
+                let visible = outputs.temp_path_ext_for_cgu(ext, alias.unwrap_or(&module.name));
+                if entry.reusable(&visible, &source.hash)
+                    && let Some((pin, time)) =
+                        kept.pool
+                            .as_ref()
+                            .unwrap()
+                            .cached(&source, &module.name, &visible)
+                    && entry.stable(&visible, &source.hash, Some(time), false)
+                {
+                    let key = journal::key(&visible).unwrap();
+                    if !used.insert(key) {
+                        return Err(io::Error::other("duplicate linker slot"));
+                    }
+                    compared += 1;
+                    planned += usize::from(alias.is_some());
+                    anchored += usize::from(alias.is_some());
+                    created += usize::from(pin.new);
+                    checked += usize::from(pin.compared);
+                    assert!(kept.modules.insert(module.name.clone(), pin).is_none());
+                    continue;
+                }
+                // A changed or unavailable input gets its own fresh
+                // timestamp, even when restoring an old checkpoint.
+                let path = outputs.temp_path_ext_for_cgu(ext, &module.name);
+                source.refresh(&path)?;
+                names.refreshed.insert(module.name.clone());
+                *input = Some(path);
+            }
             let Some(path) = input else { continue };
             if ext == "o"
                 && let Some(ready) = names.copied.remove(&module.name)
@@ -283,11 +330,7 @@ fn digest_inputs(
                 // A new helper can rename its entire codegen unit. Bind
                 // the receipt to the path LINK will actually see, using
                 // the private layout only to propose a name.
-                let alias = aliases
-                    .as_ref()
-                    .and_then(|m| m.get(&module.name))
-                    .filter(|name| **name != module.name)
-                    .map(|name| outputs.temp_path_ext_for_cgu(ext, name));
+                let alias = alias.map(|name| outputs.temp_path_ext_for_cgu(ext, name));
                 planned += usize::from(ext == "o" && alias.is_some());
                 let (input, hash) = native_hash(path, &module.name, ext)?;
                 let copied = ext == "o" && names.refreshed.contains(&module.name);
@@ -295,6 +338,7 @@ fn digest_inputs(
                 let new = (generated_here || copied)
                     && prior.zip(modified).is_some_and(|(exe, obj)| obj > exe);
                 compared += 1;
+                let previous_matches = entry.matched;
                 if entry.stable(alias.as_deref().unwrap_or(path), &hash, modified, new) {
                     drop(input);
                     if let Some(target) = alias {
@@ -306,6 +350,14 @@ fn digest_inputs(
                     }
                     generated += usize::from(generated_here);
                     refreshed += usize::from(copied);
+                    refreshed_matches += usize::from(copied && entry.matched != previous_matches);
+                    if ext == "o" && kept.slots() {
+                        let key = journal::key(path).unwrap();
+                        if !used.insert(key) {
+                            return Err(io::Error::other("duplicate linker slot"));
+                        }
+                        kept.project.insert(path.clone());
+                    }
                     continue;
                 }
                 format!("-h{}", hash.to_hex())
@@ -347,10 +399,16 @@ fn digest_inputs(
             digested += 1;
         }
     }
-    if !names.copied.is_empty() {
+    if !names.copied.is_empty() || !names.slots.is_empty() {
         return Err(io::Error::other("unused digest staging record"));
     }
     if env::var_os("SKYFORGE_TRACE").is_some() || env::var_os("SKYFORGE_SESSION_TRACE").is_some() {
+        if kept.slots() {
+            eprintln!(
+                "skyforge: measurements retained_objects={} new_aliases={created} equal_aliases={checked}",
+                kept.modules.len()
+            );
+        }
         eprintln!("skyforge: measurements digested={digested} generated={generated}");
         if let Some(entry) = &journal {
             eprintln!(
@@ -358,6 +416,9 @@ fn digest_inputs(
                 entry.matched
             );
             eprintln!("skyforge: measurements refreshed={refreshed}");
+            if refreshed_matches > 0 {
+                eprintln!("skyforge: measurements refreshed_matches={refreshed_matches}");
+            }
             if aliases.is_some() {
                 eprintln!("skyforge: measurements anchors={anchored} planned={planned}");
             }
@@ -447,6 +508,7 @@ pub fn anchor(
     modules: &mut CompiledModules,
     products: &WorkProductMap,
     names: DigestInputs,
+    kept: &mut kept::Inputs,
     move_if_vacant: fn(&Path, &Path) -> bool,
 ) {
     if rustc_incremental::graph::digest_reserved() {
@@ -456,9 +518,16 @@ pub fn anchor(
             } else {
                 None
             };
-        if let Err(error) =
-            digest_inputs(sess, outputs, info, modules, names, aliases, move_if_vacant)
-        {
+        if let Err(error) = digest_inputs(
+            sess,
+            outputs,
+            info,
+            modules,
+            names,
+            kept,
+            aliases,
+            move_if_vacant,
+        ) {
             let _cleanup = pending(modules);
             sess.dcx()
                 .fatal(format!("could not name LINK inputs: {error}"));

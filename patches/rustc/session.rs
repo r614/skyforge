@@ -15,9 +15,18 @@ fn main() -> std::process::ExitCode {
     }
     let _owner = if env::var("SKYFORGE_OBJECT_STAGE").as_deref() == Ok("journal") {
         env::remove_var(receipt::TOKEN);
+        env::remove_var(receipt::SLOTS);
         receipt::create().ok().map(|(file, id)| {
+            let slots = if env::var("SKYFORGE_BATCH_CGU").as_deref() == Ok("slots") {
+                receipt::create_slots(&id).map(|(owner, slot_id)| {
+                    env::set_var(receipt::SLOTS, slot_id);
+                    owner
+                })
+            } else {
+                None
+            };
             env::set_var(receipt::TOKEN, id);
-            file
+            (file, slots)
         })
     } else {
         None

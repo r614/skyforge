@@ -11,6 +11,7 @@ use std::{
 };
 
 pub const TOKEN: &str = "SKYFORGE_LINK_RECEIPT";
+pub const SLOTS: &str = "SKYFORGE_LINK_SLOTS";
 const MAGIC: &[u8; 8] = b"SFLINK02";
 const TEMPORARY: u32 = 0x100;
 pub const HEADER: usize = MAGIC.len() + 32;
@@ -23,6 +24,90 @@ pub fn nonce() -> u64 {
 
 fn path(key: &str) -> std::path::PathBuf {
     env::temp_dir().join(format!("skyforge-link-{key}.tmp"))
+}
+
+// A private sibling of the receipt. The launcher keeps the directory
+// from being renamed, and the compiler reopens and verifies the ID. No
+// path from the receipt, project or previous compiler is interpreted.
+#[allow(dead_code)]
+pub struct Owner {
+    dir: std::path::PathBuf,
+    file: Option<File>,
+}
+
+fn directory(token: &str) -> Option<std::path::PathBuf> {
+    (token.len() == 56 && token.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| env::temp_dir().join(format!("skyforge-objects-{}", &token[..32])))
+}
+
+fn guard(dir: &std::path::Path) -> Option<(File, String)> {
+    const SHARE_READ_WRITE: u32 = 1 | 2;
+    const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    let file = File::options()
+        .read(true)
+        .share_mode(SHARE_READ_WRITE)
+        .custom_flags(BACKUP_SEMANTICS | OPEN_REPARSE_POINT)
+        .open(dir)
+        .ok()?;
+    let m = file.metadata().ok()?;
+    if !m.is_dir() || m.file_attributes() & 0x400 != 0 {
+        return None;
+    }
+    Some((
+        file,
+        format!("{:08x}{:016x}", m.volume_serial_number()?, m.file_index()?),
+    ))
+}
+
+#[allow(dead_code)]
+pub fn create_slots(token: &str) -> Option<(Owner, String)> {
+    let dir = directory(token)?;
+    std::fs::create_dir(&dir).ok()?;
+    let Some((file, id)) = guard(&dir) else {
+        let _ = std::fs::remove_dir(dir);
+        return None;
+    };
+    Some((
+        Owner {
+            dir,
+            file: Some(file),
+        },
+        id,
+    ))
+}
+
+#[allow(dead_code)]
+pub fn slots() -> Option<(std::path::PathBuf, File)> {
+    let dir = directory(&env::var(TOKEN).ok()?)?;
+    let (file, id) = guard(&dir)?;
+    (env::var(SLOTS).ok()? == id).then_some((dir, file))
+}
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        // Do not recurse, change file attributes or touch unexpected
+        // entries. The files can have other names in rustc's cache.
+        if let Ok(items) = std::fs::read_dir(&self.dir) {
+            for item in items.flatten() {
+                let leaf = item.file_name();
+                if leaf
+                    .to_str()
+                    .and_then(|s| s.strip_prefix("-h"))
+                    .and_then(|s| s.strip_suffix(".o"))
+                    .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                    && item
+                        .metadata()
+                        .is_ok_and(|m| m.is_file() && m.file_attributes() & 0x400 == 0)
+                {
+                    let _ = std::fs::remove_file(item.path());
+                }
+            }
+        }
+        // Close our no-delete guard before removing the empty directory.
+        drop(self.file.take());
+        let _ = std::fs::remove_dir(&self.dir);
+    }
 }
 
 fn identity(file: &File) -> Option<String> {

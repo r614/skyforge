@@ -4,7 +4,7 @@
 //! Neither the receipt nor the launcher grants any compiler cache hits.
 use super::blake3;
 #[path = "receipt.rs"]
-mod receipt;
+pub(super) mod receipt;
 use std::{
     collections::{BTreeMap, btree_map::Entry},
     fs::File,
@@ -44,7 +44,7 @@ fn target(dir: &Path, id: &str) -> Option<Hash> {
 // Match Windows case folding only for known ASCII spellings. Other
 // inputs use content names. The key includes the complete temporary
 // filename, so static objects and their assembly have separate entries.
-fn key(path: &Path) -> Option<Hash> {
+pub(super) fn key(path: &Path) -> Option<Hash> {
     let mut bytes = path.file_name()?.as_encoded_bytes().to_vec();
     if !bytes.is_ascii() {
         return None;
@@ -133,6 +133,16 @@ impl Journal {
     /// inputs that once changed at that name need a new private copy.
     pub fn previous(&self, path: &Path) -> Option<bool> {
         self.inputs.get(&key(path)?).map(Option::is_none)
+    }
+
+    // A previous unmodified name may have held a different digest.
+    // Never restore a cached timestamp once the contents have changed.
+    pub fn reusable(&self, path: &Path, digest: &blake3::Hash) -> bool {
+        let Some(key) = key(path) else { return false };
+        match self.inputs.get(&key) {
+            Some(previous) => previous.as_ref() == Some(digest.as_bytes()),
+            None => self.inputs.len() < LIMIT,
+        }
     }
 
     // A changed path must be newer than both the previous output

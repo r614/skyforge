@@ -1,6 +1,6 @@
 //! Borrow a bounded set of unchanged LINK inputs. Never pass a persistent
 //! name as a CompiledModule output. rustc unlinks those after linking.
-use super::{Pending, cleanup};
+use super::{Pending, blake3, cleanup, journal};
 use rustc_codegen_ssa::{CompiledModules, CrateInfo, NativeLib};
 use rustc_middle::middle::dependency_format::Linkage;
 use rustc_session::Session;
@@ -9,7 +9,7 @@ use rustc_structures::{CrateType, NativeLibKind};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
-    io,
+    io::{self, Seek},
     os::windows::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
@@ -24,41 +24,88 @@ const REPARSE_POINT: u32 = 0x400;
 const MAX_LINKS: u32 = 512;
 const MAX_BYTES: u64 = 64 << 20;
 
-/// Each link is charged by full length even if the incremental directory
-/// owns the same bytes. A full pool stays usable and new inputs fall back
-/// to ordinary temporary links. Only Cargo's target cleanup removes it.
+/// Reference a compiler-selected object while waiting for the final
+/// partition. Its actual LINK name can depend on all the work products.
+pub struct Source {
+    path: PathBuf,
+    file: File,
+    pub(super) hash: blake3::Hash,
+}
+
+impl Source {
+    pub fn read(path: &Path, name: &str) -> io::Result<Self> {
+        let (file, hash) = super::native_hash(path, name, "o")?;
+        Ok(Self {
+            path: path.to_owned(),
+            file,
+            hash,
+        })
+    }
+
+    pub(super) fn refresh(mut self, target: &Path) -> io::Result<()> {
+        self.file.rewind()?;
+        let mut fresh = File::create_new(target)?;
+        let len = self.file.metadata()?.len();
+        if io::copy(&mut self.file, &mut fresh)? != len {
+            return Err(io::Error::other("incomplete private linker input"));
+        }
+        Ok(())
+    }
+}
+
+/// Charge every name at full length, even if the incremental directory
+/// owns the same bytes. The persistent content pool and session-owned
+/// journal slots never occupy the same directory.
 pub struct Pool {
     dir: PathBuf,
     _guard: File,
     existing: BTreeSet<String>,
+    slots: bool,
     // One CAS reserves both a slot and its byte budget.
     remaining: AtomicU64,
 }
 
 impl Pool {
-    pub fn open(local_ntfs: fn(&File) -> bool) -> Option<Self> {
-        let dir = super::current()?.join(".sf-objects-v1");
+    pub fn open(local_ntfs: fn(&File) -> bool, slots: bool) -> Option<Self> {
+        let out = super::current()?;
+        let (dir, guard) = if slots {
+            let (dir, guard) = journal::receipt::slots()?;
+            let target = File::options()
+                .read(true)
+                .custom_flags(BACKUP_SEMANTICS | OPEN_REPARSE_POINT)
+                .open(&out)
+                .ok()?;
+            if guard.metadata().ok()?.volume_serial_number()?
+                != target.metadata().ok()?.volume_serial_number()?
+            {
+                return None;
+            }
+            (dir, guard)
+        } else {
+            let dir = out.join(".sf-objects-v1");
+            match fs::create_dir(&dir) {
+                Ok(()) => (),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+                Err(_) => return None,
+            }
+            let guard = File::options()
+                .read(true)
+                .share_mode(READ | WRITE)
+                .custom_flags(BACKUP_SEMANTICS | OPEN_REPARSE_POINT)
+                .open(&dir)
+                .ok()?;
+            (dir, guard)
+        };
         if !dir.is_absolute() || dir.to_str().is_none() {
             return None;
         }
-        match fs::create_dir(&dir) {
-            Ok(()) => (),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
-            Err(_) => return None,
-        }
-        let guard = File::options()
-            .read(true)
-            .share_mode(READ | WRITE)
-            .custom_flags(BACKUP_SEMANTICS | OPEN_REPARSE_POINT)
-            .open(&dir)
-            .ok()?;
         let meta = guard.metadata().ok()?;
         if !meta.is_dir() || meta.file_attributes() & REPARSE_POINT != 0 || !local_ntfs(&guard) {
             return None;
         }
         let mut existing = BTreeSet::new();
         let mut bytes = MAX_BYTES;
-        let mut slots = MAX_LINKS;
+        let mut available = MAX_LINKS;
         for item in fs::read_dir(&dir).ok()? {
             let item = item.ok()?;
             let meta = item.metadata().ok()?;
@@ -72,30 +119,47 @@ impl Pool {
                 return None;
             }
             bytes = bytes.checked_sub(meta.len())?;
-            slots = slots.checked_sub(1)?;
+            available = available.checked_sub(1)?;
             existing.insert(name);
         }
         Some(Self {
             dir,
             _guard: guard,
             existing,
-            remaining: AtomicU64::new((u64::from(slots) << 32) | bytes),
+            slots,
+            remaining: AtomicU64::new((u64::from(available) << 32) | bytes),
         })
     }
 
     /// Caller holds the original against writes and renames from before
     /// hashing until after this operation. Names alone never establish a hit.
     pub fn pin(&self, original: &File, source: &Path, cgu: &str, digest: &str) -> Option<Input> {
-        let leaf = format!("{digest}.o");
+        assert!(!self.slots);
+        self.link(original, source, cgu, digest, format!("{digest}.o"))
+    }
+
+    fn reserve(&self, size: u64) -> Option<()> {
+        self.remaining
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n >> 32 != 0 && (n & 0xffff_ffff) >= size).then(|| n - (1 << 32) - size)
+            })
+            .ok()
+            .map(|_| ())
+    }
+
+    fn link(
+        &self,
+        original: &File,
+        source: &Path,
+        cgu: &str,
+        digest: &str,
+        leaf: String,
+    ) -> Option<Input> {
         let path = self.dir.join(&leaf);
         let new = !self.existing.contains(&leaf);
         if new {
             let size = original.metadata().ok()?.len();
-            self.remaining
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                    (n >> 32 != 0 && (n & 0xffff_ffff) >= size).then(|| n - (1 << 32) - size)
-                })
-                .ok()?;
+            self.reserve(size)?;
             // Never open an existing destination for writing or unlink it.
             fs::hard_link(source, &path).ok()?;
         }
@@ -124,6 +188,65 @@ impl Pool {
             new,
             compared,
         })
+    }
+
+    // Hash the normalized final filename, including the journal nonce.
+    // Two link sessions cannot authorize one another's slot names.
+    fn leaf(path: &Path) -> Option<String> {
+        let key = blake3::Hash::from_bytes(journal::key(path)?);
+        Some(format!("-h{}.o", key.to_hex()))
+    }
+
+    pub(super) fn cached(
+        &self,
+        source: &Source,
+        name: &str,
+        logical: &Path,
+    ) -> Option<(Input, std::time::SystemTime)> {
+        assert!(self.slots);
+        let digest = format!("-h{}", source.hash.to_hex());
+        let pin = self.link(
+            &source.file,
+            &source.path,
+            name,
+            &digest,
+            Self::leaf(logical)?,
+        )?;
+        let time = pin.file.metadata().ok()?.modified().ok()?;
+        Some((pin, time))
+    }
+
+    // A name carrying different bytes needs a newly written input on
+    // *every* subsequent use. Remove only a verified alias in our own
+    // temporary directory. Never truncate or retimestamp a hardlink.
+    fn temporary(&self, path: &Path, pending: &mut Pending) -> Option<(PathBuf, File)> {
+        assert!(self.slots);
+        let leaf = Self::leaf(path)?;
+        let dest = self.dir.join(&leaf);
+        let source = open(path, READ).ok()?;
+        let expected = cleanup::identity(&source)?;
+        if self.existing.contains(&leaf) {
+            let previous = open(&dest, READ | DELETE).ok()?;
+            if cleanup::identity(&previous)? == expected {
+                let guard = open(&dest, READ).ok()?;
+                if cleanup::identity(&guard)? != expected {
+                    return None;
+                }
+                return Some((dest, guard));
+            }
+            // Keep the old charge until the end of the link.
+            if !Pending::retire(&dest, previous) {
+                return None;
+            }
+        }
+        self.reserve(source.metadata().ok()?.len())?;
+        fs::hard_link(path, &dest).ok()?;
+        let guard = open(&dest, READ).ok()?;
+        if cleanup::identity(&guard)? != expected {
+            return None;
+        }
+        pending.track(&dest);
+        Some((dest, guard))
     }
 }
 
@@ -157,9 +280,18 @@ impl Input {
 pub struct Inputs {
     pub pool: Option<Pool>,
     pub modules: BTreeMap<String, Input>,
+    pub(super) project: BTreeSet<PathBuf>,
 }
 
 impl Inputs {
+    pub fn active(&self) -> bool {
+        !self.modules.is_empty() || !self.project.is_empty()
+    }
+
+    pub(super) fn slots(&self) -> bool {
+        self.pool.as_ref().is_some_and(|p| p.slots)
+    }
+
     /// The build checks the exact SSA link, allocator and argument emitters.
     /// For an MSVC executable there is no metadata object or as-needed
     /// option between the local objects and local libraries. add_object
@@ -172,10 +304,12 @@ impl Inputs {
         info: &mut CrateInfo,
         pending: &mut Pending,
     ) -> Vec<File> {
-        let guards = self.arguments(sess, modules, info).unwrap_or_else(|| {
-            sess.dcx()
-                .fatal("could not verify retained MSVC linker inputs")
-        });
+        let guards = self
+            .arguments(sess, modules, info, pending)
+            .unwrap_or_else(|| {
+                sess.dcx()
+                    .fatal("could not verify retained MSVC linker inputs")
+            });
         pending.clean_after_link();
         guards
     }
@@ -185,6 +319,7 @@ impl Inputs {
         sess: &Session,
         modules: &mut CompiledModules,
         info: &mut CrateInfo,
+        pending: &mut Pending,
     ) -> Option<Vec<File>> {
         if self.pool.is_none()
             || !sess.opts.unstable_opts.link_native_libraries
@@ -215,6 +350,7 @@ impl Inputs {
             Some(())
         };
         let mut guards = Vec::with_capacity(self.modules.len());
+        let mut projected = 0;
         for m in &mut modules.modules {
             if let Some(pin) = self.modules.get(&m.name) {
                 if m.object.is_some() || m.global_asm_object.is_some() {
@@ -231,11 +367,19 @@ impl Inputs {
                     .chain(m.global_asm_object.take())
                 {
                     rustc_session::output::check_file_is_writeable(&path, sess);
+                    if self.project.contains(&path) {
+                        if let Some((dest, guard)) = self.pool.as_ref()?.temporary(&path, pending) {
+                            guards.push(guard);
+                            projected += 1;
+                            push(&dest)?;
+                            continue;
+                        }
+                    }
                     push(&path)?;
                 }
             }
         }
-        if guards.len() != self.modules.len() {
+        if guards.len() != self.modules.len() + projected {
             return None;
         }
         if use_allocator && let Some(allocator) = &mut modules.allocator_module {

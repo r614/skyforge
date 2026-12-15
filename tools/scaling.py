@@ -140,6 +140,8 @@ def experiment(args):
             raise ValueError(f"--stage-objects {args.stage_objects} needs a named --cgu-groups layout")
         options["SKYFORGE_OBJECT_STAGE"] = "1" if args.stage_objects == "directory" else args.stage_objects
     if args.object_batch:
+        if args.object_batch == "slots" and args.stage_objects != "journal":
+            raise ValueError("--object-batch slots requires --stage-objects journal")
         if args.object_batch == "retain" and args.stage_objects not in ("digest", "journal"):
             raise ValueError("--object-batch retain requires --stage-objects digest or journal")
         if args.object_batch in ("fused", "scratch") and args.stage_objects != "digest":
@@ -361,7 +363,10 @@ def diagnostics(out, tree, env, held, *, compiler_trace):
         message = out.lower()
         full = "performing full link" in message
         events.update(full_link=int(full), link_update=int(
-            not full and "modules have changed" in message))
+            not full and "modules have changed" in message),
+            link_added_files=message.count("link : new file:"),
+            link_removed_files=message.count("link : removed file:"),
+            link_added_fallback=int("object file added; performing full link" in message))
     if held is not None and events.get("checkpoint_step"):
         retained_checkpoint(tree, env, held)
     elif held is not None:
@@ -984,9 +989,10 @@ def check_digest_inputs(inputs, count):
 def input_history(output):
     names = measurement(output, "compared", "matching", "renamed")
     refreshed = measurement(output, "refreshed")
-    if bool(names) != bool(refreshed):
+    overlap = measurement(output, "refreshed_matches")
+    if bool(names) != bool(refreshed) or (overlap and not refreshed):
         raise ValueError("incomplete link input comparison")
-    return {**names, **refreshed} if names else None
+    return {**names, **refreshed, **(overlap or {})} if names else None
 
 
 def check_history(inputs, count):
@@ -996,10 +1002,13 @@ def check_history(inputs, count):
         if part is None:
             continue
         # Early records predate private copies for modified paths.
-        if (set(part) - {"refreshed"} != {"compared", "matching", "renamed"}
+        if (not isinstance(part, dict)
+                or set(part) - {"refreshed", "refreshed_matches"} != {"compared", "matching", "renamed"}
                 or any(type(n) is not int or n < 0 for n in part.values())
                 or not part["compared"]
-                or part["matching"] + part["renamed"] + part.get("refreshed", 0) > part["compared"]):
+                or part.get("refreshed_matches", 0) > min(part["matching"], part.get("refreshed", 0))
+                or part["matching"] + part["renamed"] + part.get("refreshed", 0)
+                - part.get("refreshed_matches", 0) > part["compared"]):
             raise ValueError("invalid input comparison counters")
 
 
@@ -1106,7 +1115,7 @@ def summaries(path):
                 for b in batches):
             raise ValueError(f"unexpected temporary object counts in {path}: {key}")
         retain = (edited and row["mode"] == "session"
-                  and info.get("session_options", {}).get("SKYFORGE_BATCH_CGU") == "retain")
+                  and info.get("session_options", {}).get("SKYFORGE_BATCH_CGU") in ("retain", "slots"))
         if retain and len(batches) != count:
             raise ValueError(f"missing retained object samples in {path}: {key}")
         for batch in batches:
@@ -1194,7 +1203,7 @@ def summaries(path):
                 if "metadata_views" in group[0]:
                     for field in group[0]["metadata_views"][0]:
                         stats[field] = sum(v[field] for r in group for v in r["metadata_views"])
-                if info.get("session_options", {}).get("SKYFORGE_BATCH_CGU") == "retain" and case != "unchanged":
+                if info.get("session_options", {}).get("SKYFORGE_BATCH_CGU") in ("retain", "slots") and case != "unchanged":
                     for field in ("retained_objects", "new_aliases", "equal_aliases"):
                         stats[field] = sum(b[field] for r in group for b in r["object_batches"] if b)
                 if "early_graphs" in group[0]:
@@ -1323,7 +1332,7 @@ def main():
         phase.add_argument("--stage-objects", nargs="?", const="directory",
                            choices=("directory", "tag", "group", "delta", "digest", "journal"),
                            help="reserve stable temporary names in the experimental MSVC driver")
-        phase.add_argument("--object-batch", choices=("control", "after", "overlap", "fused", "scratch", "retain"),
+        phase.add_argument("--object-batch", choices=("control", "after", "overlap", "fused", "scratch", "retain", "slots"),
                            help="batch copies of post-ThinLTO objects in the experimental driver")
         phase.add_argument("--borrow-bitcode", action="store_true",
                            help="use guarded pre-LTO inputs during deferrals (build_experiment.py --bitcode)")

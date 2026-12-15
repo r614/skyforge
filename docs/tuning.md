@@ -379,6 +379,95 @@ python @base @both --first-edit 8104
 python @base @both --first-edit 8111
 ```
 
+### Keeping a linker filename when the object changes
+
+The [journal and retain experiment](#retained-objects-across-module-changes)
+used two different filenames when a codegen unit went from unchanged
+to freshly generated. With three worktrees and six module edits,
+[verbose LINK diagnostics](results/windows/tuning/slots256-retain3.jsonl)
+identified nine full links in 18 edited builds. In each case LINK
+reported an added object file. The whole list changed by just one to
+three names. The other nine edits updated the executable incrementally.
+
+`--object-batch slots` uses the journal *after* the compiler has
+returned the complete partition, including the layout for renamed
+units. The compiler hashes each cached input through a guarded handle.
+A matching, immutable object can stay hardlinked under the same private
+filename. If its contents ever change, the next link needs fresh bytes
+at that name. This applies even when a later edit restores an older
+object from a checkpoint. Refreshes use fresh compiler output or a
+private copy. Skyforge never writes through the link or changes an
+incremental object's timestamp.
+
+The journal records retained hits too. Each filename incorporates
+the active journal namespace. A new launcher, invalid receipt or failed
+link cannot reuse an old mapping. The temporary directory is pinned by
+file identity and limited to 512 names and 64 MiB on local NTFS. The
+launcher removes the aliases on normal exit. A forcibly terminated
+launcher can leave its directory behind in the user's temporary folder.
+A missing reservation, a different volume or an unsupported file can
+lose reuse. Every compiler still performs its own checks and LINK can
+always start over.
+
+With [session slots](results/windows/tuning/slots256-diag3.jsonl),
+LINK reported 18 incremental updates in 18 edited builds. Both
+diagnostic runs needed a full link in all three opening commands. The
+[tests](../tools/check_experiment.py) restore an older EXE and ILK pair,
+exercise A → B → A, alter the directory identity and interrupt linking.
+They check the binary with an external expected answer and verify the
+compiler's cached object IDs, hashes and timestamps.
+
+For timing we removed the diagnostics and compared slots with the faster
+previous option, ordinary journal staging with overlapping hardlinks.
+Each arm used the same pinned compiler with six edited waves, including
+one full checkpoint. CPU columns sum the six waves. Peak is the median
+sampled private resident working set in GiB. Both rows at each width
+use the learned partition and the compiler's default number of units.
+
+| Worktrees | Staging | Median s | p95 s | Edits s | Entry s | Job CPU s | rustc CPU s | Peak |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 3 | [Overlap](results/windows/tuning/slots256-overlap3.jsonl) | 4.69 | 4.89 | 26.87 | 6.38 | 93.70 | 83.38 | 1.73 |
+| 3 | [Slots](results/windows/tuning/slots256-slots3.jsonl) | 4.58 | 13.58 | 35.08 | 6.36 | 85.94 | 76.17 | 1.74 |
+| 10 | [Overlap](results/windows/tuning/slots256-overlap10.jsonl) | 8.56 | 9.71 | 50.56 | 15.59 | 546.80 | 488.03 | 5.50 |
+| 10 | [Slots](results/windows/tuning/slots256-slots10.jsonl) | 8.22 | 8.52 | 47.20 | 19.64 | 492.95 | 436.70 | 5.52 |
+
+In the ten-way run 14,927 objects reached LINK through a verified
+slot. Of these, 271 needed a new name and 14,656 reused an existing
+one. The compiler still read and checked the inputs. It refreshed
+90 private files compared with 20 in the overlap arm. Total job CPU
+fell 9.8% and edit time fell 6.6%. Entry plus edits took 66.84 s with
+slots versus 66.15 s with overlap. Seven worktrees were switching
+from a different edit pattern on entry to the slots run. Their
+opening builds retained only 220 objects each.
+
+The third three-way slot edit took 13.58 s with 14.69 s of job CPU.
+Two LINK processes spanned about 4.7 s each and used about a quarter
+of a CPU second each. The samples do not explain the wait. Including
+it, slots used less CPU and took longer overall. Neither width
+establishes a reduction in resident memory.
+
+The driver uses `python tools/build_experiment.py --bitcode`. Run
+`python tools/check_experiment.py --bitcode` and use a
+[prepared root](scaling.md#reproduce). The extra command at edit 8281
+warms the non-diagnostic compiler again.
+
+```powershell
+$base = 'tools/scaling.py','run','--root','target/sf-scale','--modes','session',
+        '--cpu-profile','--timeline','--phase-profile','--graph-writes','checkpoint',
+        '--incremental-link','--metadata-view','read','--compact-resolver','--release-graph',
+        '--stage-objects','journal','--borrow-bitcode','--checkpoint-interval','6',
+        '--cgu-groups','pool','--edit-pattern','module'
+$three = '--count','3','--rounds','6'
+$ten = '--count','10','--rounds','6'
+python @base @three --object-batch slots --first-edit 8267 --diagnose
+python @base @three --object-batch retain --first-edit 8274 --diagnose
+python @base --count 3 --rounds 1 --object-batch slots --first-edit 8281
+python @base @three --object-batch overlap --first-edit 8283
+python @base @three --object-batch slots --first-edit 8290
+python @base @ten --object-batch slots --first-edit 8297
+python @base @ten --object-batch overlap --first-edit 8304
+```
+
 ### Reserving less memory for dependency metadata
 
 At ten worktrees the compiler's median private commitment at the end

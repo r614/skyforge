@@ -1123,7 +1123,10 @@ corresponding hook.
 * `--compact-resolver` detaches [empty syntax index entries](tuning.md#detaching-empty-syntax-index-entries)
   from the shared name resolution table. `resolver_slots` records the
   detached and total entries for each compilation.
-* `--object-batch control|after|overlap|fused|scratch|retain` selects the copy strategy.
+* `--trait-candidates reuse|index|both|verify` selects the optional
+  [late resolution experiment](tuning.md#can-rustc-reuse-the-traits-in-scope).
+  Add `--candidates` to the compiler build and its checks.
+* `--object-batch control|after|overlap|fused|scratch|retain|slots` selects the copy strategy.
   Fused and scratch require `--stage-objects digest`. Scratch creates private
   copies. [Retain](tuning.md#keeping-linker-inputs-across-commands)
   accepts digest or journal staging and keeps up to 512 hard links and
@@ -1131,6 +1134,11 @@ corresponding hook.
   ordinary journal staging with overlap performed better.
   Each `object_batches` entry reports the objects supplied by that directory,
   including newly created links and objects verified across file ID changes.
+  [Slots](tuning.md#keeping-a-linker-filename-when-the-object-changes) requires
+  journal staging. It can keep the same LINK argument when a cached input
+  becomes a freshly generated object. The directory belongs to one live
+  launcher. It has the same limits as the persistent pool and needs the
+  temporary directory and build outputs on the same local NTFS volume.
 * `--stage-objects [directory|tag|group|delta|digest|journal]` requires
   `--incremental-link`. The default uses a directory. The
   [tag variant](tuning.md#changing-only-the-temporary-filename) keeps
@@ -1139,8 +1147,11 @@ corresponding hook.
   whenever incremental linking is enabled. Journal runs record
   `input_history` for each compiler. A null entry means the reservation
   was unavailable. Each entry counts comparisons, ordinary names retained
-  by comparison and inputs given a digest name. Only a separate
-  `--diagnose` run reports LINK's actual decision.
+  by comparison and inputs given a digest name. A refreshed private
+  input can also match the previous digest. New compilers record that
+  overlap as `refreshed_matches` when present. Only a separate
+  `--diagnose` run reports LINK's actual decision. English verbose logs
+  can also identify an added object as the reason for a full link.
 
 Keep the same layout for priming and measurement unless measuring a switch.
 

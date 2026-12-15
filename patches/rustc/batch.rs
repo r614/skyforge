@@ -75,6 +75,7 @@ enum Prepared {
     Temporary(PathBuf),
     Journal(PathBuf),
     Kept(stage::kept::Input),
+    Slot(stage::kept::Source),
 }
 
 struct Plan {
@@ -90,6 +91,7 @@ struct Plan {
     fresh: std::collections::BTreeSet<String>,
     refreshed: std::collections::BTreeSet<String>,
     journal: bool,
+    slots: bool,
     bound: Vec<bool>,
     direct: Option<Vec<OnceLock<Prepared>>>,
     pool: Option<stage::kept::Pool>,
@@ -115,6 +117,13 @@ impl Plan {
         // regular temporary. Preserve the spellings of journaled inputs
         // even when they later come from an incremental checkpoint.
         let candidate = self.pool.as_ref().filter(|_| self.first != Some(index));
+        if self.slots {
+            return if candidate.is_some() {
+                stage::kept::Source::read(source, name).map(Prepared::Slot)
+            } else {
+                self.ordinary(source, name).map(Prepared::Journal)
+            };
+        }
         if self.journal && (candidate.is_none() || self.bound[index]) {
             return self.ordinary(source, name).map(Prepared::Journal);
         }
@@ -176,7 +185,7 @@ impl Plan {
 fn batching() -> bool {
     matches!(
         env::var("SKYFORGE_BATCH_CGU").as_deref(),
-        Ok("after" | "overlap" | "fused" | "scratch" | "retain")
+        Ok("after" | "overlap" | "fused" | "scratch" | "retain" | "slots")
     )
 }
 
@@ -191,8 +200,10 @@ pub(super) fn eligible(tcx: TyCtxt<'_>) -> bool {
     let opts = &tcx.sess.opts;
     (batching() || (feedback() && tcx.sess.lto() == config::Lto::ThinLocal))
         && opts.test
-        && (env::var("SKYFORGE_BATCH_CGU").as_deref() != Ok("retain")
-            || opts.unstable_opts.link_native_libraries)
+        && (!matches!(
+            env::var("SKYFORGE_BATCH_CGU").as_deref(),
+            Ok("retain" | "slots")
+        ) || opts.unstable_opts.link_native_libraries)
         && opts.incremental.is_some()
         && matches!(tcx.sess.lto(), config::Lto::ThinLocal | config::Lto::Thin)
         && !opts.cg.save_temps
@@ -328,6 +339,10 @@ pub(super) fn join(
                     .expect("unfinished object copy");
                 match alias {
                     Prepared::Journal(path) => Some(path),
+                    Prepared::Slot(source) => {
+                        assert!(inputs.slots.insert(wp.cgu_name.clone(), source).is_none());
+                        None
+                    }
                     Prepared::Temporary(path) => {
                         assert!(inputs
                             .copied
@@ -364,7 +379,12 @@ pub(super) fn join(
         if env::var_os("SKYFORGE_TRACE").is_some()
             || env::var_os("SKYFORGE_SESSION_TRACE").is_some()
         {
-            if env::var("SKYFORGE_BATCH_CGU").as_deref() == Ok("retain") {
+            if !plan.slots
+                && matches!(
+                    env::var("SKYFORGE_BATCH_CGU").as_deref(),
+                    Ok("retain" | "slots")
+                )
+            {
                 eprintln!(
                     "skyforge: measurements retained_objects={} new_aliases={created} equal_aliases={compared}",
                     inputs.retained
@@ -541,8 +561,9 @@ impl WriteBackendMethods for Batch {
             let direct = digest && stage.as_deref() == Ok("digest");
             let journal = digest && stage.as_deref() == Ok("journal");
             let mode = env::var("SKYFORGE_BATCH_CGU");
-            let pool = ((direct || journal) && mode.as_deref() == Ok("retain"))
-                .then(|| stage::kept::Pool::open(crate::views::local_ntfs))
+            let slots = journal && mode.as_deref() == Ok("slots");
+            let pool = (slots || (direct || journal) && mode.as_deref() == Ok("retain"))
+                .then(|| stage::kept::Pool::open(crate::views::local_ntfs, slots))
                 .flatten();
             let first = pool.as_ref().and_then(|_| {
                 copies
@@ -551,7 +572,14 @@ impl WriteBackendMethods for Batch {
                     .min_by_key(|(_, wp)| &wp.cgu_name)
                     .map(|(i, _)| i)
             });
-            let (refreshed, bound) = if journal {
+            let (refreshed, bound) = if let Some(first) = first.filter(|_| slots) {
+                // Only the first ordinary temporary is needed for the
+                // native library helpers. It can be a restored input.
+                (
+                    std::collections::BTreeSet::from([copies[first].cgu_name.clone()]),
+                    Vec::new(),
+                )
+            } else if journal {
                 stage::journal_inputs(
                     &c.output_filenames,
                     copies.iter().map(|wp| wp.cgu_name.as_str()),
@@ -563,6 +591,7 @@ impl WriteBackendMethods for Batch {
                 Default::default()
             };
             let p = Arc::new(Plan {
+                slots: slots && pool.is_some(),
                 refreshed,
                 bound,
                 journal,
