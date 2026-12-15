@@ -29,7 +29,30 @@ Use the same command in each checkout. Scheduling works in any Cargo project. Th
 
 If dependencies include generated Rust files under checkout-specific paths, you can also opt into `cargo skyforge share --remap-dependencies test --release --no-run`. This applies the same prefix list to otherwise unmapped compiler invocations, including build scripts and procedural macros. It can change the paths those programs observe. The first run uses a separate target directory and rebuilds dependencies. Existing Cargo flags and custom path maps are preserved.
 
-On local Windows NTFS with x64 MSVC rustc 1.100.1, [sharing unchanged bitcode](docs/tuning.md#keeping-unchanged-bitcode-without-copying-it) reduced first-build writes but raised peak memory. [Queuing setup](docs/tuning.md#queuing-setup-for-a-shared-donor) kept the peak near the copying baseline in a three-checkout trial. Both features are opt-in.
+### Reduce copies in new checkouts on Windows
+
+For a trusted local NTFS store and x64 MSVC rustc 1.100.1, try these
+experimental settings in the shells running your builds.
+
+```powershell
+$env:SKYFORGE_BORROW_METADATA = "thin"
+$env:SKYFORGE_QUEUE_SEEDS = "1"
+cargo skyforge share test --release --no-run
+```
+
+Eligible test builds link unchanged inputs from the baseline. Only
+setup using the same donor queues. Each checkout keeps its own history
+for later edits. This needs no compiler patch or project configuration.
+The settings last for the current shell. Closing it restores the regular
+sharing behavior in a new shell.
+
+In a [three-checkout trial](docs/tuning.md#queuing-setup-for-a-shared-donor)
+with warm dependencies, six jobs per checkout and dependency remapping,
+this cut first-build writes by about 450 MiB across the three builds.
+Median wall time fell from 11.43 to 10.27 seconds. The next private
+edit took about six seconds with either setup. [Borrowing without
+queuing](docs/tuning.md#keeping-unchanged-bitcode-without-copying-it)
+can increase peak memory.
 
 ## Repeat tests in a session
 
@@ -170,6 +193,12 @@ memory fell from 6.70 to 5.29 GiB and from 7.23 to 5.44 GiB respectively.
 The ten sessions kept about 440 MiB committed between commands. In
 the function comparison, the first edit after opening the sessions
 took 23.73 s versus 13.66 s for Cargo.
+
+A [follow-up with drive counters](docs/tuning.md#drive-queues-during-simultaneous-edits)
+found zero native object bytes copied during six ten-way edits. They
+still took a median 6.56 seconds, with expansion and analysis accounting
+for most compiler CPU. The experiment also reduced private memory
+commitment by reading the query cache through a guarded mapping.
 
 After [setting up the benchmark](docs/scaling.md#reproduce), run
 `python tools/bench_warm.py cargo --root target/sf-scale`.

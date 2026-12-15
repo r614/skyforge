@@ -1102,6 +1102,53 @@ python @build
 python @bench @wide --first-edit 8986
 ```
 
+#### Training a compiler for one machine
+
+I also tried training a build with one codegen unit per local compiler
+crate and targeting this CPU. These options apply only while building
+the experimental compiler. The project's release profile and compilation
+target stay unchanged. Do not distribute a `--host-native` binary as a
+portable compiler.
+
+A [four-edit training run](results/windows/tuning/hostcpu-train1.jsonl)
+produced an 8,873,728-byte profile with 21,690 functions. I checked
+[two edits in three checkouts](results/windows/tuning/hostcpu-check3.jsonl)
+before timing. The ten-way comparisons use both read-only incremental
+readers. Each row pools twelve edits. The control uses the smaller
+staged driver. This comparison measures the combined change, including
+the extra staged front-end crates.
+
+| Driver | Median edit s | Total wall s | Job CPU s | Compiler CPU s | Cargo CPU s | Peak private resident GiB | Peak private commit GiB |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| [Regular](results/windows/tuning/hostcpu-base10.jsonl) and [repeat](results/windows/tuning/hostcpu-close10.jsonl) | 6.39 | 79.37 | 776.30 | 671.08 | 59.63 | 5.42 | 6.78 |
+| [Tuned](results/windows/tuning/hostcpu-tuned10.jsonl) and [repeat](results/windows/tuning/hostcpu-repeat10.jsonl) | 6.44 | 80.07 | 777.28 | 666.52 | 67.23 | 5.43 | 6.79 |
+
+The tuned driver spent 4.56 fewer compiler CPU seconds. Cargo CPU
+rose by 7.61 seconds. Total CPU and elapsed time were slightly higher
+and there was no peak memory advantage. Keep the regular build.
+
+Use `$bench` and `$profdata` from above. The two compiler binaries
+can also be built once and switched between closed sessions.
+
+```powershell
+$build = 'tools/build_experiment.py','--bitcode','--query-view'
+$tune = '--frontend','--host-native','--host-units','1'
+$mapped = '--batch-driver','--input-waits','--graph-read','read','--query-view','read'
+$ten = '--count','10','--rounds','6'
+python @build @tune --host-generate target/host-llvm/cpu-raw
+python @bench @mapped --count 1 --rounds 4 --first-edit 9072
+& $profdata merge -o target/host-llvm/cpu.profdata target/host-llvm/cpu-raw
+python @build @tune --host-profile target/host-llvm/cpu.profdata
+python @bench @mapped --count 3 --rounds 2 --first-edit 9077
+python @build
+python @bench @mapped @ten --first-edit 9080
+python @build @tune --host-profile target/host-llvm/cpu.profdata
+python @bench @mapped @ten --first-edit 9087
+python @bench @mapped @ten --first-edit 9094
+python @build
+python @bench @mapped @ten --first-edit 9101
+```
+
 ### Opening a baseline in a different checkout
 
 The normal sharing wrapper creates a private history before invoking
