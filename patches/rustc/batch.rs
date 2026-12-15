@@ -152,7 +152,7 @@ impl Plan {
         if self.scratch {
             scratch_input(&mut guard, &dest)?;
         } else {
-            copy(source, &dest)?;
+            copy_writable(source, &dest)?;
         }
         Ok(Prepared::Temporary(dest))
     }
@@ -259,7 +259,18 @@ pub(super) fn handles(item: &dyn Any) -> bool {
 // Both names must be vacant. Never overwrite an abandoned object, which
 // could still have links from a different incremental session.
 fn copy(src: &Path, dst: &Path) -> io::Result<()> {
+    // A lost slot reservation also reaches this path. An NTFS hardlink
+    // inherits read-only attributes. rustc needs to remove its temporary
+    // objects and eventually collect every published checkpoint.
+    if src.metadata()?.permissions().readonly() {
+        return copy_private(src, dst);
+    }
+    copy_writable(src, dst)
+}
+
+fn copy_writable(src: &Path, dst: &Path) -> io::Result<()> {
     if fs::hard_link(src, dst).is_ok() {
+        phases::object(phases::Object::Link);
         return Ok(());
     }
     copy_private(src, dst)
@@ -272,6 +283,7 @@ fn copy_private(src: &Path, dst: &Path) -> io::Result<()> {
     if io::copy(&mut input, &mut output)? != size {
         return Err(io::Error::other("incomplete object copy"));
     }
+    phases::object(phases::Object::Copy(size));
     Ok(())
 }
 
@@ -295,6 +307,7 @@ fn scratch_input(input: &mut fs::File, dst: &Path) -> io::Result<()> {
     if io::copy(input, &mut output)? != source.len() {
         return Err(io::Error::other("incomplete temporary linker input"));
     }
+    phases::object(phases::Object::Copy(source.len()));
     output.set_modified(modified)
 }
 

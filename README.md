@@ -153,8 +153,9 @@ Each row has its own unrestricted Cargo and sccache controls.
 | Add or remove a module | [Stable codegen groups and linker filenames](docs/scaling.md#stable-linker-filenames-on-module-edits) | 39.31 | 39.28 | 8.60 |
 
 Only the first row uses the regular prepared session. Two stalls made
-its six-wave total slower than Cargo. The remaining experiments require
-a separate compiler build. **Incremental MSVC linking is for development.**
+its six-wave total slower than Cargo. To try either of the other rows,
+[build the Windows development compiler](docs/driver.md#trying-development-links-on-windows).
+**Incremental MSVC linking is for development.**
 It changes linker optimizations and roughly triples the test executable's size.
 
 Compared with Cargo, the experiments cut total CPU time by 35% on

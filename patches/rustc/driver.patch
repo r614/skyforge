@@ -91,7 +91,15 @@ diff --git a/driver/src/main.rs b/driver/src/main.rs
 diff --git a/driver/src/link.rs b/driver/src/link.rs
 --- a/driver/src/link.rs
 +++ b/driver/src/link.rs
-@@ -156,9 +156,9 @@
+@@ -46,6 +46,7 @@
+             }
+             return false;
+         }
++        Some("tests") if config.opts.test => {}
+         Some("1" | "force") => {}
+         _ => return false,
+     }
+@@ -156,9 +157,9 @@
      let stem = first
          .file_name()?
          .to_str()?
@@ -103,7 +111,7 @@ diff --git a/driver/src/link.rs b/driver/src/link.rs
      let bytes = symbols_object(symbols)?;
 +    let path = first.with_file_name(rustc_interface::stage::symbols_name(stem, &bytes));
      let mut file = fs::File::create_new(&path).ok()?;
-@@ -192,7 +192,7 @@
+@@ -192,7 +193,7 @@
  // old and new session directories. They must keep their original identity.
  #[cfg(all(windows, target_env = "msvc"))]
  #[allow(unsafe_code)]
@@ -112,7 +120,7 @@ diff --git a/driver/src/link.rs b/driver/src/link.rs
      extern crate windows;
      use std::os::windows::ffi::OsStrExt;
      use windows::{
-@@ -303,6 +303,13 @@
+@@ -303,6 +304,13 @@
      }
      let start = trace.then(std::time::Instant::now);
      let mut linked = 0;
@@ -126,7 +134,7 @@ diff --git a/driver/src/link.rs b/driver/src/link.rs
      for module in modules
          .modules
          .iter_mut()
-@@ -311,7 +318,9 @@
+@@ -311,7 +319,9 @@
          let Some(path) = &mut module.object else {
              continue;
          };

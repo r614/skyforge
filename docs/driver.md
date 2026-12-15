@@ -260,6 +260,48 @@ items, diagnostics, symbol linkage, function removal, changes of signature,
 switches to stock rustc and occupied directory fallback.
 These hooks are excluded from the standard driver and bundle.
 
+### Trying development links on Windows
+
+Use this in a trusted x64 MSVC project when you repeatedly build the
+same test target. First run the [session setup](../README.md#repeat-tests-in-a-session)
+from the Skyforge checkout. Then build the experiment there.
+
+```powershell
+python tools/build_experiment.py --bitcode
+python tools/check_experiment.py --bitcode
+```
+
+From your project, choose `retained` for edits inside existing functions
+or `slots` if you often add and remove modules. Only the launcher under
+`target/experiment` recognizes this setting.
+
+```powershell
+$env:SKYFORGE_DEVELOPMENT = 'retained'
+& 'C:/path/to/skyforge/target/experiment/release/skyforge.exe' session test --frozen --release --lib --no-run
+```
+
+Press Enter after an edit or type `q` to stop. Omit `--no-run` to execute
+the tests. Neither setting changes test selection. The first command
+can build dependencies. Subsequent commands use the same validated
+Cargo graph when possible. To stop selecting this preset in the current
+shell, run `Remove-Item Env:SKYFORGE_DEVELOPMENT`.
+
+Both presets enable the [experimental compiler options](scaling.md#retained-objects-and-stable-linker-filenames)
+for test executables without the benchmark's profiling or tracing.
+Build scripts and helper programs keep their usual link settings.
+Cargo resolves the configured target directory first. Each checkout
+keeps its own outputs in a separate `skyforge-dev` subtree there.
+Long output paths can force ordinary temporary names and full saves.
+Rerun session setup if upgrading an older installation.
+For `slots` put the temporary directory and target on the same NTFS
+volume for hardlink reuse.
+
+**Use ordinary Cargo for release validation.** Eligible test executables
+use incremental Microsoft linking with dead-code removal and identical-code
+folding disabled. This increases executable and linker database sizes.
+Unsupported targets can use the regular compiler and linker paths.
+The normal session launcher and installed toolchain are unchanged.
+
 ## Reusable Windows test runtime
 
 For incremental x64 Windows MSVC tests, `SKYFORGE_TEST_RUNTIME=1` moves the matching Rust standard library and test harness into a prelinked DLL. Each edit still builds the project's executable. Cargo launches a fresh process with the usual test arguments, environment and working directory every time. There is no test result cache.

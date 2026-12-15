@@ -21,7 +21,10 @@ pub use cleanup::Pending;
 use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs, io,
-    os::windows::fs::{MetadataExt, OpenOptionsExt},
+    os::windows::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt},
+    },
     path::{Path, PathBuf},
     sync::Mutex,
     time::SystemTime,
@@ -90,7 +93,29 @@ pub fn reserve(config: &Config) {
     if id.len() != 16 || !id.as_bytes().iter().all(u8::is_ascii_hexdigit) {
         return;
     }
-    *OWNED.lock().unwrap() = match env::var("SKYFORGE_OBJECT_STAGE").as_deref() {
+    let mode = env::var("SKYFORGE_OBJECT_STAGE");
+    if matches!(mode.as_deref(), Ok("digest" | "journal")) {
+        // MoveFileExW and LINK can have different long-path support.
+        // Keep room for the longest ordinary object or symbol name,
+        // including the leading separator and terminating NUL. Decline
+        // *before* enabling checkpoint deferrals or consuming a receipt.
+        let Some(abs) = std::path::absolute(out).ok() else {
+            return;
+        };
+        let name = config
+            .opts
+            .crate_name
+            .as_deref()
+            .unwrap_or_else(|| config.input.filestem());
+        let stem = name.encode_utf16().count() + config.opts.cg.extra_filename.len();
+        let suffix = ".--d.".len() + 64 + ".symbols.o".len();
+        if config.opts.unstable_opts.human_readable_cgu_names
+            || abs.as_os_str().encode_wide().count() + 1 + stem + suffix >= 260
+        {
+            return;
+        }
+    }
+    *OWNED.lock().unwrap() = match mode.as_deref() {
         Ok("1") => {
             let dir = out.join(format!(".sf-{id}"));
             fs::create_dir(&dir)
@@ -209,6 +234,7 @@ fn hash_bytes(input: &mut fs::File, size: u64, name: &str, ext: &str) -> io::Res
     if io::copy(input, &mut hash)? != size {
         return Err(io::Error::other("incomplete native object"));
     }
+    crate::phases::object(crate::phases::Object::Hash(size));
     Ok(hash.finalize())
 }
 
@@ -373,20 +399,20 @@ fn digest_inputs(
             } else {
                 digest_name(path, &module.name)?.1
             };
-            let target = if journal.is_some() {
+            let full = outputs.temp_path_ext_for_cgu(ext, &name);
+            let target = if journal.is_some() || ext == "asm.o" {
                 // The hash and the journal nonce together can push an
                 // otherwise valid MSVC object path past MAX_PATH. Bind
                 // both (including the full content hash and extension)
                 // into one fixed-size temporary leaf. The directory is
                 // still exclusively reserved. Never replace an occupant.
-                let full = outputs.temp_path_ext_for_cgu(ext, &name);
                 let leaf = full
                     .file_name()
                     .ok_or_else(|| io::Error::other("missing object name"))?;
                 let key = blake3::hash(leaf.as_encoded_bytes());
                 stage.join(format!("sf.--h.{}.o", key.to_hex()))
             } else {
-                outputs.temp_path_ext_for_cgu(ext, &name)
+                full
             };
             if !move_if_vacant(path, &target) {
                 return Err(io::Error::other(format!(

@@ -89,6 +89,11 @@ pub fn select(
 
 pub fn report(policy: &Option<Arc<Policy>>) {
     if let Some(p) = policy {
+        if std::env::var_os("SKYFORGE_TRACE").is_none()
+            && std::env::var_os("SKYFORGE_SESSION_TRACE").is_none()
+        {
+            return;
+        }
         eprintln!("skyforge: measurements mapped_rlibs={} verified_rlibs={} fallback_rlibs={} archive_bytes={} section_bytes={}",
             p.mapped.load(Relaxed), p.verified.load(Relaxed), p.fallback.load(Relaxed),
             p.archives.load(Relaxed), p.sections.load(Relaxed));

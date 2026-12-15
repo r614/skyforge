@@ -81,6 +81,22 @@ def patch(stage, env, *, owners=False):
         shutil.copyfile(PATCHES / name, stage / "driver/src" / name)
 
 
+def check_target(stage, cargo, env):
+    # An older prepared Cargo recognizes session commands but would put
+    # development executables into the ordinary session's target tree.
+    work = stage / "check-target"
+    work.mkdir()
+    (work / "Cargo.toml").write_text(
+        '[package]\nname="probe"\nversion="0.0.0"\nedition="2021"\n[lib]\npath="lib.rs"\n[workspace]\n')
+    (work / "lib.rs").touch()
+    child = dict(env, CARGO_TARGET_DIR=str(work / "target"), SKYFORGE_SESSION_DRIVER="1",
+                 SKYFORGE_MSVC_INCREMENTAL="tests", SKYFORGE_RUSTC_WORKERS="0", SKYFORGE_TEST_RUNTIME="0")
+    subprocess.run([cargo, "test", "--skyforge-session", "--offline", "--no-run", "--lib", "-q"],
+                   env=child, cwd=work, stdin=subprocess.DEVNULL, check=True)
+    if not (work / "target/skyforge-dev").is_dir():
+        raise RuntimeError("update Cargo with python tools/rustc.py --stable session-setup")
+
+
 def build(stage, *, bitcode=False, candidates=False, owners=False):
     env = benchmark.environment(STABLE)
     rustc = Path(benchmark.output(env, "rustup", "which", "--toolchain", STABLE, "rustc"))
@@ -106,6 +122,7 @@ def build(stage, *, bitcode=False, candidates=False, owners=False):
         if hashlib.sha256(source.read_text("utf-8").encode()).hexdigest() != expected:
             raise RuntimeError(f"unknown linker object ordering in {name}")
     if bitcode:
+        check_target(stage, BIN / "skyforge-cargo.exe", env)
         for name, expected in BITCODE_INPUTS.items():
             if hashlib.sha256((compiler / name).read_text("utf-8").encode()).hexdigest() != expected:
                 raise RuntimeError(f"unexpected pre-LTO implementation in {name}")
@@ -180,6 +197,7 @@ def build(stage, *, bitcode=False, candidates=False, owners=False):
             raise RuntimeError(f"unexpected compiler identity for {args}")
     launcher = stage / "skyforge.exe"
     compile_crate("skyforge", "--edition=2021", PATCHES / "session.rs",
+                  *(["--cfg", "skyforge_bitcode"] if bitcode else []),
                   "--extern", f"cargo_skyforge={library}", "-o", launcher)
     if benchmark.output(env, launcher, "--version") != benchmark.output(env, BIN / "skyforge.exe", "--version"):
         raise RuntimeError("unexpected experimental launcher version")

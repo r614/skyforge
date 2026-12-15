@@ -1,0 +1,19 @@
+diff --git a/src/workspace/workspace.rs b/src/workspace/workspace.rs
+--- a/src/workspace/workspace.rs
++++ b/src/workspace/workspace.rs
+@@ -252,6 +252,13 @@ impl<'gctx> Workspace<'gctx> {
+             };
+             let manifest = ws.root_manifest().as_os_str().as_encoded_bytes();
+-            let key = blake3::hash(manifest).to_hex();
+-            ws.target_dir = Some(ws.target_dir().join(name).join(&key[..32]));
++            // Driver-only link flags are invisible to Cargo. Use a
++            // sibling under the resolved target, keeping LINK paths short.
++            ws.target_dir = Some(if gctx.get_env_os("SKYFORGE_MSVC_INCREMENTAL") == Some("tests".as_ref()) {
++                let mut hash = blake3::Hasher::new();
++                hash.update(name.as_bytes()).update(&[0]).update(manifest);
++                ws.target_dir().join("skyforge-dev").join(&hash.finalize().to_hex()[..32])
++            } else {
++                ws.target_dir().join(name).join(&blake3::hash(manifest).to_hex()[..32])
++            });
+             ws.build_dir = None;
+         }

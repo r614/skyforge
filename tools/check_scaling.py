@@ -293,6 +293,11 @@ class Scaling(unittest.TestCase):
         args.object_batch = "retain"
         self.assertEqual(scaling.experiment(args)["SKYFORGE_BATCH_CGU"], "retain")
         kept = "skyforge: measurements retained_objects=22 new_aliases=16 equal_aliases=6"
+        args.resume_checkpoint = True
+        self.assertEqual(scaling.experiment(args)["SKYFORGE_RESUME_CHECKPOINT"], "1")
+        with self.assertRaises(ValueError):
+            scaling.experiment(SimpleNamespace(**{**vars(args), "stage_objects": "journal"}))
+        args.resume_checkpoint = False
         self.assertEqual(scaling.object_counters(line + kept)["new_aliases"], 16)
         for error in (kept, line + kept.replace("22", "23"), line + kept.replace("16", "17"),
                       line + kept + "\n" + scratch):

@@ -195,7 +195,7 @@ fn version() {
         # LINK refuses an open writer even with stock rustc. Stop at native
         # objects when exercising the loader with a conflicting handle.
         flags = ["--emit=obj"] if expected is None else []
-        p = subprocess.run([driver, *args, *flags], env=dict(env, SKYFORGE_METADATA_VIEW=mode),
+        p = subprocess.run([driver, *args, *flags], env=dict(env, SKYFORGE_METADATA_VIEW=mode, SKYFORGE_TRACE="1"),
                            cwd=work, capture_output=True, text=True)
         if p.returncode:
             raise RuntimeError(p.stderr)
@@ -610,8 +610,8 @@ def object_test(root, *, bitcode=False):
             child["SKYFORGE_RELEASE_GRAPH"] = "early"
             if bitcode:
                 child.update(SKYFORGE_BORROW_BITCODE="1", SKYFORGE_VERIFY_BITCODE="1")
-        if mode == "scratch":
-            child["SKYFORGE_PHASE_PROFILE"] = "1"
+        if mode in ("scratch", "retain", "slots"):
+            child.update(SKYFORGE_PHASE_PROFILE="1", SKYFORGE_INPUT_IO="1")
         if step is not None:
             child["SKYFORGE_GRAPH_WRITES"] = "checkpoint"
         if mode == "prefetch":
@@ -669,6 +669,17 @@ def object_test(root, *, bitcode=False):
         subprocess.run([output / exe.name], cwd=root, env=dict(env, EXPECTED=expected), check=True,
                        stdout=subprocess.PIPE)
         batch = object_counters(result.stderr)
+        import input_costs
+        costs = measurement(result.stderr, *input_costs.FIELDS)
+        if mode in ("scratch", "retain", "slots"):
+            input_costs.check(dict(input_costs=[costs], object_batches=[batch]), 1)
+            if mode == "scratch" and batch and batch.get("scratch_objects") and (
+                    costs["copied_objects"] < batch["scratch_objects"] or not costs["copied_bytes"]):
+                raise RuntimeError(f"missed private object copies: {costs}")
+            if mode == "slots" and journal and journal["refreshed"] and not costs["copied_objects"]:
+                raise RuntimeError(f"missed private journal input: {costs}")
+        elif costs is not None:
+            raise RuntimeError("reported input costs without opting in")
         if mode == "scratch":
             import phase_costs as phases
             phases.check_tasks(dict(compiler_phases=[phases.parse(result.stderr)], object_batches=[batch],
@@ -1014,7 +1025,21 @@ def object_test(root, *, bitcode=False):
         slotted(54, 0, "new")
         slot_id = env["SKYFORGE_LINK_SLOTS"]
         env["SKYFORGE_LINK_SLOTS"] = "0" * 24
-        batch, _ = compile(55, "slots", reserve="journal", step=1, history="repeat")
+        # Losing the slot directory must still permit a read-only source.
+        # Break the link before changing attributes shared by all its names.
+        linked = {p.stat().st_ino for p in slots.glob("-h*.o")}
+        protected = next(p for p in products().values() if p.stat().st_ino in linked)
+        shutil.copy2(protected, private)
+        private.replace(protected)
+        protected.chmod(stat.S_IREAD)
+        try:
+            saved = snapshot()
+            batch, _ = compile(55, "slots", reserve="journal", step=1, history="repeat")
+            if (saved != snapshot() or protected.stat().st_nlink != 1
+                    or protected.stat().st_mode & stat.S_IWRITE):
+                raise RuntimeError("slot fallback changed a protected work product")
+        finally:
+            protected.chmod(stat.S_IWRITE)
         if not batch or batch.get("retained_objects") != 0:
             raise RuntimeError("used a directory with an unverified ID")
         env["SKYFORGE_LINK_SLOTS"] = slot_id
@@ -1022,6 +1047,16 @@ def object_test(root, *, bitcode=False):
     print("Verified session slot identity, reuse, reversion, restored EXE/ILK, failed links and cleanup")
     if list(root.glob("*.--*")) or marker.exists():
         raise RuntimeError("a digest input or reservation survived linking")
+    # A 256-bit content name can exceed MAX_PATH even when rustc's own
+    # object and executable paths still fit. No receipt or checkpoint
+    # reservation should be used on either path, even after a restart.
+    deep = root / ("x" * max(1, 177 - len(str(root))))
+    deep.mkdir()
+    with hold_receipt(root, env, slots=True):
+        for number, reserve in enumerate(("digest", "journal", "digest"), 81):
+            _, staged = compile(number, "overlap", reserve=reserve, step=0, busy=True, output=deep)
+            if staged or (deep / ".sf-temporaries").exists():
+                raise RuntimeError("used long content names despite an oversized output path")
     print("Verified incremental checkpoint reversion, competing reservations and stock interchange")
     print(f"Verified {len(old)} objects against stock rustc, batch fallback, staging conflicts and warm tag changes")
 
@@ -1140,6 +1175,121 @@ fn actual() {
                     if failed.returncode != 1 or message not in failed.stderr:
                         raise RuntimeError(f"missing {message} diagnostic: {failed.stderr[-1000:]}")
     print("Verified trait candidate order, scopes, glob imports, lints and failed resolution")
+
+
+def development_test(root, *, bitcode):
+    """Exercise the presets from a user's checkout with no project configuration."""
+    import compare
+    from check_session import session
+    tree = root / "dev"
+    (tree / "src").mkdir(parents=True)
+    (tree / "Cargo.toml").write_text(
+        '[package]\nname="trial"\nversion="0.1.0"\nedition="2021"\n[workspace]\n')
+    launcher = DEST / "skyforge.exe"
+    target = root / "out"
+    env = dict(benchmark.environment(STABLE), CARGO_TARGET_DIR=str(target), SKYFORGE_PORT=str(compare.port()),
+               SKYFORGE_IDLE_SECS="1", SKYFORGE_SESSION_TRACE="1", SKYFORGE_SESSION_IDLE="60",
+               TMP=str(tree), TEMP=str(tree))
+    reject = subprocess.run([launcher, "session", "test", "--frozen"], cwd=tree,
+                            env=dict(env, SKYFORGE_DEVELOPMENT="invalid"), capture_output=True,
+                            stdin=subprocess.DEVNULL, text=True)
+    reason = "must be retained or slots" if bitcode else "--bitcode"
+    if reject.returncode != 1 or reason not in reject.stderr or target.exists():
+        raise RuntimeError(f"invalid development preset accepted: {reject.stderr[-500:]}")
+    if not bitcode:
+        return
+
+    (tree / "build.rs").write_text('fn main() { println!("cargo:rerun-if-changed=build.rs"); }')
+    (tree / "src/bin").mkdir()
+    (tree / "src/bin/helper.rs").write_text('fn main() { println!("helper"); }')
+    (tree / "tests").mkdir()
+    (tree / "tests/cli.rs").write_text("""
+#[test] fn launches() {
+    let cmd = std::process::Command::new(env!("CARGO_BIN_EXE_helper")).output().unwrap();
+    assert!(cmd.status.success());
+    assert_eq!(cmd.stdout, b"helper\\n");
+}
+""", encoding="ascii")
+
+    def write(value):
+        code = "\n".join(
+            f"mod m{i} {{ #[inline(never)] pub fn f()->i32 {{ std::hint::black_box({i or value}) }} }}"
+            for i in range(64))
+        terms = "+".join(f"m{i}::f()" for i in range(64))
+        (tree / "src/lib.rs").write_text("#![cfg(test)]\n" + code + """
+#[test] fn current() {
+    let actual = TERMS;
+    assert_eq!(actual.to_string(), std::fs::read_to_string("expected").unwrap());
+    assert!(option_env!("RUSTC_BOOTSTRAP").is_none());
+    assert_eq!(std::path::Path::new(env!("CARGO_MANIFEST_DIR")), std::env::current_dir().unwrap());
+}
+""".replace("TERMS", terms), encoding="ascii")
+        (tree / "expected").write_text(str(value + sum(range(64))), encoding="ascii")
+
+    write(7)
+    subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=tree, env=env, check=True)
+    for i, preset in enumerate(("retained", "slots")):
+        write(9 + i)
+        child = dict(env, SKYFORGE_DEVELOPMENT=preset)
+        with session(launcher, child, tree, "--lib") as (request, _):
+            request(f"development links \\({preset}\\)", "test current ... ok")
+            for value in (21, 9 + i):
+                write(value)
+                output = request("graph_hit=1", "test current ... ok")
+                batch = object_counters(output)
+                direct = measurement(output, "borrowed_bitcode")
+                if not (batch and batch.get("retained_objects") and direct and direct["borrowed_bitcode"]):
+                    raise RuntimeError(f"inactive development preset: {output[-1400:]}")
+                if bool(input_history(output)) != (preset == "slots"):
+                    raise RuntimeError("unexpected linker history in development preset")
+        if list(tree.glob("skyforge-objects-*")) or list(tree.glob("skyforge-link-*.tmp")):
+            raise RuntimeError("launcher did not remove temporary object names")
+    dev = target / "skyforge-dev"
+    if not list(dev.rglob("trial-*.ilk")):
+        raise RuntimeError("expected private development link database")
+    quiet = child.copy()
+    del quiet["SKYFORGE_SESSION_TRACE"]
+    with session(launcher, quiet, tree, "--test", "cli") as (request, _):
+        if "skyforge: measurements " in request("test launches ... ok"):
+            raise RuntimeError("profiling without opting in")
+    dbs = list(dev.rglob("*.ilk"))
+    if (not any(p.name.startswith("cli-") for p in dbs)
+            or any(not p.name.startswith(("trial-", "cli-")) for p in dbs)):
+        raise RuntimeError(f"unexpected incremental link for a build script or helper: {dbs}")
+    with session(launcher, env, tree, "--lib") as (request, _):
+        if "development links" in request("test current ... ok"):
+            raise RuntimeError("development settings leaked into a normal session")
+    test_image = "*/release/build/trial/*/out/trial-*.exe"
+    if not list(target.glob(f"skyforge-session*/{test_image}")):
+        raise RuntimeError("ordinary session reused the development directory")
+    # Even a configured root with the same leaf must keep the two sets of
+    # outputs apart when the optional runtime cannot track linker flags.
+    (tree / ".cargo").mkdir()
+    (tree / ".cargo/config.toml").write_text('[build]\ntarget-dir = "skyforge-dev"\n')
+    plain = dict(env, SKYFORGE_TEST_RUNTIME="0")
+    plain.pop("CARGO_TARGET_DIR")
+    configured = tree / "skyforge-dev/skyforge-session"
+    with session(launcher, dict(plain, SKYFORGE_DEVELOPMENT="retained"), tree, "--lib") as (request, _):
+        request("test current ... ok")
+    with session(launcher, plain, tree, "--lib") as (request, _):
+        request("test current ... ok")
+    regular, = configured.glob(test_image)
+    development, = configured.parent.glob(f"skyforge-dev/{test_image}")
+    if (regular.samefile(development) or regular.with_suffix(".ilk").exists()
+            or not development.with_suffix(".ilk").is_file()):
+        raise RuntimeError("configured target mixed ordinary and development outputs")
+    # Restart the launcher on every edit. Only an intact retained
+    # checkpoint with the same owner policy can survive a restart.
+    for i, step in enumerate((0, 1, 2, 3, 4, 5, 0, 0, 0, 0, 0)):
+        write(51 + i)
+        flags = dict(plain, SKYFORGE_DEVELOPMENT="slots" if i >= 9 else "retained")
+        if i != 7:
+            flags["SKYFORGE_RESUME_CHECKPOINT"] = "1"
+        with session(launcher, flags, tree, "--lib") as (request, _):
+            result = request("test current ... ok")
+            if measurement(result, "checkpoint_step") != {"checkpoint_step": step}:
+                raise RuntimeError(f"unexpected checkpoint at launch {i}: {result[-1600:]}")
+    print("Verified both development presets, cleanup, source reversion and ordinary target isolation")
 
 
 def owner_test(root):
@@ -1809,6 +1959,10 @@ if __name__ == "__main__":
         object_test(Path(tmp), bitcode=args.bitcode)
         if args.bitcode:
             thin_input_test(Path(tmp))
+        # Keep the active paths short enough for MSVC. object_test covers
+        # falling back to randomized names with a long output directory.
+        with tempfile.TemporaryDirectory(prefix="sf-") as dev:
+            development_test(Path(dev).resolve(), bitcode=args.bitcode)
         if args.candidates:
             candidate_test(Path(tmp))
         if args.owners:

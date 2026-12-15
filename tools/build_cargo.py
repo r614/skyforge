@@ -75,7 +75,8 @@ def main():
         source = ROOT / "target/cargo-stable-src"
         patches = [ROOT / "patches/cargo" / name for name in
                    ("0002-session.patch", "0003-session-sccache.patch", "0004-registry-cgu.patch",
-                    "0005-warm-directories.patch", "0006-fresh-work.patch", "0007-segment-heap.patch")]
+                    "0005-warm-directories.patch", "0006-fresh-work.patch", "0007-segment-heap.patch",
+                    "0008-development-target.patch")]
     env.update(RUSTUP_TOOLCHAIN=pin, CFG_RELEASE=release, CFG_RELEASE_CHANNEL=channel,
                CFG_VER_DESCRIPTION="Skyforge", CARGO_PROFILE_RELEASE_LTO="off")
     prepare(env, source, revision, patches)

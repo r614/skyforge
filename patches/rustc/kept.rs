@@ -1,6 +1,7 @@
 //! Borrow a bounded set of unchanged LINK inputs. Never pass a persistent
 //! name as a CompiledModule output. rustc unlinks those after linking.
 use super::{Pending, blake3, cleanup, journal};
+use crate::phases;
 use rustc_codegen_ssa::{CompiledModules, CrateInfo, NativeLib};
 use rustc_middle::middle::dependency_format::Linkage;
 use rustc_session::Session;
@@ -52,6 +53,7 @@ impl Source {
         if io::copy(&mut self.file, &mut fresh)? != len {
             return Err(io::Error::other("incomplete private linker input"));
         }
+        phases::object(phases::Object::Copy(len));
         Ok(())
     }
 }
@@ -71,6 +73,9 @@ pub struct Pool {
 impl Pool {
     pub fn open(local_ntfs: fn(&File) -> bool, slots: bool) -> Option<Self> {
         let out = super::current()?;
+        if !out.is_absolute() || out.to_str().is_none() {
+            return None;
+        }
         let (dir, guard) = if slots {
             let (dir, guard) = journal::receipt::slots()?;
             let target = File::options()
@@ -78,8 +83,11 @@ impl Pool {
                 .custom_flags(BACKUP_SEMANTICS | OPEN_REPARSE_POINT)
                 .open(&out)
                 .ok()?;
-            if guard.metadata().ok()?.volume_serial_number()?
-                != target.metadata().ok()?.volume_serial_number()?
+            let target = target.metadata().ok()?;
+            if !target.is_dir()
+                || target.file_attributes() & REPARSE_POINT != 0
+                || guard.metadata().ok()?.volume_serial_number()?
+                    != target.volume_serial_number()?
             {
                 return None;
             }
@@ -170,6 +178,7 @@ impl Pool {
             self.reserve(size)?;
             // Never open an existing destination for writing or unlink it.
             fs::hard_link(source, &path).ok()?;
+            phases::object(phases::Object::Alias);
         }
         // While rustc collects old session names, allow unlink but exclude
         // writers. Keep this handle alive so file IDs cannot be recycled.
@@ -258,6 +267,7 @@ impl Pool {
         }
         self.reserve(source.metadata().ok()?.len())?;
         fs::hard_link(path, &dest).ok()?;
+        phases::object(phases::Object::Alias);
         let guard = open(&dest, READ).ok()?;
         if cleanup::identity(&guard)? != expected {
             return None;

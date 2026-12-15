@@ -3,7 +3,7 @@
 use std::{
     sync::{
         OnceLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Instant,
 };
@@ -21,11 +21,55 @@ use windows::Win32::{
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static CLOCK: OnceLock<Instant> = OnceLock::new();
 
+// Only native object staging in this driver. These counters cannot see
+// LLVM's own writes, bitcode, the linker, or physical device traffic.
+static INPUTS: AtomicBool = AtomicBool::new(false);
+static HASHED: AtomicU64 = AtomicU64::new(0);
+static HASH_BYTES: AtomicU64 = AtomicU64::new(0);
+static COPIED: AtomicU64 = AtomicU64::new(0);
+static COPY_BYTES: AtomicU64 = AtomicU64::new(0);
+static LINKS: AtomicU64 = AtomicU64::new(0);
+static ALIASES: AtomicU64 = AtomicU64::new(0);
+
+pub enum Object {
+    Hash(u64),
+    Copy(u64),
+    Link,
+    Alias,
+}
+
+#[inline]
+pub fn object(op: Object) {
+    if !INPUTS.load(Ordering::Relaxed) {
+        return;
+    }
+    let count = match op {
+        Object::Hash(bytes) => {
+            HASH_BYTES.fetch_add(bytes, Ordering::Relaxed);
+            &HASHED
+        }
+        Object::Copy(bytes) => {
+            COPY_BYTES.fetch_add(bytes, Ordering::Relaxed);
+            &COPIED
+        }
+        Object::Link => &LINKS,
+        Object::Alias => &ALIASES,
+    };
+    count.fetch_add(1, Ordering::Relaxed);
+}
+
 pub fn begin(test: bool) {
-    ACTIVE.store(
-        test && std::env::var_os("SKYFORGE_PHASE_PROFILE").is_some(),
-        Ordering::Relaxed,
-    );
+    let active = test && std::env::var_os("SKYFORGE_PHASE_PROFILE").is_some();
+    ACTIVE.store(active, Ordering::Relaxed);
+    let inputs = active && std::env::var_os("SKYFORGE_INPUT_IO").is_some();
+    INPUTS.store(inputs, Ordering::Relaxed);
+    if inputs {
+        // Each worker runs a single command at a time. A failed command
+        // can miss the final marker, so reset on entry.
+        for counter in [&HASHED, &HASH_BYTES, &COPIED, &COPY_BYTES, &LINKS, &ALIASES] {
+            counter.store(0, Ordering::Relaxed);
+        }
+    }
     mark("parsed");
 }
 
@@ -93,6 +137,17 @@ pub fn mark(phase: &str) {
         return;
     }
     let elapsed = CLOCK.get_or_init(Instant::now).elapsed().as_micros();
+    if phase == "linked" && INPUTS.swap(false, Ordering::Relaxed) {
+        eprintln!(
+            "skyforge: measurements hashed_objects={} hashed_bytes={} copied_objects={} copied_bytes={} object_links={} alias_links={}",
+            HASHED.load(Ordering::Relaxed),
+            HASH_BYTES.load(Ordering::Relaxed),
+            COPIED.load(Ordering::Relaxed),
+            COPY_BYTES.load(Ordering::Relaxed),
+            LINKS.load(Ordering::Relaxed),
+            ALIASES.load(Ordering::Relaxed),
+        );
+    }
     let mut mem = PROCESS_MEMORY_COUNTERS_EX::default();
     let size = size_of_val(&mem) as u32;
     mem.cb = size;

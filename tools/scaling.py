@@ -151,6 +151,10 @@ def experiment(args):
         if args.graph_writes != "checkpoint" or args.object_batch in (None, "control"):
             raise ValueError("--borrow-bitcode requires checkpoint writes and a batched backend")
         options["SKYFORGE_BORROW_BITCODE"] = "1"
+    if getattr(args, "resume_checkpoint", False):
+        if (args.graph_writes, args.stage_objects, args.object_batch) != ("checkpoint", "digest", "retain"):
+            raise ValueError("--resume-checkpoint requires checkpoint writes and retained digest staging")
+        options["SKYFORGE_RESUME_CHECKPOINT"] = "1"
     if args.isolate_cgu:
         options["SKYFORGE_CGU_ISOLATION"] = args.isolate_cgu
     if args.cgu_groups:
@@ -513,6 +517,10 @@ def worker(cfg):
                         if any(tasks):
                             usage["backend_tasks"] = tasks
                             phase_costs.check_tasks(usage)
+                    if "SKYFORGE_INPUT_IO" in cfg["options"]:
+                        import input_costs
+                        usage["input_costs"] = [measurement(out, *input_costs.FIELDS) for out in outputs]
+                        input_costs.check(usage, len(trees))
                 if "SKYFORGE_METADATA_VIEW" in cfg["options"] and case != "unchanged":
                     usage["metadata_views"] = [metadata_counters(out) for out in outputs]
                     check_views(usage["metadata_views"], len(trees), cfg["options"]["SKYFORGE_METADATA_VIEW"])
@@ -797,6 +805,10 @@ def run(args):
     options.update(experiment(args))
     if args.phase_profile:
         options["SKYFORGE_PHASE_PROFILE"] = "1"
+    if args.input_io:
+        if not args.phase_profile or args.object_batch in (None, "control"):
+            raise ValueError("--input-io requires --phase-profile and active --object-batch")
+        options["SKYFORGE_INPUT_IO"] = "1"
     if args.release_graph:
         options["SKYFORGE_RELEASE_GRAPH"] = "early"
     if args.compact_resolver:
@@ -1192,6 +1204,14 @@ def summaries(path):
             raise ValueError(f"unexpected HIR owner measurements in {path}: {key}")
         if owners:
             check_owners(row["owner_hashes"], count, owner_mode)
+        inputs = edited and row["mode"] == "session" and "SKYFORGE_INPUT_IO" in info.get("session_options", {})
+        if inputs != ("input_costs" in row):
+            raise ValueError(f"unexpected object I/O measurements in {path}: {key}")
+        if inputs:
+            import input_costs
+            if "compiler_phases" not in row or "object_batches" not in row:
+                raise ValueError(f"object I/O requires batch and phase measurements in {path}: {key}")
+            input_costs.check(row, count)
         views = edited and row["mode"] == "session" and view_mode is not None
         if views != ("metadata_views" in row):
             raise ValueError(f"unexpected metadata view data in {path}: {key}")
@@ -1261,6 +1281,10 @@ def summaries(path):
                 if "owner_hashes" in group[0]:
                     for field in OWNER_FIELDS:
                         stats[field] = sum(s[field] for r in group for s in r["owner_hashes"])
+                if "input_costs" in group[0]:
+                    import input_costs
+                    for field in input_costs.FIELDS:
+                        stats[field] = sum(s[field] for r in group for s in r["input_costs"])
                 if "phase_limits" in group[0]:
                     limits = [sample for r in group for sample in r["phase_limits"]]
                     waits = [s["phase_wait_us"] for s in limits]
@@ -1354,6 +1378,8 @@ def main():
                          help="reuse the parent span and definition hash while fingerprinting a single HIR owner")
     measure.add_argument("--phase-profile", action="store_true",
                          help="record isolated compiler memory, CPU and wall clocks at phase boundaries")
+    measure.add_argument("--input-io", action="store_true",
+                         help="count native object hashes, copies and hardlinks during batched staging")
     measure.add_argument("--release-graph", action="store_true",
                          help="drop the incremental dependency graph when leaving the compiler context")
     measure.add_argument("--compact-resolver", action="store_true",
@@ -1383,6 +1409,8 @@ def main():
                            help="batch copies of post-ThinLTO objects in the experimental driver")
         phase.add_argument("--borrow-bitcode", action="store_true",
                            help="use guarded pre-LTO inputs during deferrals (build_experiment.py --bitcode)")
+        phase.add_argument("--resume-checkpoint", action="store_true",
+                           help="continue a retained checkpoint interval when restarting a session")
         phase.add_argument("--isolate-cgu", choices=("control", "one"),
                            help="give one changed function a private unit in a full partition")
         phase.add_argument("--cgu-groups", choices=GROUP_LAYOUTS,
