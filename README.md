@@ -29,7 +29,7 @@ Use the same command in each checkout. Scheduling works in any Cargo project. Th
 
 If dependencies include generated Rust files under checkout-specific paths, you can also opt into `cargo skyforge share --remap-dependencies test --release --no-run`. This applies the same prefix list to otherwise unmapped compiler invocations, including build scripts and procedural macros. It can change the paths those programs observe. The first run uses a separate target directory and rebuilds dependencies. Existing Cargo flags and custom path maps are preserved.
 
-On local Windows NTFS with x64 MSVC rustc 1.100.1, the [bitcode sharing experiment](docs/tuning.md#keeping-unchanged-bitcode-without-copying-it) can reduce first-build writes. It is opt-in because peak memory increased in our Cargo benchmark.
+On local Windows NTFS with x64 MSVC rustc 1.100.1, [sharing unchanged bitcode](docs/tuning.md#keeping-unchanged-bitcode-without-copying-it) reduced first-build writes but raised peak memory. [Queuing setup](docs/tuning.md#queuing-setup-for-a-shared-donor) kept the peak near the copying baseline in a three-checkout trial. Both features are opt-in.
 
 ## Repeat tests in a session
 

@@ -44,6 +44,24 @@ class Scaling(unittest.TestCase):
         with self.assertRaises(ValueError):
             seeds.check_stock(details, 1, "borrowed", 12345)
 
+    def test_only_first_use_of_shared_bitcode_can_queue(self):
+        import bench_seeds as seeds
+        source = BASE / "tuning/guard256-queue4jobs3.jsonl"
+        fork, borrow = seeds.summaries(source)
+        self.assertNotIn("setup_wait_ms", fork)
+        self.assertGreater(borrow["setup_wait_ms"], 0)
+        data = [json.loads(line) for line in source.read_bytes().splitlines()]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "bad-grant.jsonl"
+            for i, change in ((0, dict(queue_seeds=False)), (1, dict(seed_wait_us=[1, 2, 3])),
+                              (2, dict(seed_wait_us=[3])), (2, dict(seed_wait_us=[0, 1, False])),
+                              (2, dict(seed_wait_us=[1, 2, -1])), (2, dict(seed_wait_us=None))):
+                bad = data.copy()
+                bad[i] = dict(data[i], **change)
+                path.write_text("\n".join(map(json.dumps, bad)), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    list(seeds.summaries(path))
+
     def test_seed_follow_up_needs_a_warm_private_candidate(self):
         import bench_seeds as seeds
         source = BASE / "tuning/guard256-thin-warm3.jsonl"

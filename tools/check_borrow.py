@@ -26,6 +26,7 @@ def check(root, wrapper, thin):
     for tree in trees:
         (tree / "out").mkdir(parents=True)
     env.update(SKYFORGE_TRACE="1", SKYFORGE_INTERNAL_STORE=str(store),
+               SKYFORGE_QUEUE_SEEDS="1" if thin else "0",
                SKYFORGE_PORT=str(compare.port()), SKYFORGE_IDLE_SECS="2",
                SKYFORGE_LINK_JOBS="4", SKYFORGE_JOBS="4", SKYFORGE_BORROW_METADATA="thin" if thin else "1",
                SKYFORGE_INTERNAL_ROOTS=os.pathsep.join(map(str, trees)))
@@ -75,6 +76,8 @@ pub fn pause(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
                 or broken and "E0308" not in log):
             raise RuntimeError(f"unexpected {mode} result {proc.returncode}: {log[-1600:]}")
         if mode == "borrowed":
+            if bool(measurement(log, "seed_queue_us")) != thin:
+                raise RuntimeError("unexpected seed queue state")
             sample = measurement(log, "seed_prepare_us", "metadata_borrowed_bytes")
             published = measurement(log, "private_checkpoint")
             if not sample or sample["metadata_borrowed_bytes"] != size or published != (
@@ -88,6 +91,7 @@ pub fn pause(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
                                             cwd=tree, env=child, text=True)
             if "1 passed" not in tests:
                 raise RuntimeError(tests)
+        return log
 
     finish(start(0), "producer")
     base, = store.glob("unit-*/base-*")
@@ -165,10 +169,13 @@ pub fn pause(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
                  for p in histories for f in bits)
     if bool(shared) != thin:
         raise RuntimeError("unexpected bitcode identities after publication")
-    finish(start(1, bias=11), "private")
+    warm_log = finish(start(1, bias=11), "private")
+    if measurement(warm_log, "seed_queue_us") is not None:
+        raise RuntimeError("warm private build waited for a donor")
     finish(start(1, bias=12, broken=True), "private", broken=True)
     finish(start(1, bias=1), "private")
-    finish(start(3, bias=12), "borrowed")
+    finish(start(3, bias=12, SKYFORGE_PORT=str(compare.port()),
+                 SKYFORGE_LINK_JOBS="1", SKYFORGE_JOBS="1"), "borrowed")
     verify(3)
     with (previous / METADATA[0]).open("r+b"):
         finish(start(4), "private")

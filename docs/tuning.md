@@ -1437,6 +1437,63 @@ python @four > target/guard256-pin4jobs3.jsonl
 python tools/bench_seeds.py --summarize target/guard256-thin-warm3.jsonl
 ```
 
+#### Queuing setup for a shared donor
+
+To spread out the initial memory peaks without sleeping, combine
+`SKYFORGE_QUEUE_SEEDS=1` and `SKYFORGE_BORROW_METADATA=thin`. Both are
+experimental and off by default. This uses the same eligibility checks,
+trusted local NTFS store and compiler pin as the previous experiment.
+Dependency remapping is a separate opt-in that can change absolute
+paths in the program.
+
+The wrapper asks the existing broker for one slot keyed to the donor
+while preparing a candidate. It releases the slot **before** requesting
+normal compiler admission. Even a single-slot broker can progress.
+Different donors need no common key. If there is no grant, normal
+admission still works. A key never authorizes a cache hit. The compiler
+and all candidate checks still run. Already-private builds skip the queue.
+With tracing on, `seed_queue_us` measures waiting for the setup grant
+and `seed_prepare_us` measures the work that follows. `admission_us`
+covers the subsequent request for compiler capacity.
+
+Three simultaneous checkouts, stock rustc 1.100.1, one separate donor
+and four paired edits per job limit. Both paths used the same warm
+dependencies and wrapper path mappings. These are per-wave medians
+except for the sum of the four wall times. The peak and integral are
+sampled private resident memory for the build processes. Tests ran
+outside the timing window.
+
+| Jobs per Cargo | Build | Wall s | Sum s | Job CPU s | Compiler CPU s | Peak GiB | GiB·s | Logical writes MiB |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| [4](results/windows/tuning/guard256-queue4jobs3.jsonl) | Copy | 11.84 | 47.57 | 68.60 | 61.59 | 2.11 | 12.96 | 892 |
+| 4 | Queue and borrow | 10.73 | 43.21 | 68.20 | 61.75 | 2.08 | 11.93 | 442 |
+| [6](results/windows/tuning/guard256-queue-warm3.jsonl) | Copy | 11.43 | 45.77 | 76.83 | 70.15 | 2.11 | 12.52 | 892 |
+| 6 | Queue and borrow | 10.27 | 41.05 | 76.06 | 69.89 | 2.09 | 11.56 | 442 |
+| 6 | Next private edit after copy | 6.06 | 24.25 | 19.44 | 13.87 | 2.07 | 5.83 | 432 |
+| 6 | Next private edit after borrow | 6.10 | 24.40 | 20.08 | 14.28 | 2.07 | 5.86 | 432 |
+
+With six jobs, waiting for setup took a median 268 ms and preparation
+itself took 185 ms. The three test compilers started 367–379 ms apart
+from first to last. In the copy arm the spread was at most 10 ms. The
+earlier unqueued borrow reached 2.27 GiB and finished in 10.07 s in a
+separate run. A lower observed peak can come at a latency cost. The
+current pairs compare **both** queueing and borrowing against copying.
+They do not isolate the effect of queueing alone.
+
+All eight queued first builds kept 747 of 768 bitcode identities and
+609 of 768 native object identities. A subsequent edit in each of the
+six-job pairs took no setup grants. There was no warm speedup. The
+small CPU differences varied by configuration. The clear improvement
+here is the reduction in transferred bytes on the first build.
+
+Use the same prepared fixture, wrapper, `$four` and `$stock` arguments.
+
+```powershell
+python @four --borrow-bitcode --queue-seeds > target/guard256-queue4jobs3.jsonl
+python @stock --wrapper-maps --borrow-bitcode --queue-seeds --follow-up > target/guard256-queue-warm3.jsonl
+python tools/bench_seeds.py --summarize target/guard256-queue-warm3.jsonl
+```
+
 ### Opening the previous graph without a private copy
 
 Rust's pinned Windows file mapping for incremental state reserves private

@@ -226,6 +226,9 @@ def summaries(path):
         raise ValueError("incompatible compiler setup")
     alternative = "borrowed" if stock else "direct"
     transfers = info.get("expected_seed_transfers")
+    queued = info.get("queue_seeds", False)
+    if type(queued) is not bool or queued and not info.get("borrow_bitcode"):
+        raise ValueError("inconsistent preparation queue")
     if (type(info.get("borrow_bitcode", False)) is not bool
             or transfers is not None and (not stock or not isinstance(transfers, dict))
             or info.get("borrow_bitcode", False) != bool((transfers or {}).get("seed_bitcode_links"))):
@@ -259,6 +262,14 @@ def summaries(path):
         tests.add(row["tests_sha256"])
         if stock:
             check_stock(row, count, mode, info["metadata_bytes"], transfers)
+            if queued and mode == "borrowed":
+                times = row.get("seed_wait_us", [])
+                if (not isinstance(times, list) or len(times) != count
+                        or any(type(t) is not int or t < 0 for t in times)):
+                    raise ValueError("missing preparation grant")
+                measured["setup_wait_ms"] = median(times) / 1000
+            elif "seed_wait_us" in row:
+                raise ValueError("unexpected preparation grant")
             if transfers is not None and mode == "borrowed":
                 if row["same_bitcode"] > count * transfers["seed_bitcode_links"]:
                     raise ValueError("more shared bitcode than links")
@@ -283,6 +294,8 @@ def summaries(path):
         result["include_producer"] = info.get("include_producer", True)
         result["remap_dependencies"] = info.get("remap_dependencies", False)
         result["wrapper_maps"] = info.get("wrapper_maps", False)
+        if queued and mode == "borrowed":
+            result["setup_wait_ms"] = median(s["setup_wait_ms"] for s in samples)
         result["cargo_jobs"] = info.get("cargo_jobs")
         if stock:
             result["prepare_ms"] = median(s["prepare_ms"] for s in samples)
@@ -333,6 +346,8 @@ def run(args):
         raise ValueError("--follow-up needs a stock wrapper and two edit numbers per pair")
     if args.borrow_bitcode and not stock:
         raise ValueError("--borrow-bitcode needs a stock wrapper")
+    if args.queue_seeds and not args.borrow_bitcode:
+        raise ValueError("--queue-seeds needs --borrow-bitcode")
     if stock:
         if args.observe or args.lean or args.graph_read != "control":
             raise ValueError("unmodified rustc cannot report compiler experiment counters")
@@ -428,7 +443,7 @@ def run(args):
                  donor_mir=donor_mir, cargo_jobs=args.cargo_jobs,
                  remap_dependencies=args.remap_dependencies or args.wrapper_maps, wrapper_maps=args.wrapper_maps,
                  stock=stock, metadata_bytes=size, follow_up=args.follow_up,
-                 borrow_bitcode=args.borrow_bitcode, expected_seed_transfers=transfers,
+                 borrow_bitcode=args.borrow_bitcode, expected_seed_transfers=transfers, queue_seeds=args.queue_seeds,
                  baseline_bytes=sum(v[1] for v in snapshot.values()))
         meter = Meter(CpuProfile(), timeline=True)
         alternative = "borrowed" if stock else "direct"
@@ -449,6 +464,8 @@ def run(args):
                     "1" if mode == alternative else "0")
                 if mode == "borrowed" and args.borrow_bitcode:
                     child["SKYFORGE_BORROW_METADATA"] = "thin"
+                    if args.queue_seeds:
+                        child["SKYFORGE_QUEUE_SEEDS"] = "1"
 
                 def invoke(tree):
                     return oss.timed_test(tree, dict(child, SKYFORGE_INTERNAL_SOURCE=str(tree)), command)
@@ -470,6 +487,11 @@ def run(args):
                     check_frontend(stats, len(trees))
                 reads, selected = [], []
                 if stock:
+                    waits = [scaling.measurement(out, "seed_queue_us") for out in outputs]
+                    if mode == "borrowed" and args.queue_seeds:
+                        stats["seed_wait_us"] = [s["seed_queue_us"] for s in waits]
+                    elif any(waits):
+                        raise RuntimeError("unexpected seed queue")
                     stats.update(preparation=[scaling.measurement(out, "seed_prepare_us", "metadata_borrowed_bytes")
                                               for out in outputs],
                                  seed_transfers=[scaling.measurement(out, *SEED_FIELDS) for out in outputs],
@@ -516,7 +538,8 @@ def run(args):
                     warm.update(mode=mode, trial=trial, scenario="edit", edit=next_edit,
                                 private_candidates=sum(bool(re.search(
                                     r"^skyforge: candidate .+ source=private(?:\s|$)", log, re.M)) for log in logs),
-                                seed_preparations=sum("seed_prepare_us=" in log for log in logs))
+                                seed_preparations=sum("seed_prepare_us=" in log or "seed_queue_us=" in log
+                                                      for log in logs))
                     if warm["private_candidates"] != len(trees) or warm["seed_preparations"]:
                         raise RuntimeError("follow-up unexpectedly initialized a new history")
                     confirm(warm, [oss.image(tree, target, log) for tree, log in zip(trees, logs)])
@@ -546,6 +569,8 @@ if __name__ == "__main__":
                         help="compare metadata links with copies using this wrapper and stock rustc")
     parser.add_argument("--borrow-bitcode", action="store_true",
                         help="also borrow bitcode in a separate pinned stock-compiler history")
+    parser.add_argument("--queue-seeds", action="store_true",
+                        help="serialize preparation of borrowed bitcode from the same donor")
     parser.add_argument("--follow-up", action="store_true",
                         help="also measure the next edit independently in every stock private history")
     paths = parser.add_mutually_exclusive_group()

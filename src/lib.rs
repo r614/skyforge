@@ -286,7 +286,8 @@ fn wrapper(compiler: &OsStr, original: &[OsString]) -> io::Result<ExitCode> {
         }
     }
     let trace = compiling && variable("SKYFORGE_TRACE").is_some();
-    let start = trace.then(std::time::Instant::now);
+    let mut start = trace.then(std::time::Instant::now);
+    let mut prepared = None;
 
     // Cargo probes rustc for target information before any real compilation.
     let _lease = if compiling {
@@ -304,6 +305,24 @@ fn wrapper(compiler: &OsStr, original: &[OsString]) -> io::Result<ExitCode> {
             && (inner.is_none() || bypass)
             && runtime::phased(compiler)
             && variable("SKYFORGE_PHASE_LINK").as_deref() == Some(OsStr::new("1"));
+        prepared = plan.as_mut().and_then(|p| {
+            let setup = p.setup_key()?;
+            let begin = trace.then(std::time::Instant::now);
+            // Release before requesting compiler capacity, even on a
+            // single-slot broker. Scheduling failure uses normal admission.
+            let _guard = broker::acquire(owner, setup, false, false).ok()?;
+            if let Some(begin) = begin {
+                eprintln!(
+                    "skyforge: measurements seed_queue_us={}",
+                    begin.elapsed().as_micros()
+                );
+            }
+            // admit can prepare a directory without returning a driver
+            // argument. Remember either result to avoid a second attempt.
+            let seed = p.admit(cmd.get_program());
+            start = trace.then(std::time::Instant::now);
+            Some(seed)
+        });
         match broker::acquire(owner, key, heavy && !phased, seed) {
             Ok(lease) => {
                 if phased {
@@ -327,7 +346,7 @@ fn wrapper(compiler: &OsStr, original: &[OsString]) -> io::Result<ExitCode> {
     let admission = start.map(|s| s.elapsed());
     // Keep a rewritten response file alive until the compiler exits.
     let _response = if let Some(p) = &mut plan {
-        let seed = p.admit(cmd.get_program());
+        let seed = prepared.unwrap_or_else(|| p.admit(cmd.get_program()));
         match args::Response::append(&mut cmd, &p.args, expanded.is_some(), seed.as_deref()) {
             Ok(file) => file,
             Err(e) => {

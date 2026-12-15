@@ -541,6 +541,31 @@ impl Plan {
     }
 
     #[cfg(windows)]
+    fn thin_dir(&self) -> Option<PathBuf> {
+        let count = borrow::units(&self.args)?;
+        Some(
+            self.dir
+                .with_extension(format!("thin-20ddd0171-v1-{count}")),
+        )
+    }
+
+    // An advisory scheduling key only. admit() still verifies the compiler,
+    // the private lineage and all shared files after the broker grants it.
+    pub fn setup_key(&self) -> Option<u64> {
+        #[cfg(windows)]
+        if self.cold_key == 0
+            && variable("SKYFORGE_QUEUE_SEEDS").as_deref() == Some(OsStr::new("1"))
+            && variable("SKYFORGE_BORROW_METADATA").as_deref() == Some(OsStr::new("thin"))
+            && self.seed_layout()
+            && !self.thin_dir()?.is_dir()
+            && self.baseline.is_dir()
+        {
+            return Some(fingerprint(("thin-prepare-v1", &self.baseline)).max(1));
+        }
+        None
+    }
+
+    #[cfg(windows)]
     fn borrow_metadata(&mut self, compiler: &OsStr, thin: bool) -> Option<&'static str> {
         if !thin
             && (variable("SKYFORGE_BORROW_METADATA").as_deref() != Some(OsStr::new("1"))
@@ -582,10 +607,7 @@ impl Plan {
         let thin = if variable("SKYFORGE_BORROW_METADATA").as_deref() == Some(OsStr::new("thin"))
             && self.stock_session(compiler)
         {
-            let count = borrow::units(&self.args)?;
-            let path = self
-                .dir
-                .with_extension(format!("thin-20ddd0171-v1-{count}"));
+            let path = self.thin_dir()?;
             if !seed_path(&path) {
                 return None;
             }
