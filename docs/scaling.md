@@ -8,6 +8,98 @@ cargo test --release --offline --locked -p cargo --lib --no-run
 
 The command selects Cargo's library test target. Each worktree has a private, fully warmed target directory for each of three modes. Plain Cargo and Cargo with sccache use the toolchain's normal job limits. Skyforge uses `skyforge session test` with the same flags. All three set `CARGO_BUILD_INCREMENTAL=true`. This enables incremental release builds and avoids sccache rejecting `CARGO_INCREMENTAL=1`. The project configuration, including its checkout-specific environment variable, is unchanged.
 
+## Retained objects on function edits
+
+On Windows 11 with 24 logical CPUs and 32 GB RAM, the [retained
+experiment](#retained-objects-and-stable-linker-filenames) finished
+a median warm wave **1.54×, 1.66× and 1.79×** faster than unrestricted
+incremental Cargo at 3, 5 and 10 worktrees. Each worktree changed a
+function to return a different result. The [regular session](#updated-measurements)
+has a separate comparison below.
+
+These runs use Rust 1.100.1 and sccache 0.18.0. Only Skyforge uses
+a custom rustc build, a complete checkpoint every sixth edit, persistent
+object names and incremental MSVC linking. **Development linking changes
+the output.** It disables dead-code removal and identical code folding
+and roughly triples the test executable size. Use normal release builds
+for production validation.
+
+Median seconds and GiB per edited wave. CPU columns are measured process
+times. Job CPU includes all descendants. Private WS is the sampled peak
+of resident private pages. Commit is the sampled peak of private bytes.
+Job peak is the Windows Job high-water mark across the entire arm,
+including opening and unchanged requests.
+
+| Trees | Mode | Wall | Job CPU | rustc CPU | Cargo CPU | Link CPU | Private WS | Commit | Job peak |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [3](results/windows/tuning/retained256-wide3.jsonl) | Cargo | 5.53 | 19.22 | 14.59 | 1.75 | 2.53 | 2.07 | 3.41 | 3.45 |
+|  | sccache | 5.60 | 19.40 | 14.79 | 1.73 | 2.46 | 2.08 | 3.42 | 3.46 |
+|  | Skyforge | 3.58 | 11.23 | 9.42 | 0.99 | 0.75 | 1.64 | 2.15 | 2.36 |
+| [5](results/windows/tuning/retained256-wide5.jsonl) | Cargo | 7.64 | 37.59 | 28.95 | 3.27 | 4.82 | 3.35 | 5.57 | 5.62 |
+|  | sccache | 7.76 | 38.07 | 29.02 | 3.23 | 4.90 | 3.36 | 5.59 | 5.67 |
+|  | Skyforge | 4.61 | 23.84 | 20.00 | 1.95 | 1.49 | 2.79 | 3.64 | 3.85 |
+| [10](results/windows/tuning/retained256-wide10.jsonl) | Cargo | 11.99 | 103.38 | 76.27 | 9.21 | 16.10 | 6.70 | 11.08 | 11.26 |
+|  | sccache | 12.26 | 104.91 | 77.33 | 8.84 | 16.45 | 6.59 | 11.03 | 11.20 |
+|  | Skyforge | 6.69 | 64.59 | 54.02 | 6.09 | 3.22 | 5.29 | 6.99 | 7.38 |
+
+Opening is a separate edit on warm targets with new processes. Percentiles
+pool individual commands in the next six edits. Unchanged is the median
+wave immediately after an edit. Totals cover those six edits only, in
+seconds. Retained is median private commitment between requests in MiB.
+
+| Trees | Mode | Opening | p50 | p95 | p99 | Unchanged | Wall total | CPU total | rustc total | Retained |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 3 | Cargo | 6.25 | 5.51 | 5.62 | 5.62 | 1.08 | 33.24 | 114.89 | 87.39 | 0.00 |
+|  | sccache | 6.17 | 5.56 | 5.78 | 5.78 | 1.09 | 33.75 | 115.44 | 87.94 | 7.27 |
+|  | Skyforge | 6.29 | 3.55 | 4.06 | 4.06 | 0.37 | 21.88 | 70.42 | 59.38 | 136.28 |
+| 5 | Cargo | 8.28 | 7.46 | 7.92 | 7.92 | 1.60 | 46.13 | 226.58 | 173.84 | 0.00 |
+|  | sccache | 8.18 | 7.50 | 7.90 | 7.91 | 1.60 | 46.32 | 228.78 | 174.20 | 7.69 |
+|  | Skyforge | 8.40 | 4.57 | 5.27 | 5.28 | 0.45 | 28.40 | 148.94 | 126.30 | 226.25 |
+| 10 | Cargo | 13.66 | 11.88 | 12.50 | 12.67 | 3.07 | 73.12 | 626.14 | 462.22 | 0.00 |
+|  | sccache | 13.57 | 12.10 | 12.40 | 12.47 | 3.06 | 73.32 | 629.27 | 463.73 | 9.16 |
+|  | Skyforge | 23.73 | 6.55 | 8.26 | 8.28 | 0.73 | 41.68 | 406.97 | 344.62 | 447.45 |
+
+The ten-worktree Skyforge waves took 6.84, 6.57, 6.61, 6.65, 6.73 and
+8.28 s. The last wave saved a full checkpoint. Total CPU fell **35%**
+and median peak private resident memory fell **21%** versus Cargo.
+Integrated private working set fell from 226.51 to 120.49 GiB·s over
+the six waves. Windows Job logical reads and writes per median wave
+fell from 1,049 and 1,438 MiB to 476 and 1,084 MiB. These counts
+include cached I/O. See the [measurement details](#reading-the-data).
+
+**Opening was slower.** At ten worktrees the first five links took
+about nine to ten seconds while the next five compilers waited for
+slots. The job used 0.48 CPU seconds in a 4.62 s interval inside this
+stall. Its cause is unknown. Including that command plus all six
+edits gives 86.78 s for Cargo, 86.88 s for sccache and 65.41 s for
+Skyforge. After each wave the ten sessions kept about 447 MiB
+committed until shutdown.
+
+All 324 timed edits passed the separate value check. Each of the
+54 final executables passed the same 187 tests. All 108 sccache
+requests for the edited crate were uncacheable. The [storage
+scan](results/windows/tuning/retained256-storage.jsonl) counted
+10.36 GB logical and 10.16 GB unique for Cargo targets, and
+11.38 GB logical and 11.12 GB unique for Skyforge targets. The
+separate caches include earlier runs. Avoiding copies did not offset
+the extra linker storage.
+
+### How much is left after avoiding copies?
+
+Across the 60 ten-way Skyforge edits, LINK reused 15,180 existing
+object names. Of those, 5,940 needed a content comparison across
+different file identities. On the 50 edits that deferred publication,
+the backend used 12,750 [original ThinLTO inputs](tuning.md#using-the-original-thinlto-bitcode)
+directly. These are input counts. They do not measure CPU savings.
+
+The median object preparation span was **85 ms per compiler**.
+The medians from parsing through expansion and from expansion through
+analysis were 2.50 s and 1.45 s respectively. Combined, those two
+intervals consumed a median **38.07 CPU seconds** per ten-way wave.
+A 10× result here would allow 1.20 s for the whole wave, at most
+28.8 CPU seconds even with all 24 threads busy. That requires avoiding
+substantial compiler frontend work as well.
+
 ## Updated measurements
 
 On Windows 11 with an i9-12900K, 24 logical CPUs and 32 GB RAM, the
@@ -845,8 +937,12 @@ cost entirely.
 ```powershell
 $runner = 'tools/bench_warm.py','cargo','--root','target/sf-scale','--prepared',
           '--batch','2','--rounds','6','--widths','3','5','10','--timeline'
+python tools/scaling.py prime --root target/sf-scale --count 3 --batch 2 --incremental-link
+if ($LASTEXITCODE) { throw 'Function priming failed' }
 python @runner --study retained --first-edit 8400
 if ($LASTEXITCODE) { throw 'Function comparison failed' }
+python tools/scaling.py prime --root target/sf-scale --count 3 --batch 2 --incremental-link
+if ($LASTEXITCODE) { throw 'Module priming failed' }
 python @runner --study slots --first-edit 8450
 ```
 

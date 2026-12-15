@@ -1,5 +1,21 @@
 # Skyforge performance log
 
+## Avoiding repeated object and bitcode copies, 2026-12-15
+
+On Cargo's library tests, the [Windows development compiler](scaling.md#retained-objects-on-function-edits)
+took 3.58, 4.61 and 6.69 s to build one-function edits in 3, 5 and 10
+worktrees concurrently. Unrestricted incremental Cargo took 5.53, 7.64
+and 11.99 s. Adding sccache gave 5.60, 7.76 and 12.26 s. Medians cover
+six warm edits through linking with `--no-run`. All programs were
+checked separately.
+
+At ten worktrees this saved 35% of CPU time across the six edits and
+cut median peak private working set from 6.70 to 5.29 GiB. The opening
+command on warm targets took 23.73 s versus Cargo's 13.66 s. Including
+it yields 65.41 s versus 86.78 s. The ten sessions kept 447 MiB of
+private commitment between builds. This experiment changes linker
+optimizations and needs more disk space.
+
 ## Concurrent warm builds through linking, 2026-12-14
 
 In the [three-way comparison](scaling.md#updated-measurements), each
