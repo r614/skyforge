@@ -156,16 +156,18 @@ test programs separately.
   for sccache. Total CPU fell 24% over six edits to the same function.
   Moving between functions can trigger full links. This development
   setting changes linker optimizations and roughly triples image size.
-* With ten worktrees and [five compiler slots](docs/tuning.md#changing-only-the-temporary-filename),
-  the experimental driver and incremental linker used 36% less total CPU
-  and halved median peak private memory. Median wall time went from
-  15.85 to 12.29 seconds.
+* With ten worktrees and [five compiler slots](docs/scaling.md#the-same-five-slots-on-ordinary-edits),
+  the experimental compiler used 41% less total CPU than unrestricted
+  Cargo and halved median peak private memory. Median wall time went
+  from 12.64 to 10.33 seconds.
 * When every worktree [added or removed a Rust module](docs/scaling.md#adding-or-removing-a-module),
   an experimental compiler kept unrelated code in its previous codegen
   units. At ten worktrees, median wall time fell from 40.26 to 10.68
   seconds. With [incremental linking and the shared layout](docs/scaling.md#keeping-a-link-incremental-across-module-edits)
   another run took 10.30 seconds versus 41.95 for Cargo and 41.28
-  for sccache. Ordinary edits inside a function saw much smaller gains.
+  for sccache. With [three compiler slots](docs/scaling.md#resource-cost-with-ten-simultaneous-requests)
+  Skyforge used 91% less total CPU than Cargo and finished 2.20× faster
+  on this workload. Ordinary edits inside a function saw smaller gains.
 
 After [setting up the benchmark](docs/scaling.md#reproduce), run
 `python tools/bench_warm.py cargo --root target/sf-scale`.

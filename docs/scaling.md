@@ -452,6 +452,94 @@ used 99.76 CPU seconds at the median, before allowing for Cargo, the
 linker or work that runs serially. The [ordinary edit measurements](#updated-measurements)
 have a much smaller time budget.
 
+### Resource cost with ten simultaneous requests
+
+All ten worktrees started together. The additional limit applies only
+to Skyforge compiler admission. Each pair ran four matched module-edit
+waves against a fresh measurement of unrestricted warm Cargo. The
+Skyforge compiler combined the shared placement hint with incremental
+MSVC links and delta staging. Each warm edit ran one compiler and one
+top-level linker per worktree. All 240 edited commands passed the value
+check and all 60 final programs passed the same 187 tests.
+
+Wall, CPU and the two sampled memory columns are per-wave medians.
+The [job peak](#reading-the-data) covers the whole run. All times are in
+seconds and memory is in GiB. The links contain individual observations.
+
+| Skyforge slots | Mode | Wall | Job CPU | rustc CPU | Link CPU | Private | Working set | Job peak |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| [Default](results/windows/tuning/delta256-stock10.jsonl) | Cargo | 39.94 | 725.95 | 698.57 | 15.00 | 11.67 | 8.92 | 11.86 |
+| | Skyforge | 9.98 | 108.81 | 98.10 | 4.17 | 10.60 | 7.78 | 10.69 |
+| [5](results/windows/tuning/delta256-bound10.jsonl) | Cargo | 40.02 | 724.81 | 697.49 | 15.20 | 11.64 | 8.85 | 12.01 |
+| | Skyforge | 12.82 | 83.38 | 73.24 | 3.52 | 5.64 | 4.40 | 5.68 |
+| [3](results/windows/tuning/delta256-lean10.jsonl) | Cargo | 39.81 | 726.80 | 699.30 | 14.34 | 11.69 | 8.93 | 11.93 |
+| | Skyforge | 18.12 | 63.44 | 54.55 | 2.65 | 3.58 | 2.97 | 3.63 |
+
+| Skyforge slots | Mode | Four edits, wall | Four edits, job CPU | Four edits, rustc CPU | Entry + four edits, wall |
+|---|---|---:|---:|---:|---:|
+| Default | Cargo | 159.47 | 2,904.83 | 2,794.22 | 199.07 |
+| | Skyforge | 39.88 | 436.84 | 394.20 | 62.82 |
+| 5 | Cargo | 160.06 | 2,899.00 | 2,789.34 | 173.65 |
+| | Skyforge | 51.21 | 333.31 | 293.27 | 67.58 |
+| 3 | Cargo | 160.77 | 2,908.17 | 2,797.64 | 174.41 |
+| | Skyforge | 82.42 | 253.27 | 217.44 | 104.01 |
+
+The default was fastest. Five slots halved peak memory and retained
+a 3.12× median wall speedup. With three slots Cargo used **11.48×**
+as much total CPU and **12.87×** as much compiler CPU. The median
+wall speedup was **2.20×**. Total wall speedup was 1.95×. The fourth
+Skyforge wave took 28.39 s. Between 2.61 and 13.32 s it used 0.64 CPU
+seconds. All ten compiler processes were present throughout that interval
+and none of the linkers were. The cause remains unknown.
+
+LLVM selected 250 or 252 copies out of 256 units in all three pairs.
+The CPU differences between the limits occurred with the same mix of
+LLVM decisions. At three slots, Skyforge retained a median 410 MiB
+between builds. The longest memory sampling gap in Cargo ranged from
+4.38 to 6.85 s across the three runs. In Skyforge it stayed below 0.40 s.
+
+To reproduce, run the following in order after the
+[compiler setup](#repeating-the-compiler-experiments) and preparation of
+all ten ordinary warm targets. Keep a compatible layout in the private
+Cargo home as in the `delta` study. The first pair started from the
+single-function fixture. Later pairs opened on the module fixture.
+
+```powershell
+$common = 'tools/scaling.py','run','--root','target/sf-scale','--modes','cargo','session',
+          '--count','10','--rounds','4','--cpu-profile','--timeline',
+          '--incremental-link','--stage-objects','delta','--cgu-groups','pool','--edit-pattern','module'
+python @common --first-edit 7720 > delta256-stock10.jsonl
+python @common --first-edit 7725 --jobs 5 > delta256-bound10.jsonl
+python @common --first-edit 7730 --jobs 3 > delta256-lean10.jsonl
+```
+
+#### The same five slots on ordinary edits
+
+Switching back to one function and running six waves with
+[periodic checkpoints and content naming](results/windows/tuning/fused256-lean10.jsonl)
+gave the following result. Both modes had to change back from the
+module fixture on entry. Each edited command ran the changed compiler
+unit and passed its oracle. All 20 final executables passed 187 tests.
+
+| Mode | Wall | CPU | rustc CPU | Link CPU | Private GiB | Working set GiB | Job peak GiB | Wall total | CPU total |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Cargo | 12.64 | 103.72 | 76.92 | 15.34 | 11.05 | 8.06 | 11.83 | 75.89 | 621.03 |
+| Skyforge | 10.33 | 60.52 | 46.94 | 3.41 | 5.47 | 4.09 | 5.74 | 62.60 | 365.55 |
+
+The first edited wave launched ten nested LINK processes after the
+opening build had generated 35 fresh objects per worktree. The next
+five waves launched none. All six edits staged 254 restored and two
+newly optimized objects per worktree. Total compiler CPU fell from
+457.78 to 300.36 s. Including entry brought wall time to 115.76 s for
+Cargo and 88.95 s for Skyforge. Five slots saved **41% of total edit
+CPU** and halved sampled private memory. For faster completion, the
+[default admission budget](#combining-incremental-links-with-periodic-checkpoints)
+is a better starting point.
+
+```powershell
+python tools/scaling.py run --root target/sf-scale --count 10 --rounds 6 --first-edit 7740 --modes cargo session --timeline --cpu-profile --graph-writes checkpoint --incremental-link --object-batch fused --stage-objects digest --jobs 5 > fused256-lean10.jsonl
+```
+
 ### One module change in ten worktrees
 
 In the [mixed comparison](results/windows/tuning/mixed256-wide10.jsonl),
