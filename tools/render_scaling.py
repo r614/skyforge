@@ -35,9 +35,9 @@ def compact(path):
     units = info.get("codegen_units")
     if pattern == "single" and units is None and not options:
         study = "local"
-    elif (info["project"] == "cargo" and pattern == "module" and units is None
+    elif (info["project"] == "cargo" and pattern in ("module", "mixed") and units is None
           and options == {"SKYFORGE_CGU_GROUPS": "caller"}):
-        study = "module"
+        study = pattern
     elif (info["project"] == "cargo" and pattern == "single" and units == 64
           and options == {"SKYFORGE_CGU_ISOLATION": "one"}):
         study = "function64"
@@ -104,7 +104,7 @@ def render(paths, *, collection=False):
     if not studies or (len(studies) != 1 and not collection):
         raise ValueError("expected a single study unless --collection is selected")
     result = [comparison(sorted(studies[study], key=lambda pair: pair[1][0]["agents"]))
-              for study in ("local", "module", "function64") if study in studies]
+              for study in ("local", "module", "mixed", "function64") if study in studies]
     return PAGE.replace("__DATA__", json.dumps(result, separators=(",", ":")).replace("<", "\\u003c"))
 
 
@@ -206,7 +206,7 @@ const modes={cargo:["Cargo","#38516c"],sccache:["sccache","#9f591f"],session:["S
 const cases={edit:"Edited",unchanged:"Unchanged",open:"First edit on entry"};
 let scenario="edit";
 let data,widths;
-const studyNames={local:"Local edit",module:"Add or remove a module",function64:"Isolate a function · 64 units"};
+const studyNames={local:"Local edit",module:"Add or remove a module",mixed:"One module change per wave",function64:"Isolate a function · 64 units"};
 for(const item of studies)$("study").add(new Option(studyNames[item.study],item.study));
 $("studyLabel").hidden=studies.length===1;
 function chooseStudy(){
@@ -229,6 +229,9 @@ $("description").textContent=data.project+" @ "+data.rev+"  /  Independent Git w
 if(data.study==="local")$("description").textContent+=" Each worktree changes the same function differently.";
 if(data.study==="module") {
  $("description").textContent+=" Each edit adds or removes a helper submodule. Skyforge runs an experimental compiler that tries to place new code with its caller. All three modes use the default codegen unit count.";
+}
+if(data.study==="mixed") {
+ $("description").textContent+=" One worktree adds or removes a helper submodule. The others change conditions inside existing functions. Skyforge runs the same experimental caller placement as the full module study.";
 }
 if(data.study==="function64") {
  $("description").textContent+=" All modes use 64 codegen units. Skyforge runs an experimental compiler that can isolate one edited function. Compare speeds within this profile.";

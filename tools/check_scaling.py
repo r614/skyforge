@@ -33,6 +33,11 @@ class Scaling(unittest.TestCase):
                         if reshape:
                             mask ^= 1 << site
                     self.assertEqual(rotating.values(index, 64, trial, reshape), (last, mask))
+        for n in (1, 3, 5, 10):
+            self.assertEqual([rotating.module_tree(n, t) for t in range(1, 4 * n + 1)],
+                             [i for i in range(n) for _ in range(2)] * 2)
+        with self.assertRaises(ValueError):
+            rotating.module_tree(3, 0)
 
     def test_rotation_restores_fixture_and_refuses_unrelated_changes(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -71,6 +76,21 @@ class Scaling(unittest.TestCase):
                         self.assertEqual(after[p.tests], before[p.tests])
                         stage(t)
                         self.assertEqual(state(), after)
+                        before = after
+                self.assertEqual(state(), contents)
+            for index in range(3):
+                with rotating.rotation(base, tree, p, original, index, 10, "mixed", 3) as stage:
+                    stage(0)
+                    before = state()
+                    for t in range(1, 13):
+                        stage(t)
+                        after = state()
+                        site = sources[rotating.site(index, t)]
+                        self.assertEqual([s for s in sources if after[s] != before[s]], [site])
+                        active = index == ((t - 1) // 2) % 3
+                        self.assertEqual(len(after[site]) != len(before[site]), active)
+                        self.assertEqual(b"mod implementation {" in after[site], active and t % 2 == 1)
+                        self.assertEqual(after[p.tests], before[p.tests])
                         before = after
                 self.assertEqual(state(), contents)
             with self.assertRaisesRegex(RuntimeError, "unexpected benchmark edit"):
@@ -343,7 +363,7 @@ class Scaling(unittest.TestCase):
                 render_scaling.render([control, path], collection=True)
 
     def test_canonical_study_commands(self):
-        for study in ("local", "module", "function64"):
+        for study in ("local", "module", "mixed", "function64"):
             with self.subTest(study=study), tempfile.TemporaryDirectory() as tmp:
                 args = SimpleNamespace(study=study, project="cargo", root=Path(tmp), batch=1,
                                        widths=[3, 5], rounds=6, first_edit=100, prepared=False,
@@ -364,7 +384,9 @@ class Scaling(unittest.TestCase):
                 for s in prime + timed:
                     self.assertEqual("--codegen-units" in s, study == "function64")
                     self.assertEqual("--timeline" in s, s[0] == "run")
-                    self.assertEqual("--cgu-groups" in s, s[0] == "run" and study == "module")
+                    self.assertEqual("--cgu-groups" in s, s[0] == "run" and study in ("module", "mixed"))
+                    if "--cgu-groups" in s:
+                        self.assertEqual(s[s.index("--edit-pattern") + 1], study)
                     self.assertEqual("--isolate-cgu" in s, s[0] == "run" and study == "function64")
 
     def test_linker_comparisons(self):
@@ -406,7 +428,8 @@ class Scaling(unittest.TestCase):
         data = list(map(json.loads, (BASE / "scale-3.jsonl").read_text("utf-8").splitlines()))
         for case in ("missing", "duplicate", "ran tests", "no compile", "bad clock",
                      "failed tests", "stale", "lost graph", "missing counter", "wrong site",
-                     "unrecorded sites", "missing placements", "wrong placement"):
+                     "unrecorded sites", "missing placements", "wrong placement", "wrong module tree",
+                     "unexpected module tree"):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as temp:
                 rows = copy.deepcopy(data)
                 edit = next(r for r in rows[1:] if r["mode"] == "session" and r["scenario"] == "edit")
@@ -434,6 +457,16 @@ class Scaling(unittest.TestCase):
                     edit["edited_sites"] = ["url"] * 3
                 elif case == "unrecorded sites":
                     rows[0]["edit_pattern"] = "rotate"
+                elif case == "unexpected module tree":
+                    edit["module_tree"] = 0
+                elif case == "wrong module tree":
+                    rows[0]["edit_pattern"] = "mixed"
+                    for sample in rows[1:]:
+                        if sample["scenario"] == "edit":
+                            sample["edited_sites"] = [
+                                rotating.SITES[rotating.site(i, sample["trial"])] for i in range(3)]
+                            sample["module_tree"] = rotating.module_tree(3, sample["trial"])
+                    edit["module_tree"] = (edit["module_tree"] + 1) % 3
                 elif case == "missing placements":
                     rows[0]["session_options"]["SKYFORGE_CGU_ISOLATION"] = "one"
                 elif case == "wrong placement":

@@ -337,6 +337,14 @@ This changes the item set and moves the following source lines.
 on odd rounds and restores the original body on even rounds. Each
 worktree changes a single source file on each timed edit.
 
+With `--edit-pattern mixed`, one worktree extracts a helper into a
+submodule and then restores its body on the next round. The other
+worktrees edit a condition and a value within an existing function.
+The module change moves to the next worktree every two rounds, starting
+at the first. The JSONL records its zero-based index as `module_tree`.
+Use `--study mixed` on the end-to-end runner for this workload with the
+experimental caller placement and default release codegen count.
+
 The checks run both inputs per function after each edited build. These
 experiments restore the primed sources and expected values on normal exit
 and on handled errors. They refuse to overwrite unexpected edits. Use a

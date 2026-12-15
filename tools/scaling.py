@@ -611,6 +611,8 @@ def run(args):
         row = json.loads(line)
         if stages and scenario == "edit":
             row["edited_sites"] = [rotating.SITES[rotating.site(i, trial)] for i in range(len(trees))]
+            if args.edit_pattern == "mixed":
+                row["module_tree"] = rotating.module_tree(len(trees), trial)
         row["min_volume_free_bytes_before"] = free
         if "tests_sha256" in row and results.setdefault(full, row["tests_sha256"]) != row["tests_sha256"]:
             raise RuntimeError("different successful tests across modes or trials")
@@ -623,7 +625,7 @@ def run(args):
             for index, tree in enumerate(trees):
                 stages.append(scope.enter_context(rotating.rotation(
                     args.root / "base", tree, project, original, index, args.first_edit,
-                    args.edit_pattern)))
+                    args.edit_pattern, len(trees))))
         for mode in args.modes:
             cfg = dict(project=info["project"], root=str(args.root), mode=mode,
                        trees=list(map(str, trees)), cpu_profile=args.cpu_profile,
@@ -723,7 +725,7 @@ def summaries(path):
     count = info["agents"]
     pattern = info.get("edit_pattern", "single")
     if (info["rounds"] < 1 or not 1 <= count <= 32 or not info["modes"]
-            or pattern not in ("single", "rotate", "reshape", "extract", "module")
+            or pattern not in rotating.PATTERNS
             or (pattern != "single" and info["project"] != "cargo")
             or len(set(info["modes"])) != len(info["modes"])
             or not set(info["modes"]).issubset(TARGETS)
@@ -754,6 +756,11 @@ def summaries(path):
                 raise ValueError(f"incorrect edit sequence in {path}: {key}")
         elif "edited_sites" in row:
             raise ValueError(f"unexpected edit sequence in {path}: {key}")
+        if pattern == "mixed" and row["scenario"] == "edit":
+            if row.get("module_tree") != rotating.module_tree(count, row["trial"]):
+                raise ValueError(f"incorrect module worktree in {path}: {key}")
+        elif "module_tree" in row:
+            raise ValueError(f"unexpected module worktree in {path}: {key}")
         if info.get("cpu_profile") and info["project"] == "cargo" and edited:
             check_compiler_observations(row, count)
         if row["mode"] == "session" and (len(row.get("session", [])) != count or (
@@ -846,7 +853,7 @@ def main():
     measure.add_argument("--count", type=int, required=True)
     measure.add_argument("--rounds", type=int, default=6)
     measure.add_argument("--first-edit", type=int, default=1)
-    measure.add_argument("--edit-pattern", choices=("single", "rotate", "reshape", "extract", "module"),
+    measure.add_argument("--edit-pattern", choices=rotating.PATTERNS,
                          default="single", help="choose the Cargo fixture's function and module changes")
     measure.add_argument("--cpu-profile", action="store_true")
     measure.add_argument("--timeline", action="store_true",

@@ -5,6 +5,7 @@ import re
 
 
 SITES = ("distance", "duration", "url")
+PATTERNS = ("single", "rotate", "reshape", "extract", "module", "mixed")
 SPAN = "src/util/time_span.rs"
 URL = "src/util/canonical_url.rs"
 ORACLE = r'''let mut fields = expected.split_ascii_whitespace();
@@ -29,6 +30,13 @@ ORACLE = r'''let mut fields = expected.split_ascii_whitespace();
 def site(index, trial):
     """Each worktree changes one function twice, then moves to the next."""
     return (index + (trial - 1) // 2) % len(SITES)
+
+
+def module_tree(count, trial):
+    """The same worktree adds a helper and then removes it one edit later."""
+    if count < 1 or trial < 1:
+        raise ValueError("expected a positive worktree count and edit number")
+    return ((trial - 1) // 2) % count
 
 
 def values(index, first, trial, reshape):
@@ -84,8 +92,10 @@ class File:
 
 
 @contextmanager
-def rotation(base, tree, project, original, index, first, pattern):
+def rotation(base, tree, project, original, index, first, pattern, count=1):
     """Install the oracle once, keeping all three previous answers live."""
+    if pattern == "mixed" and not 0 <= index < count:
+        raise ValueError("invalid worktree index for mixed edits")
     with ExitStack() as scope:
         def tracked(name, initial):
             item = File(tree / name, initial)
@@ -108,7 +118,9 @@ def rotation(base, tree, project, original, index, first, pattern):
         # Padding prevents a change of guard from shifting all later source positions.
         def stage(trial):
             (x, y, z), flags = values(index, first, trial, pattern != "rotate")
-            split = flags if pattern in ("extract", "module") else 0
+            module = pattern == "module" or (
+                pattern == "mixed" and trial > 0 and module_tree(count, trial) == index)
+            split = flags if module or pattern == "extract" else 0
 
             def guard(bit, text):
                 return text if flags & bit else " " * len(text)
@@ -121,7 +133,7 @@ def rotation(base, tree, project, original, index, first, pattern):
 fn compare_lowercase(a: &str, b: &str, limit: usize) -> Option<usize> {
 """ + project.needle)
             distance = replace(original, project.needle, probe.replace("@value", x)).encode()
-            if pattern == "module" and split & 1:
+            if module and split & 1:
                 distance = separate(distance, b"compare_lowercase", b"cmp, mem")
             a.write(distance)
 
@@ -134,7 +146,7 @@ fn compare_lowercase(a: &str, b: &str, limit: usize) -> Option<usize> {
 
 fn time_with_unit(count: u64, right: &str) -> Option<Duration> {
     let factor = match right {""")
-                if pattern == "module":
+                if module:
                     duration = separate(duration, b"time_with_unit", b"Duration")
             b.write(duration)
 
@@ -148,7 +160,7 @@ fn time_with_unit(count: u64, right: &str) -> Option<Duration> {
     }
 
     fn canonicalize(mut url: Url) -> CargoResult<CanonicalUrl> {""")
-                if pattern == "module":
+                if module:
                     canonical = separate(canonical, b"canonicalize", b"CanonicalUrl, CargoResult, Url", method=True)
             c.write(canonical)
             expected.write(f"{x} {y} {z} {flags:x}".encode())

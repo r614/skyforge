@@ -31,8 +31,8 @@ def bench(args):
     if args.study != "local":
         if args.project != "cargo" or not windows:
             raise ValueError("the experimental placement studies use Cargo on Windows MSVC")
-        if args.study == "module":
-            changes = ["--edit-pattern", "module", "--cgu-groups", "caller"]
+        if args.study in ("module", "mixed"):
+            changes = ["--edit-pattern", args.study, "--cgu-groups", "caller"]
             scaling.launcher({"SKYFORGE_CGU_GROUPS": "caller"})
         elif args.study == "function64":
             profile = ["--codegen-units", "64"]
@@ -92,8 +92,8 @@ if __name__ == "__main__":
     parser.add_argument("--batch", type=int, default=3, help="parallelism during priming only")
     parser.add_argument("--rounds", type=int, default=6)
     parser.add_argument("--first-edit", type=int, default=1)
-    parser.add_argument("--study", choices=("local", "module", "function64"), default="local",
-                        help="ordinary local edits, helper submodules or 64-unit function isolation")
+    parser.add_argument("--study", choices=("local", "module", "mixed", "function64"), default="local",
+                        help="ordinary edits, helper submodules in all or one tree, or 64-unit isolation")
     parser.add_argument("--incremental-link", action="store_true",
                         help="measure experimental MSVC linking in the Skyforge arm only")
     parser.add_argument("--timeline", action="store_true", help="include detailed Windows resource samples")
