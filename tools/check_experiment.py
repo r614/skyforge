@@ -946,6 +946,43 @@ def object_test(root, *, bitcode=False):
     print(f"Verified {len(old)} objects against stock rustc, batch fallback, staging conflicts and warm tag changes")
 
 
+def thin_input_test(root):
+    """Use compact links and exercise both ThinLocal and explicit ThinLTO."""
+    work = root / "thin-inputs"
+    work.mkdir()
+    src = work / "changed.rs"
+    driver = DEST / "skyforge-rustc.exe"
+    base = benchmark.environment(STABLE)
+    terms = "+".join(f"m{i}::f()" for i in range(64))
+    code = "".join(f"mod m{i} {{ #[inline(never)] pub fn f() -> u32 "
+                   f"{{ std::hint::black_box({i}) }} }}" for i in range(64))
+    for thin in (False, True):
+        inc = work / ("thin" if thin else "local")
+        flags = ["-Clto=thin", "-Cembed-bitcode=yes"] if thin else []
+        for number, step in enumerate((None, 0, 1, 2, 0, None)):
+            value = number if step != 2 else 1
+            src.write_text(code + f"#[test] fn answer() {{ let x = {terms} + {value};"
+                           'assert_eq!(x.to_string(), std::env::var("EXPECTED").unwrap()); }', encoding="utf-8")
+            env = base.copy()
+            if step is not None:
+                env.update(SKYFORGE_GRAPH_WRITES="checkpoint", SKYFORGE_BATCH_CGU="overlap",
+                           SKYFORGE_BORROW_BITCODE="1", SKYFORGE_VERIFY_BITCODE="1", SKYFORGE_TRACE="1")
+            cmd = ["rustc" if step is None else driver, src, "--test", "-O", "-Ccodegen-units=32",
+                   f"-Cincremental={inc}", *flags]
+            result = subprocess.run(cmd, cwd=work, env=env, capture_output=True, text=True)
+            if result.returncode:
+                raise RuntimeError(result.stderr[-1500:])
+            if step is not None:
+                part = measurement(result.stderr, "borrowed_bitcode")
+                if (measurement(result.stderr, "checkpoint_step") != dict(checkpoint_step=step)
+                        or not part or (part["borrowed_bitcode"] > 0) != bool(step)):
+                    raise RuntimeError(f"invalid ThinLTO transfer at step {step}: {result.stderr[-1000:]}")
+            subprocess.run([work / "changed.exe"], cwd=work,
+                           env=dict(base, EXPECTED=str(sum(range(64)) + value)),
+                           stdout=subprocess.PIPE, check=True)
+    print("Verified compact links with guarded local and explicit ThinLTO bitcode and stock interchange")
+
+
 def lowering_test(root):
     """Exercise owner dependencies, new definitions and error recovery."""
     driver = DEST / "skyforge-rustc.exe"
@@ -1540,6 +1577,8 @@ if __name__ == "__main__":
         phase_test(Path(tmp))
         check(Path(tmp))
         object_test(Path(tmp), bitcode=args.bitcode)
+        if args.bitcode:
+            thin_input_test(Path(tmp))
         lowering_test(Path(tmp))
         partition_test(Path(tmp))
         group_test(Path(tmp))

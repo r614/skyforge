@@ -1094,6 +1094,15 @@ for the session. Use `control` to measure the same compiler without the
 corresponding hook.
 
 * `--graph-writes control|compare|verify|checkpoint` selects the save policy.
+  With checkpoint writes, `--checkpoint-interval 3|6|12` specifies the
+  maximum spacing between complete saves. The default is three.
+  Each session begins with a full save, and incompatible inputs, a missing
+  reservation or a busy counter can trigger an earlier save.
+* `--borrow-bitcode` uses [guarded ThinLTO inputs](tuning.md#using-the-original-thinlto-bitcode)
+  during deferred saves. It requires a driver built with
+  `python tools/build_experiment.py --bitcode`, checkpoint writes and a
+  batched backend. `borrowed_bitcode` counts files used directly. A full
+  save must report zero. An unbatched cold entry can have no sample.
 * `--phase-profile` records [CPU and memory at compiler boundaries](tuning.md#separating-the-calling-thread-from-backend-work).
   Pass the resulting JSONL file to `python tools/phase_costs.py`. With the
   batched LLVM backend, add `--backend` to that command to see [worker

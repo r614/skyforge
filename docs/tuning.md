@@ -253,6 +253,77 @@ python @base --count 10 --rounds 6 --first-edit 8006 --object-batch fused > reta
 python @base --count 10 --rounds 6 --first-edit 8013 --object-batch retain --phase-limit backend > retained256-limited10.jsonl
 ```
 
+### Using the original ThinLTO bitcode
+
+Rustc does two different file operations for a reused unit. The
+[pre-LTO submitter](https://github.com/rust-lang/rust/blob/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/compiler/rustc_codegen_ssa/src/back/write.rs#L2255-L2283)
+first hard-links or copies bitcode into the new session for LLVM. Later,
+ThinLTO chooses which native objects need regeneration. During a
+[deferred save](#saving-a-complete-session-less-often) the new directory
+will be discarded. The first set of links is unnecessary if LLVM can
+use the previous session's locked files directly.
+
+The optional [build host](../patches/rustc/bitcode_host.rs) customizes
+one function when compiling the experimental driver. It checks the
+compiler version, input, output, target, function shape, signature and
+backend specialization. It changes one call operand in the generic
+submitter instantiated for Skyforge's batch backend. The host stays
+in the disposable build directory. Project compilations run without
+this query override. The [builder](../tools/build_experiment.py) pins
+the submitter, file helper, mapping and LLVM consumers to their source
+hashes.
+
+The [driver](../patches/rustc/bitcode.rs) uses this path only when
+rustc has already chosen the old product and Skyforge has committed
+to discarding the new session. A bounded table tracks the exact
+old and new paths. A write-denying file handle protects each input
+through the backend join. The coordinator checks the matching green
+input and consumes it once. Full saves and unsupported cases use rustc's
+usual path. The driver checks the local NTFS directory and holds it
+against rename. That last check was added after the four runs below.
+The [tests](../tools/check_experiment.py) also check the absence of
+temporary bitcode, contents and identities across failures and reversions,
+both local and explicit ThinLTO, compact links, and stock compiler
+interchange.
+
+The [three-worktree trial](results/windows/tuning/thin256-check3.jsonl)
+borrowed 255 bitcode inputs per compiler in the first two edits, then
+zero on the full save. The ten-worktree runs below used the same driver
+with retained native inputs, read-only metadata, early graph release
+and compact resolver. Each arm has six edited waves, including two
+full saves. Peak and area refer to sampled private resident memory.
+All times are seconds.
+
+| Bitcode | Wall | Job CPU | rustc CPU | Peak GiB | Area GiB·s | Total wall | Total CPU |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [Original](results/windows/tuning/thin256-normal10.jsonl) | 6.95 | 67.62 | 58.88 | 5.42 | 20.97 | 42.96 | 427.53 |
+| [Borrow](results/windows/tuning/thin256-borrow10.jsonl) | 6.55 | 63.34 | 54.62 | 5.39 | 19.07 | 41.28 | 408.42 |
+| [Borrow with backend limit](results/windows/tuning/thin256-paced10.jsonl) | 7.62 | 57.75 | 48.64 | 5.35 | 22.21 | 51.34 | 368.36 |
+
+Each borrowing run skipped 10,200 bitcode names. Every arm reused
+15,180 existing native object links. In the four eligible waves,
+median per-compiler time from the end of analysis to codegen submission
+fell from 865 to 385 ms. Median job CPU fell from 67.16 to 62.67 s.
+The control and borrowing arms reported the same 1,084 MiB of logical
+writes during these waves. Windows counts transfers to the null device
+used by the graph encoder too. A skipped hard link does not mean the
+file's contents would have been copied. The limited run includes a
+15.02 s pause. Opening times were 11.77, 11.94 and 12.27 s respectively.
+
+```powershell
+python tools/build_experiment.py --bitcode
+python tools/check_experiment.py --bitcode
+$base = 'tools/scaling.py','run','--root','target/sf-scale','--modes','session',
+        '--cpu-profile','--timeline','--phase-profile','--graph-writes','checkpoint',
+        '--incremental-link','--metadata-view','read','--compact-resolver','--release-graph',
+        '--object-batch','retain','--stage-objects','digest'
+python @base --count 3 --rounds 3 --first-edit 8118 --borrow-bitcode
+$ten = '--count','10','--rounds','6'
+python @base @ten --first-edit 8122
+python @base @ten --first-edit 8129 --borrow-bitcode
+python @base @ten --first-edit 8136 --borrow-bitcode --phase-limit backend
+```
+
 ### Retained objects across module changes
 
 An immutable name is useful while the same codegen unit keeps the same
@@ -836,7 +907,7 @@ The scratch filename changed to v2 to separate it from earlier experiments.
 
 To repeat the experiment on trusted, private x64 Windows MSVC targets,
 follow the [setup and priming instructions](scaling.md#reproduce).
-Use Python 3.11 or newer. The builder copies four crates from the
+Use Python 3.11 or newer. The builder copies selected crates from the
 exact pinned `rustc-dev` sources, builds only the experiment with private
 compiler APIs and puts the result in `target/experiment/release`.
 It leaves the installed compiler and normal Skyforge binaries untouched.
