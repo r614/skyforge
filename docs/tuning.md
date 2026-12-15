@@ -253,6 +253,61 @@ python @base --count 10 --rounds 6 --first-edit 8006 --object-batch fused > reta
 python @base --count 10 --rounds 6 --first-edit 8013 --object-batch retain --phase-limit backend > retained256-limited10.jsonl
 ```
 
+### Retained objects across module changes
+
+An immutable name is useful while the same codegen unit keeps the same
+bytes. Module addition and removal can change both. Even a perfect cache
+hit on the new input can change the *set of names* in the LINK command.
+In this test the fastest setting kept ordinary [journal names](#remembering-link-inputs-in-a-session)
+for the entire partition.
+
+Here are the three-worktree edit waves with a helper alternating between
+inline code and a new private module. Each row uses the learned grouping,
+read-only metadata, early graph release and the compact resolver. Times
+are medians in seconds. Counts are totals across all edited compilations.
+Nested LINK processes are a warning sign for fallback. Only verbose LINK
+diagnostics can confirm the decision.
+
+| Object handling | Edits | Retained inputs | Nested LINK | Wall | Job CPU | Link CPU |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| [Digest and retain](results/windows/tuning/keptmod256-digest3.jsonl) | 12 | 3,004 | 12 | 5.63 | 16.92 | 2.45 |
+| [Journal and overlap](results/windows/tuning/keptmod256-journal3.jsonl) | 12 | 0 | 0 | 4.74 | 15.77 | 0.67 |
+| [Journal and retain](results/windows/tuning/keptmod256-bound3.jsonl) | 18 | 4,404 | 8 | 5.16 | 17.55 | 1.59 |
+| [Track recent changes](results/windows/tuning/keptmod256-learn3.jsonl) | 18 | 4,404 | 8 | 5.11 | 17.09 | 1.43 |
+| [Repeat with history](results/windows/tuning/keptmod256-repeat3.jsonl) | 18 | 4,394 | 6 | 5.09 | 17.56 | 1.34 |
+
+The first arm created 19 new links and had a 15.22 s final edit.
+All retained journal arms reused existing links. Journal staging preserves
+names already in the receipt. If a cached unit has lost its original
+name, the batch prepares a private temporary so the validated layout
+can restore the original spelling. Reversions requiring a content name
+hash the entire proposed leaf, including the journal namespace. This
+keeps the fallback within the MSVC path limit in the deep test directory.
+
+The [optional patch](../patches/rustc/evaluated/active.patch) remembered
+up to 64 changed unit hashes for four full publications. It only affected
+whether to stage the object normally. It missed changes on deferred waves
+and did not improve on ordinary journal staging, so the driver omits it.
+
+Run each command separately in a [prepared checkout](scaling.md#repeating-the-compiler-experiments).
+Use a disposable Skyforge checkout for the last two commands. Apply
+`git apply patches/rustc/evaluated/active.patch` there and rebuild with
+`python tools/build_experiment.py` immediately before them.
+
+```powershell
+$base = 'tools/scaling.py','run','--root','target/sf-scale','--count','3','--modes','session',
+        '--cpu-profile','--timeline','--phase-profile','--graph-writes','checkpoint',
+        '--incremental-link','--metadata-view','read','--compact-resolver','--release-graph',
+        '--cgu-groups','pool','--edit-pattern','module'
+python @base --rounds 4 --first-edit 8080 --object-batch retain --stage-objects digest
+python @base --rounds 4 --first-edit 8085 --object-batch overlap --stage-objects journal
+$both = '--rounds','6','--object-batch','retain','--stage-objects','journal'
+python @base @both --first-edit 8097
+# Rebuild with active.patch here.
+python @base @both --first-edit 8104
+python @base @both --first-edit 8111
+```
+
 ### Reserving less memory for dependency metadata
 
 At ten worktrees the compiler's median private commitment at the end

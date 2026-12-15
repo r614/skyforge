@@ -1115,9 +1115,11 @@ corresponding hook.
   from the shared name resolution table. `resolver_slots` records the
   detached and total entries for each compilation.
 * `--object-batch control|after|overlap|fused|scratch|retain` selects the copy strategy.
-  The last three require `--stage-objects digest`. Scratch creates private
+  Fused and scratch require `--stage-objects digest`. Scratch creates private
   copies. [Retain](tuning.md#keeping-linker-inputs-across-commands)
-  keeps up to 512 hard links and 64 MiB of inputs in the private target.
+  accepts digest or journal staging and keeps up to 512 hard links and
+  64 MiB of inputs in the private target. For [module changes](tuning.md#retained-objects-across-module-changes)
+  ordinary journal staging with overlap performed better.
   Each `object_batches` entry reports the objects supplied by that directory,
   including newly created links and objects verified across file ID changes.
 * `--stage-objects [directory|tag|group|delta|digest|journal]` requires

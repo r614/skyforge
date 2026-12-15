@@ -1,0 +1,118 @@
+diff --git a/patches/rustc/batch.rs b/patches/rustc/batch.rs
+index 71c9e53..cb481e7 100644
+--- a/patches/rustc/batch.rs
++++ b/patches/rustc/batch.rs
+@@ -533,2 +533,4 @@ impl WriteBackendMethods for Batch {
+                     c.old_incr_comp_session_dir.as_deref().unwrap(),
++                    c.new_incr_comp_session_dir.as_deref().unwrap(),
++                    todo.iter().map(|module| module.name()),
+                     copies.len() + todo.len(),
+diff --git a/patches/rustc/layout.rs b/patches/rustc/layout.rs
+index 760f906..bc1017d 100644
+--- a/patches/rustc/layout.rs
++++ b/patches/rustc/layout.rs
+@@ -74,2 +74,70 @@ pub fn original_names(old: &Path, units: usize) -> Option<std::collections::BTre
+ 
++/// A frequently regenerated object should keep its journal name even
++/// on the occasional cache hit. Remember the last four small changes to
++/// a published partition. Hints can only request ordinary staging.
++pub fn recent<'a>(
++    old: &Path,
++    new: Option<&Path>,
++    generated: impl ExactSizeIterator<Item = &'a str>,
++    units: usize,
++) -> std::collections::BTreeSet<u64> {
++    const NAME: &str = "skyforge-active-v1.bin";
++    const LIMIT: usize = 64;
++    const AGE: u8 = 4;
++    let prior = || {
++        let mut f = File::options()
++            .read(true)
++            .custom_flags(OPEN_REPARSE_POINT)
++            .open(old.join(NAME))
++            .ok()?;
++        let m = f.metadata().ok()?;
++        let len = usize::try_from(m.len()).ok()?;
++        if !m.is_file()
++            || m.file_attributes() & REPARSE_POINT != 0
++            || len > LIMIT * 9
++            || len % 9 != 0
++        {
++            return None;
++        }
++        let mut data = vec![0; len];
++        f.read_exact(&mut data).ok()?;
++        let mut keys = std::collections::BTreeMap::new();
++        for entry in data.chunks_exact(9) {
++            let key = u64::from_le_bytes(entry[..8].try_into().ok()?);
++            if !(1..=AGE).contains(&entry[8]) || keys.insert(key, entry[8]).is_some() {
++                return None;
++            }
++        }
++        Some(keys)
++    };
++    let mut keys = prior().unwrap_or_default();
++    let old = keys.keys().copied().collect();
++    if let Some(dir) = new {
++        keys.retain(|_, ttl| {
++            *ttl -= 1;
++            *ttl != 0
++        });
++        if generated.len() <= (units / 4).min(LIMIT / AGE as usize) {
++            for name in generated {
++                keys.insert(activity_key(name), AGE);
++            }
++        }
++        if !keys.is_empty() && keys.len() <= LIMIT {
++            let mut buf = Vec::with_capacity(keys.len() * 9);
++            for (key, age) in keys {
++                buf.extend_from_slice(&key.to_le_bytes());
++                buf.push(age);
++            }
++            let _ = File::create_new(dir.join(NAME)).and_then(|mut f| f.write_all(&buf));
++        }
++    }
++    old
++}
++
++pub fn activity_key(name: &str) -> u64 {
++    let mut h = DefaultHasher::new();
++    name.hash(&mut h);
++    h.finish()
++}
++
+ pub(crate) fn lookup(products: &WorkProductMap) -> Option<Vec<u8>> {
+diff --git a/patches/rustc/stage.rs b/patches/rustc/stage.rs
+index f116e2b..bedc40f 100644
+--- a/patches/rustc/stage.rs
++++ b/patches/rustc/stage.rs
+@@ -136,3 +136,3 @@ pub struct DigestInputs {
+ /// then claim disjoint chunks as usual, without locking the receipt.
+-pub fn journal_inputs<'a>(
++pub fn journal_inputs<'a, 'b>(
+     outputs: &OutputFilenames,
+@@ -141,7 +141,12 @@ pub fn journal_inputs<'a>(
+     old: &Path,
++    new: &Path,
++    generated: impl ExactSizeIterator<Item = &'b str>,
+     units: usize,
+ ) -> (BTreeSet<String>, Vec<bool>) {
++    use rustc_monomorphize::layout;
+     let original = (retain && env::var_os("SKYFORGE_CGU_GROUPS").is_some())
+-        .then(|| rustc_monomorphize::layout::original_names(old, units))
++        .then(|| layout::original_names(old, units))
+         .flatten();
++    let recent =
++        retain.then(|| layout::recent(old, (!transient(new)).then_some(new), generated, units));
+     let slot = JOURNAL.lock().unwrap();
+@@ -159,3 +164,9 @@ pub fn journal_inputs<'a>(
+         if retain {
+-            bound.push(alias || previous.is_some());
++            bound.push(
++                alias
++                    || previous.is_some()
++                    || recent
++                        .as_ref()
++                        .is_some_and(|set| set.contains(&layout::activity_key(name))),
++            );
+         }
