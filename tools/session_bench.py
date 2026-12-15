@@ -141,7 +141,7 @@ class Meter:
                 self.series = []
                 self.disk_start = self.profiler.psutil.disk_io_counters()
             self.start_usage = self.totals()
-            self.peak = [0, 0]
+            self.peak = [0, 0, 0]  # Private commit, working set, optional private working set.
             self.sample_count = 0
             self.last_sample_ns = perf_counter_ns()
             self.origin_ns = self.last_sample_ns
@@ -169,6 +169,8 @@ class Meter:
                          ws_bytes=current[1], host_available_bytes=psutil.virtual_memory().available,
                          page_faults=(usage["page_faults"] - self.start_usage["page_faults"]) % 2**32,
                          host_idle_us=round((cpu.idle - self.host_start.idle) * 1e6))
+            if len(current) == 3:
+                point["private_ws_bytes"] = current[2]
             if disk and self.disk_start:
                 # The pinned Windows psutil divides DISK_PERFORMANCE
                 # times by 10,000,000. Keep the native values separate
@@ -201,7 +203,9 @@ class Meter:
         if self.error:
             raise RuntimeError("resource sampling failed") from self.error
         after = self.totals()
-        private, ws = self.record_sample()
+        private, ws, *resident = self.record_sample()
+        if resident:
+            after.update(sampled_peak_private_ws_bytes=self.peak[2], retained_private_ws_bytes=resident[0])
         if self.timeline:
             after["timeline"] = self.series
         after["page_faults"] = (after["page_faults"] - self.start_usage["page_faults"]) % 2**32

@@ -715,6 +715,8 @@ def wave_metrics(row):
             ("user_cpu_s", "user_cpu_us", 1e6), ("kernel_cpu_s", "kernel_cpu_us", 1e6),
             ("peak_private_gib", "sampled_peak_private_bytes", 2**30),
             ("peak_working_set_gib", "sampled_peak_ws_bytes", 2**30),
+            ("peak_private_ws_gib", "sampled_peak_private_ws_bytes", 2**30),
+            ("retained_private_ws_mib", "retained_private_ws_bytes", 2**20),
             ("sample_gap_ms", "max_sample_gap_us", 1000),
             ("retained_private_mib", "retained_private_bytes", 2**20),
             ("read_mib", "read_bytes", 2**20), ("write_mib", "write_bytes", 2**20)):
@@ -962,7 +964,7 @@ def summaries(path):
             for key in ("wall_s", "cpu_s", "compiler_cpu_s", "cargo_cpu_s", "linker_cpu_s"):
                 if key in waves[0]:
                     stats["total_" + key] = sum(m[key] for m in waves)
-            for key in ("wall_s", "peak_private_gib", "peak_working_set_gib", "sample_gap_ms"):
+            for key in ("wall_s", "peak_private_gib", "peak_working_set_gib", "peak_private_ws_gib", "sample_gap_ms"):
                 if key in waves[0]:
                     stats["max_" + key] = max(m[key] for m in waves)
             # A mode has one Windows Job for its whole lifetime. Its

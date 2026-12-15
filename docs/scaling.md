@@ -1010,6 +1010,14 @@ and any verification processes between timed waves. Read it as a
 whole-run commitment figure, separate from per-wave private memory or
 resident pages. Tests remain excluded from wall time and job CPU.
 
+On Windows systems exposing [extended private working set counters](https://learn.microsoft.com/en-us/windows/win32/api/psapi/ns-psapi-process_memory_counters_ex2),
+recent runs also report `peak_private_ws_gib` and `retained_private_ws_mib`.
+These count resident pages private to the sampled processes. The full
+working set can count pages shared by multiple processes repeatedly.
+Private commitment can include pages that never become resident. The
+sampler probes support before the run and omits the private working set
+on older systems. All three sampled measures can miss a short peak.
+
 | Ten worktrees | Mode | Longest edited sample gap, s | Whole job peak, GiB |
 |---|---|---:|---:|
 | [Single function](results/windows/tuning/fused256-wide10.jsonl) | Cargo | 0.13 | 11.16 |

@@ -71,10 +71,19 @@ def accounting(*, live=False, profiler=None):
         _fields_ = [("size", w.DWORD), ("faults", w.DWORD), ("peak_ws", ctypes.c_size_t),
                     ("ws", ctypes.c_size_t), ("other", ctypes.c_size_t * 6), ("private", ctypes.c_size_t)]
 
+    class MemoryEx2(Memory):
+        _fields_ = [("private_ws", ctypes.c_size_t), ("shared_commit", ctypes.c_uint64)]
+
     kernel.OpenProcess.argtypes = [w.DWORD, w.BOOL, w.DWORD]
     kernel.OpenProcess.restype = w.HANDLE
     kernel.CloseHandle.argtypes = [w.HANDLE]
     kernel.K32GetProcessMemoryInfo.argtypes = [w.HANDLE, w.LPVOID, w.DWORD]
+    # Older Windows can accept a larger buffer but only fill its prefix.
+    # Probe once on a live process. Never substitute commit for resident bytes.
+    probe = MemoryEx2(size=ctypes.sizeof(MemoryEx2), private_ws=-1)
+    extended = (kernel.K32GetProcessMemoryInfo(kernel.GetCurrentProcess(), ctypes.byref(probe), probe.size)
+                and probe.size == ctypes.sizeof(MemoryEx2) and 0 < probe.private_ws <= probe.ws)
+    counters = MemoryEx2 if extended else Memory
 
     def totals():
         # JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION, including live
@@ -88,7 +97,7 @@ def accounting(*, live=False, profiler=None):
 
     def sample():
         procs = read(3, Processes())
-        private = ws = 0
+        private = ws = private_ws = 0
         for pid in procs.pids[:procs.count]:
             if pid == os.getpid():
                 continue
@@ -98,13 +107,15 @@ def accounting(*, live=False, profiler=None):
             try:
                 if profiler is not None:
                     profiler.observe(pid, handle)
-                mem = Memory(size=ctypes.sizeof(Memory))
+                mem = counters(size=ctypes.sizeof(counters))
                 if kernel.K32GetProcessMemoryInfo(handle, ctypes.byref(mem), mem.size):
                     private += mem.private
                     ws += mem.ws
+                    if extended:
+                        private_ws += mem.private_ws
             finally:
                 kernel.CloseHandle(handle)
-        return private, ws
+        return (private, ws, private_ws) if extended else (private, ws)
 
     return totals, sample
 

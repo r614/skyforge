@@ -391,6 +391,38 @@ class Scaling(unittest.TestCase):
                              "skyforge-cargo": 1_300_000, "other": 200_000}))
         self.assertEqual(metrics, dict(wall_s=1.25, cpu_s=5, peak_private_gib=2, sample_gap_ms=2.75,
                                        compiler_cpu_s=2.6, linker_cpu_s=0.9, cargo_cpu_s=1.3))
+        resident = scaling.wave_metrics(dict(sampled_peak_private_ws_bytes=2**30, retained_private_ws_bytes=3*2**20))
+        self.assertEqual(resident, dict(peak_private_ws_gib=1, retained_private_ws_mib=3))
+
+    @unittest.skipUnless(os.name == "nt", "Windows Job accounting")
+    def test_resident_memory(self):
+        import subprocess
+        import sys
+        # Job membership lasts until exit, so sample in a disposable parent.
+        probe = """
+import json, subprocess, sys
+from session_bench import Meter
+m = Meter()
+with subprocess.Popen([sys.executable, "-c", "data=bytearray(8388608);print(1,flush=True);input()"],
+                      stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+    try:
+        if child.stdout.readline().strip() != b"1":
+            raise RuntimeError("memory probe did not start")
+        m.start()
+        print(json.dumps(m.finish()))
+    finally:
+        child.communicate(b"q\\n", timeout=10)
+"""
+        data = json.loads(subprocess.check_output([sys.executable, "-c", probe], timeout=30,
+                                                  cwd=Path(__file__).parent, text=True))
+        self.assertGreater(data["retained_ws_bytes"], 0)
+        self.assertGreaterEqual(data["sampled_peak_ws_bytes"], data["retained_ws_bytes"])
+        if "sampled_peak_private_ws_bytes" in data:
+            self.assertGreater(data["retained_private_ws_bytes"], 0)
+            self.assertLessEqual(data["sampled_peak_private_ws_bytes"], data["sampled_peak_ws_bytes"])
+            self.assertLessEqual(data["retained_private_ws_bytes"], data["sampled_peak_private_ws_bytes"])
+        else:
+            self.assertNotIn("retained_private_ws_bytes", data)
 
     def test_metadata_measurements(self):
         row = dict(mapped_rlibs=5, verified_rlibs=5, fallback_rlibs=1, archive_bytes=2048, section_bytes=800)
