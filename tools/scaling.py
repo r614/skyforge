@@ -654,7 +654,7 @@ def wave_metrics(row):
             stats[label] = row[name] / divisor
     if "observed_cpu_us" in row:
         for component, names in (("compiler", ()), ("cargo", ("cargo", "skyforge-cargo")),
-                                 ("linker", ("link", "lld-link", "rust-lld"))):
+                                 ("linker", ("link", "link/child", "lld-link", "rust-lld"))):
             stats[component + "_cpu_s"] = sum(
                 v for k, v in row["observed_cpu_us"].items()
                 if (k in names if names else k.startswith("rustc/"))) / 1e6
@@ -671,6 +671,10 @@ def check_compiler_observations(row, count):
     linkers = ("link", "lld-link", "rust-lld")
     # Some opening commands also link compiler probes.
     links = sum(procs.get(k, 0) for k in linkers)
+    # LINK may run a second LINK inside the first when an incremental
+    # update falls back to a full link. Its CPU belongs in the total.
+    if procs.get("link/child", 0) and (not procs.get("link") or "link/child" not in cpu):
+        raise ValueError("incomplete nested linker attribution")
     if (sum(procs.get(k, 0) for k in compilers) != count or links < count
             or (links != count and row["scenario"] == "edit")
             or sum(cpu.get(k, 0) for k in compilers) <= 0

@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import patch
 
 import bench_warm
+import cpu_profile
 import render_scaling
 import rotating
 import scaling
@@ -232,6 +233,22 @@ class Scaling(unittest.TestCase):
         sample["observed_cpu_us"].pop("link")
         with self.assertRaises(ValueError):
             scaling.check_compiler_observations(sample, 3)
+
+    def test_nested_linkers(self):
+        parents = {(3, 5): 1, (7, 7): 3, (4, 10): 1, (6, 12): 3}
+        samples = {key: (key[1], 2, end) for key, end in zip(parents, (11, 10, 14, 13))}
+        self.assertEqual(cpu_profile.link_children(parents, samples), {(7, 7)})
+        # Recycled PID, incomplete exit, ambiguous instance and failed read.
+        for parent in ((3, 2, 6), (5, 2, 0), (6, 2, 11), None):
+            bad = {**samples, (3, 5): parent}
+            self.assertEqual(cpu_profile.link_children(parents, bad), set())
+        sample = dict(scenario="edit", observed_processes={"rustc/@file": 1, "link": 1, "link/child": 1},
+                      observed_cpu_us={"rustc/@file": 400_000, "link": 100_000, "link/child": 700_000})
+        scaling.check_compiler_observations(sample, 1)
+        self.assertEqual(scaling.wave_metrics(sample)["linker_cpu_s"], 0.8)
+        sample["observed_cpu_us"].pop("link/child")
+        with self.assertRaises(ValueError):
+            scaling.check_compiler_observations(sample, 1)
 
     def test_storage(self):
         with tempfile.TemporaryDirectory() as tmp:

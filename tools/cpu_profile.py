@@ -35,6 +35,20 @@ def _filetime():
     return time.time_ns() // 100 + 116444736000000000
 
 
+def link_children(parents, samples):
+    """Count an observed LINK inside another LINK only with both lifetimes."""
+    # A parent PID alone is insufficient. Check the creation and exit times
+    # read through the handles we kept for the two process instances.
+    links = {}
+    for key in parents:
+        sample = samples.get(key)
+        if sample and sample[0] == key[1] and sample[2] > key[1]:
+            links[key] = sample[2]
+    return {key for key, end in links.items()
+            if parents[key] != key[0] and any(pid == parents[key] and start <= key[1] and end <= stop
+                                             for (pid, start), stop in links.items())}
+
+
 class CpuProfile:
     """Track process CPU counters at each sample, independent of Job totals.
 
@@ -66,6 +80,7 @@ class CpuProfile:
     def reset(self):
         _release(self.handles, self.close)
         self.records = {}
+        self.link_parents = {}
         self.process_counts = {}
         self.io_base = {}
         self.io_bytes = {}
@@ -91,9 +106,15 @@ class CpuProfile:
         key = pid, start
         if key not in self.records:
             try:
-                name = label(self.psutil.Process(pid))
+                process = self.psutil.Process(pid)
+                name = label(process)
             except (self.psutil.Error, OSError, ValueError):
                 name = "unknown"
+            if name == "link":
+                try:
+                    self.link_parents[key] = process.ppid()
+                except (self.psutil.Error, OSError, ValueError):
+                    pass  # Leave ambiguous observations in the top-level count.
             self.records[key] = [name, cpu if self.initial else 0, cpu]
             # Keep the exact object the sampler opened, even if its PID is
             # later recycled. If duplication fails, use the last live sample.
@@ -108,8 +129,11 @@ class CpuProfile:
     def finish(self):
         stopped = _filetime()
         try:
+            samples = {key: self._read(handle) for key, handle in self.handles.items()}
+            for key in link_children(self.link_parents, samples):
+                self.records[key][0] = "link/child"
             for key, handle in self.handles.items():
-                sample = self._read(handle)
+                sample = samples[key]
                 base = self.io_base.get(key, (0, 0))
                 transfers = self._transfers(handle)
                 if base and transfers:
