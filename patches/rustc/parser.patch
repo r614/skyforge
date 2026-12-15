@@ -1,0 +1,195 @@
+diff --git a/rustc_parse/src/lib.rs b/rustc_parse/src/lib.rs
+--- a/rustc_parse/src/lib.rs
++++ b/rustc_parse/src/lib.rs
+@@ -33,6 +33,7 @@
+ use crate::lexer::StripTokens;
+ 
+ pub mod lexer;
++pub mod skyforge;
+ 
+ mod diagnostics;
+ 
+diff --git a/rustc_parse/src/parser/expr.rs b/rustc_parse/src/parser/expr.rs
+--- a/rustc_parse/src/parser/expr.rs
++++ b/rustc_parse/src/parser/expr.rs
+@@ -70,7 +70,7 @@
+         // outer attribute actually belongs to the first inner sub-expression.
+         // In which case we must use the pre-attr pos to include the attribute
+         // in the collected tokens for the outer expression.
+-        let pre_attr_pos = self.collect_pos();
++        let pre_attr_pos = self.expression_start();
+         let attrs = self.parse_outer_attributes()?;
+         self.collect_tokens(
+             Some(pre_attr_pos),
+diff --git a/rustc_parse/src/parser/stmt.rs b/rustc_parse/src/parser/stmt.rs
+--- a/rustc_parse/src/parser/stmt.rs
++++ b/rustc_parse/src/parser/stmt.rs
+@@ -56,7 +56,7 @@
+     ) -> PResult<'a, Stmt> {
+         self.current_closure.take();
+ 
+-        let pre_attr_pos = self.collect_pos();
++        let pre_attr_pos = self.statement_start(force_collect);
+         let attrs = self.parse_outer_attributes()?;
+         let lo = self.token.span;
+ 
+@@ -93,7 +93,7 @@
+                 ))
+             })?
+         } else if self.token.is_keyword(kw::Let) {
+-            self.collect_tokens(None, attrs, force_collect, |this, attrs| {
++            self.collect_tokens(pre_attr_pos.local(), attrs, force_collect, |this, attrs| {
+                 this.expect_keyword(exp!(Let))?;
+                 let local = this.parse_local(None, attrs)?;
+                 let trailing = Trailing::from(capture_semi && this.token == token::Semi);
+diff --git a/rustc_parse/src/parser/attr_wrapper.rs b/rustc_parse/src/parser/attr_wrapper.rs
+--- a/rustc_parse/src/parser/attr_wrapper.rs
++++ b/rustc_parse/src/parser/attr_wrapper.rs
+@@ -13,6 +13,7 @@
+ use thin_vec::ThinVec;
+ 
+ use super::{Capturing, ForceCollect, Parser, Trailing};
++use crate::skyforge::{self, Mode};
+ 
+ // When collecting tokens, this fully captures the start point. Usually its
+ // just after outer attributes, but occasionally it's before.
+@@ -23,6 +24,24 @@
+     start_pos: u32,
+ }
+ 
++// The stock parser saves two cursor stacks and chooses one after parsing.
++// Share only where the caller has enough information before parsing.
++pub(super) enum Start {
++    Choice(CollectPos),
++    Before(CollectPos),
++    Same(CollectPos),
++    Local(Option<CollectPos>),
++}
++
++impl Start {
++    pub(super) fn local(self) -> Option<Self> {
++        match self {
++            Self::Local(_) => Some(self),
++            _ => None,
++        }
++    }
++}
++
+ pub(super) enum UsePreAttrPos {
+     No,
+     Yes,
+@@ -100,6 +119,56 @@
+         }
+     }
+ 
++    pub(super) fn statement_start(&self, force: ForceCollect) -> Start {
++        let mode = skyforge::mode();
++        if mode == Mode::Off {
++            return Start::Choice(self.collect_pos());
++        }
++        // A plain `let` can't have outer attributes or receive inner ones.
++        // parse_local returns the same empty AttrVec. Neither cursor can
++        // be observed, but nested parsing must still run under Capturing::Yes.
++        if force == ForceCollect::No
++            && !self.capture_cfg
++            && self.token.is_keyword(rustc_span::kw::Let)
++        {
++            return Start::Local((mode == Mode::Verify).then(|| self.collect_pos()));
++        }
++        // Both statement callbacks that use this position always select it.
++        Start::Before(self.collect_pos())
++    }
++
++    pub(super) fn expression_start(&self) -> Start {
++        let before = self.collect_pos();
++        // parse_outer_attributes can only advance on these two token kinds.
++        if skyforge::mode() == Mode::Off
++            || matches!(self.token.kind, rustc_ast::token::Pound | rustc_ast::token::DocComment(..))
++        {
++            Start::Choice(before)
++        } else {
++            Start::Same(before)
++        }
++    }
++
++    fn post_attr_pos(&self, start: &Start) -> Option<CollectPos> {
++        if matches!(start, Start::Choice(_)) {
++            return Some(self.collect_pos());
++        }
++        skyforge::record(
++            !matches!(start, Start::Same(_)),
++            1 + usize::from(matches!(start, Start::Local(_))),
++        );
++        if skyforge::mode() != Mode::Verify {
++            return None;
++        }
++        let after = self.collect_pos();
++        if let Start::Same(before) | Start::Local(Some(before)) = start {
++            assert_eq!(before.start_pos, after.start_pos);
++            assert_eq!(before.start_token, after.start_token);
++            assert_eq!(before.cursor_snapshot.depth(), after.cursor_snapshot.depth());
++        }
++        Some(after)
++    }
++
+     /// Parses code with `f`. If appropriate, it records the tokens (in
+     /// `LazyAttrTokenStream` form) that were parsed in the result, accessible
+     /// via the `HasTokens` trait.
+@@ -155,7 +224,7 @@
+     /// ```
+     pub(super) fn collect_tokens<R: HasTokens>(
+         &mut self,
+-        pre_attr_pos: Option<CollectPos>,
++        pre_attr_pos: Option<Start>,
+         attrs: AttrWrapper,
+         force_collect: ForceCollect,
+         f: impl FnOnce(&mut Self, AttrVec) -> PResult<'a, (R, Trailing, UsePreAttrPos)>,
+@@ -179,7 +248,10 @@
+             return Ok(f(self, attrs.attrs)?.0);
+         }
+ 
+-        let mut collect_pos = self.collect_pos();
++        let post_attr_pos = match &pre_attr_pos {
++            Some(start) => self.post_attr_pos(start),
++            None => Some(self.collect_pos()),
++        };
+         let has_outer_attrs = !attrs.attrs.is_empty();
+         let parser_replacements_start = self.capture_state.parser_replacements.len();
+ 
+@@ -195,6 +267,14 @@
+             res?
+         };
+ 
++        if let Some(start) = &pre_attr_pos {
++            match start {
++                Start::Before(_) => assert!(matches!(use_pre_attr_pos, UsePreAttrPos::Yes)),
++                Start::Local(_) => assert!(ret.attrs().is_empty()),
++                _ => {}
++            }
++        }
++
+         // - `None`: Our target doesn't support tokens at all (e.g. `NtIdent`).
+         // - `Some(None)`: Our target supports tokens and has none.
+         // - `Some(Some(_))`: Our target already has tokens set (e.g. we've
+@@ -265,13 +345,14 @@
+             return Ok(ret);
+         }
+ 
+-        // Replace the post-attribute collection start position with the
+-        // pre-attribute position supplied, if `f` indicated it is necessary.
+-        // (The caller is responsible for providing a non-`None` `pre_attr_pos`
+-        // if this is a possibility.)
+-        if matches!(use_pre_attr_pos, UsePreAttrPos::Yes) {
+-            collect_pos = pre_attr_pos.unwrap();
+-        }
++        // The fast paths omit only unused snapshots. Fail closed if a
++        // parser change ever makes the Local cursor observable.
++        let collect_pos = match (use_pre_attr_pos, pre_attr_pos) {
++            (UsePreAttrPos::Yes, Some(Start::Choice(p) | Start::Before(p) | Start::Same(p))) => p,
++            (UsePreAttrPos::No, Some(Start::Same(p))) => post_attr_pos.unwrap_or(p),
++            (UsePreAttrPos::No, None | Some(Start::Choice(_))) => post_attr_pos.unwrap(),
++            _ => unreachable!("missing token cursor for attribute capture"),
++        };
+ 
+         let parser_replacements_end = self.capture_state.parser_replacements.len();
+ 

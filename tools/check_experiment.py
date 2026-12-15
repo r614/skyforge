@@ -1428,6 +1428,162 @@ def development_test(root, *, bitcode):
     print("Verified both development presets, cleanup, source reversion and ordinary target isolation")
 
 
+def expansion_test(root):
+    """Check empty and nested expansions while alternating with stock rustc."""
+    from scaling import EXPANSION_FIELDS, check_expansion
+    work = root / "expansion"
+    work.mkdir()
+    env = dict(benchmark.environment(STABLE), SKYFORGE_TRACE="1")
+    driver = DEST / "skyforge-rustc.exe"
+    (work / "glue.rs").write_text("""
+extern crate proc_macro;
+use proc_macro::{Delimiter, Group, Punct, Spacing, TokenStream, TokenTree};
+
+#[proc_macro]
+pub fn shift(arg: TokenStream) -> TokenStream {
+    let mut left: TokenStream = "1".parse().unwrap();
+    left.extend([TokenTree::Punct(Punct::new('<', Spacing::Joint))]);
+    let shift: TokenStream =
+        [TokenStream::new(), left, "<".parse().unwrap(), arg].into_iter().collect();
+    let mut result = TokenStream::from(TokenTree::Group(Group::new(Delimiter::Parenthesis, shift)));
+    let shared = result.clone();
+    result.extend([TokenStream::new(), "+".parse().unwrap(), shared]);
+    result
+}
+
+#[proc_macro]
+pub fn generate(_: TokenStream) -> TokenStream {
+    let value = std::fs::read_to_string("value.in").unwrap();
+    format!("pub fn r#type() -> i32 {{ ({value}) }}").parse().unwrap()
+}
+""", encoding="ascii")
+    subprocess.run(["rustc", "glue.rs", "--edition=2021", "--crate-type=proc-macro"], cwd=work,
+                   env=env, check=True)
+    (work / "example.rs").write_text("""
+use glue::{generate, shift};
+macro_rules! nothing { () => {} }
+macro_rules! item { ($n:ident) => {
+    #[derive(Debug, PartialEq, Clone)]
+    struct $n { n: i32, #[cfg(any())] stripped: u32 }
+    impl $n { fn read(&self) -> i32 { self.n } }
+} }
+macro_rules! receive { () => { Value { n: r#type() } } }
+macro_rules! nested { () => { receive!().read() } }
+macro_rules! statement { ($v:expr) => { $v.push(nested!()) } }
+macro_rules! statements { ($v:expr) => { nothing!(); statement!($v); } }
+macro_rules! pattern { () => { Some(2) } }
+item!(Value);
+generate!();
+#[test]
+fn check() {
+    let mut out = Vec::new();
+    nothing!();
+    statements!(out);
+    let expected: i32 = std::env::var("EXPECTED").unwrap().parse().unwrap();
+    assert_eq!(out, vec![expected]);
+    assert_eq!(receive!(), receive!().clone());
+    assert_eq!(shift!((1 + 2)), 16);
+    let arr = [#[cfg(any())] 0, nested!(), -2];
+    assert_eq!(arr, [expected, -2]);
+    if let pattern!() = Some(2) {} else { panic!() }
+}
+""", encoding="ascii")
+    flags = ["example.rs", "--edition=2021", "--test", "--extern", "glue=glue.dll", "-Cincremental=inc"]
+    for i, mode in enumerate((None, "verify", "leaves", "tokens", "both", "both", "verify", None)):
+        value = -14 if i == 6 else -10 - i
+        # Keep the invocation text fixed. The procedural macro must still
+        # execute on every build, including after a failed expansion.
+        broken = i == 5
+        (work / "value.in").write_text('"wrong"' if broken else str(value), encoding="ascii")
+        child = dict(env, EXPECTED=str(value))
+        if mode:
+            child["SKYFORGE_EXPANSION"] = mode
+        result = subprocess.run([driver if mode else "rustc", *flags], cwd=work, env=child,
+                                capture_output=True, text=True)
+        if broken:
+            if result.returncode != 1 or "mismatched types" not in result.stderr:
+                raise RuntimeError(f"missing expansion diagnostic: {result.stderr[-1000:]}")
+            continue
+        if result.returncode:
+            raise RuntimeError(result.stderr[-1600:])
+        if mode:
+            row = measurement(result.stderr, *EXPANSION_FIELDS)
+            check_expansion([row], 1, mode)
+            if (not 0 < row["expansion_leaves"] < row["expansion_walks"]
+                    or mode != "leaves" and not row["token_streams"]):
+                raise RuntimeError(f"missing expansion coverage: {row}")
+        subprocess.run([work / "example.exe"], cwd=work, env=child, check=True)
+    print("Verified nested expansion, procedural inputs, joined punctuation, diagnostics and reversion")
+
+
+def parser_test(root):
+    """Compare token capture and diagnostics for syntax loaded during expansion."""
+    import json
+    from scaling import PARSER_FIELDS, check_parser
+    work = root / "cursor"
+    work.mkdir()
+    env = dict(benchmark.environment(STABLE), SKYFORGE_TRACE="1")
+    driver = DEST / "skyforge-rustc.exe"
+    flags = ["top.rs", "--edition=2021", "--test", "-Cincremental=inc"]
+    (work / "top.rs").write_text("mod loaded;\n", encoding="ascii")
+    module = """
+macro_rules! relay { ($e:expr) => { $e } }
+macro_rules! bind { ($v:stmt) => { $v } }
+macro_rules! make { () => { #[cfg_attr(all(), derive(Debug, PartialEq))] struct Wrap(i32); } }
+make!();
+#[test]
+fn parse() {
+    #[allow(unused_mut)]
+    let mut x: i32 = relay!(VALUE + 1);
+    fn f(i: i32) -> i32 { i + 1 }
+    let mut results = Vec::new();
+    results.push({ let local = f(x); local });
+    bind!(let y = x);
+    assert_eq!(results, [f(y)]);
+    assert_eq!(Wrap(y), Wrap(std::env::var("EXPECTED").unwrap().parse().unwrap()));
+    assert_eq!(relay!({ #[allow(unused_parens)] let z = (x); z }), y);
+}
+"""
+    for i, mode in enumerate((None, "verify", "cursor", "cursor", "verify", None, "cursor")):
+        broken = i == 3
+        (work / "loaded.rs").write_text(module.replace("VALUE", "let =" if broken else str(i)), encoding="ascii")
+        child = dict(env, EXPECTED=str(i + 1))
+        if mode:
+            child["SKYFORGE_PARSER"] = mode
+        result = subprocess.run([driver if mode else "rustc", *flags], cwd=work, env=child,
+                                capture_output=True, text=True)
+        if broken:
+            if result.returncode != 1 or "error" not in result.stderr or "panicked" in result.stderr:
+                raise RuntimeError(f"missing parser diagnostic: {result.stderr[-1200:]}")
+            continue
+        if result.returncode:
+            raise RuntimeError(result.stderr[-1400:])
+        if mode:
+            row = measurement(result.stderr, *PARSER_FIELDS)
+            check_parser([row], 1, mode)
+            if (not row["parser_statements"] or not row["parser_expressions"]
+                    or row["cursor_avoided"] + row["cursor_verified"]
+                    <= row["parser_statements"] + row["parser_expressions"]):
+                raise RuntimeError(f"missing parser coverage: {row}")
+        subprocess.run([work / "top.exe"], cwd=work, env=child, check=True)
+    invalid = module.replace("VALUE", "2").replace(
+        "relay!({ #[allow(unused_parens)] let z = (x); z })", "relay!(#[allow(unused_parens)] { (x) })")
+    (work / "loaded.rs").write_text(invalid, encoding="ascii")
+    for mode in (None, "verify", "cursor"):
+        child = dict(env, SKYFORGE_PARSER=mode or "")
+        result = subprocess.run([driver if mode else "rustc", *flags, "--error-format=json"], cwd=work, env=child,
+                                capture_output=True, text=True)
+        records = [json.loads(line) for line in result.stderr.splitlines() if line.startswith("{")]
+        errors = [d["rendered"] for d in records if d.get("level") == "error" and d.get("code")]
+        if result.returncode != 1 or not any("E0658" in error for error in errors):
+            raise RuntimeError(f"expected attribute diagnostic: {result.stderr[-1000:]}")
+        if mode is None:
+            expected = errors
+        elif expected != errors:
+            raise RuntimeError("changed parser diagnostics for unstable attribute")
+    print("Verified nested statements, expression captures, attributes and parser diagnostics")
+
+
 def owner_test(root):
     """Interleave stock and optimized hashing in one incremental lineage."""
     from scaling import OWNER_FIELDS, check_owners
@@ -2085,6 +2241,9 @@ if __name__ == "__main__":
     parser.add_argument("--bitcode", action="store_true", help="verify a driver built with --bitcode")
     parser.add_argument("--candidates", action="store_true", help="verify the late-resolution experiment")
     parser.add_argument("--owners", action="store_true", help="verify the owner hashing experiment")
+    parser.add_argument("--expansion", action="store_true", help="verify the macro expansion experiment")
+    parser.add_argument("--parser", action="store_true", help="verify the parser and macro expansion experiments")
+    parser.add_argument("--frontend", action="store_true", help="verify all four front-end experiments")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(dir=ROOT / "target", prefix="compiler-test-") as tmp:
         claim_test(Path(tmp))
@@ -2106,6 +2265,15 @@ if __name__ == "__main__":
             candidate_test(Path(tmp))
         if args.owners:
             owner_test(Path(tmp))
+        if args.expansion or args.parser or args.frontend:
+            expansion_test(Path(tmp))
+        if args.parser or args.frontend:
+            parser_test(Path(tmp))
+        if args.frontend:
+            from check_frontend import test_bridge, test_combined, test_decoded
+            test_bridge(Path(tmp))
+            test_decoded(Path(tmp))
+            test_combined(Path(tmp))
         lowering_test(Path(tmp))
         partition_test(Path(tmp))
         group_test(Path(tmp))

@@ -841,6 +841,68 @@ python @base @ten --first-edit 8329
 python @base @ten --first-edit 8336 --owner-hash reuse
 ```
 
+### Removing copies inside rustc's front end
+
+The Windows `--frontend` build stages the parser, expansion, procedural
+macro server and metadata decoder from the pinned rustc source. Four
+independent switches test whether avoiding small copies can save CPU.
+
+- `--parser cursor` omits redundant token cursor snapshots around attributes.
+- `--expansion both` skips empty expansion walks and avoids rebuilding a
+  token stream when it can be used unchanged.
+- `--bridge both` uses a bounded contiguous span prefix and a few recent
+  token stream handles. The procedural macros still run.
+- `--decoded both` avoids duplicate root and filename decoding and takes
+  offsets from an imported source file without cloning its handle.
+
+In the [verification run](results/windows/tuning/front256-verify3.jsonl),
+a typical compiler checked 93,788 parser snapshots, 14,546 expansion
+leaves, 452,236 procedural macro handle lookups and 196,774 metadata
+operations. All 289 procedural macro invocations ran. The token-stream
+shortcut never fired in the Cargo workload. Separate compiler tests
+compare successful builds, diagnostic source locations, side effects,
+macro panics, recovery and changes to dependencies with stock rustc.
+The counters describe internal operations. They do not establish how
+many CPU seconds or bytes were saved.
+
+Each comparison uses the same binary, source edit shape, job limits and
+retained linker inputs. The driver was 20.6 MiB compared with 6.8 MiB for
+the smaller experimental compiler. Both arms streamed validation. Opening
+and median edited times are seconds. Totals cover the edited waves only.
+Memory is the median peak of the aggregate private working set in GiB.
+
+| Trees | Waves | Switches | Opening | Edit | Wall total | Job CPU total | rustc CPU total | Peak |
+| ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 3 | 3 | [Off](results/windows/tuning/front256-control3.jsonl) | 5.55 | 3.70 | 11.11 | 35.73 | 30.05 | 1.69 |
+| 3 | 3 | [On](results/windows/tuning/front256-all3.jsonl) | 5.57 | 3.68 | 11.02 | 34.75 | 29.48 | 1.68 |
+| 10 | 6 | [Off](results/windows/tuning/front256-control10.jsonl) | 11.95 | 6.59 | 41.23 | 403.52 | 348.25 | 5.28 |
+| 10 | 6 | [On](results/windows/tuning/front256-all10.jsonl) | 12.06 | 6.64 | 41.12 | 404.67 | 350.27 | 5.31 |
+| 10 | 6 | [On](results/windows/tuning/front256-all-b10.jsonl) | 12.19 | 6.59 | 40.92 | 397.03 | 344.98 | 5.31 |
+| 10 | 6 | [Off](results/windows/tuning/front256-control-b10.jsonl) | 12.11 | 6.56 | 40.96 | 401.36 | 345.92 | 5.33 |
+
+Across twelve ten-way edits the enabled arms took 82.04 s and used
+695.25 compiler CPU seconds, versus 82.20 s and 694.17 compiler CPU
+seconds in the controls. This gives no compelling reason to enable the
+changes. They are omitted from the ordinary build.
+
+```powershell
+python tools/build_experiment.py --bitcode --frontend
+python tools/check_experiment.py --bitcode --frontend
+$bench = 'tools/scaling.py','run','--root','target/sf-scale','--modes','session','--cpu-profile',
+         '--timeline','--graph-writes','checkpoint','--incremental-link','--object-batch','retain',
+         '--stage-objects','digest','--metadata-view','read','--phase-profile','--compact-resolver',
+         '--release-graph','--borrow-bitcode','--checkpoint-interval','6','--input-io','--stream-driver'
+$all = '--parser','cursor','--expansion','both','--bridge','both','--decoded','both'
+python @bench --count 3 --rounds 2 --first-edit 8781 --parser verify --expansion verify --bridge verify --decoded verify
+python @bench --count 3 --rounds 3 --first-edit 8784
+python @bench --count 3 --rounds 3 --first-edit 8788 @all
+$ten = '--count','10','--rounds','6'
+python @bench @ten --first-edit 8792
+python @bench @ten --first-edit 8799 @all
+python @bench @ten --first-edit 8806 @all
+python @bench @ten --first-edit 8813
+```
+
 ### Opening a baseline in a different checkout
 
 The normal sharing wrapper creates a private history before invoking

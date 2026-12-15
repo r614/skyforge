@@ -1,0 +1,141 @@
+diff --git a/rustc_expand/src/lib.rs b/rustc_expand/src/lib.rs
+--- a/rustc_expand/src/lib.rs
++++ b/rustc_expand/src/lib.rs
+@@ -12,6 +12,7 @@
+ 
+ mod build;
+ mod diagnostics;
++mod expansion;
+ mod mbe;
+ mod placeholders;
+ mod proc_macro_server;
+diff --git a/rustc_expand/src/base.rs b/rustc_expand/src/base.rs
+--- a/rustc_expand/src/base.rs
++++ b/rustc_expand/src/base.rs
+@@ -1187,6 +1187,7 @@
+ /// when a macro expansion occurs, the resulting nodes have the `backtrace()
+ /// -> expn_data` of their expansion context stored into their span.
+ pub struct ExtCtxt<'a> {
++    pub(crate) skyforge: crate::expansion::Expansion,
+     pub sess: &'a Session,
+     pub ecfg: expand::ExpansionConfig<'a>,
+     pub num_standard_library_imports: usize,
+@@ -1219,6 +1220,7 @@
+         lint_store: LintStoreExpandDyn<'a>,
+     ) -> ExtCtxt<'a> {
+         ExtCtxt {
++            skyforge: Default::default(),
+             sess,
+             ecfg,
+             num_standard_library_imports: 0,
+diff --git a/rustc_expand/src/expand.rs b/rustc_expand/src/expand.rs
+--- a/rustc_expand/src/expand.rs
++++ b/rustc_expand/src/expand.rs
+@@ -461,9 +461,11 @@
+             file_path_stack: vec![file_path],
+             dir_path,
+         });
++        self.cx.skyforge = crate::expansion::Expansion::new(self.cx.sess);
+         let krate = self.fully_expand_fragment(AstFragment::Crate(krate)).make_crate();
+         assert_eq!(krate.id, ast::CRATE_NODE_ID);
+         self.cx.trace_macros_diag();
++        mem::take(&mut self.cx.skyforge).report();
+         krate
+     }
+ 
+@@ -580,7 +582,11 @@
+                     if expanded_fragments.len() < depth {
+                         expanded_fragments.push(Vec::new());
+                     }
+-                    expanded_fragments[depth - 1].push((expn_id, expanded_fragment));
++                    // collect() pushes one invocation for each placeholder.
++                    // Derive placeholders are added separately, so decide
++                    // only after combining both lists.
++                    let leaf = derive_invocations.is_empty();
++                    expanded_fragments[depth - 1].push((expn_id, leaf, expanded_fragment));
+                     expanded_fragments_len += 1;
+                     invocations.extend(derive_invocations.into_iter().rev());
+                 }
+@@ -604,12 +610,20 @@
+         // Finally incorporate all the expanded macros into the input AST fragment.
+         let mut placeholder_expander = PlaceholderExpander::with_capacity(expanded_fragments_len);
+         while let Some(expanded_fragments) = expanded_fragments.pop() {
+-            for (expn_id, expanded_fragment) in expanded_fragments.into_iter().rev() {
+-                placeholder_expander
+-                    .add(NodeId::placeholder_from_expn_id(expn_id), expanded_fragment);
+-            }
+-        }
+-        fragment_with_placeholders.mut_visit_with(&mut placeholder_expander);
++            for (expn_id, leaf, expanded_fragment) in expanded_fragments.into_iter().rev() {
++                placeholder_expander.add(
++                    NodeId::placeholder_from_expn_id(expn_id),
++                    expanded_fragment,
++                    leaf,
++                    &mut self.cx.skyforge,
++                );
++            }
++        }
++        placeholder_expander.expand(
++            &mut fragment_with_placeholders,
++            expanded_fragments_len == 0,
++            &mut self.cx.skyforge,
++        );
+         fragment_with_placeholders
+     }
+ 
+diff --git a/rustc_expand/src/placeholders.rs b/rustc_expand/src/placeholders.rs
+--- a/rustc_expand/src/placeholders.rs
++++ b/rustc_expand/src/placeholders.rs
+@@ -214,9 +214,33 @@
+         }
+     }
+ 
+-    pub(crate) fn add(&mut self, id: ast::NodeId, mut fragment: AstFragment) {
+-        fragment.mut_visit_with(self);
++    pub(crate) fn add(
++        &mut self,
++        id: ast::NodeId,
++        mut fragment: AstFragment,
++        leaf: bool,
++        state: &mut crate::expansion::Expansion,
++    ) {
++        self.expand(&mut fragment, leaf, state);
+         self.expanded_fragments.insert(id, fragment);
++    }
++
++    pub(crate) fn expand(
++        &mut self,
++        fragment: &mut AstFragment,
++        leaf: bool,
++        state: &mut crate::expansion::Expansion,
++    ) {
++        // Only a placeholder consumes a fragment. All other flat maps
++        // preserve their inputs, including ordinary statement IDs and
++        // spans. Semicolon handling is confined to macro replacement.
++        if !state.skip(leaf) {
++            let pending = self.expanded_fragments.len();
++            fragment.mut_visit_with(self);
++            if leaf && state.verify {
++                assert_eq!(self.expanded_fragments.len(), pending);
++            }
++        }
+     }
+ 
+     fn remove(&mut self, id: ast::NodeId) -> AstFragment {
+diff --git a/rustc_expand/src/proc_macro_server.rs b/rustc_expand/src/proc_macro_server.rs
+--- a/rustc_expand/src/proc_macro_server.rs
++++ b/rustc_expand/src/proc_macro_server.rs
+@@ -681,7 +681,12 @@
+         base: Option<Self::TokenStream>,
+         streams: Vec<Self::TokenStream>,
+     ) -> Self::TokenStream {
+-        let mut stream = base.unwrap_or_default();
++        let mut streams = streams.into_iter();
++        let mut stream = if self.ecx.skyforge.tokens && base.as_ref().is_none_or(TokenStream::is_empty) {
++            self.ecx.skyforge.first(&mut streams)
++        } else {
++            base.unwrap_or_default()
++        };
+         for s in streams {
+             stream.push_stream_with_gluing(s);
+         }

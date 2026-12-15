@@ -21,6 +21,22 @@ BASE = Path(__file__).resolve().parents[1] / "docs/results/windows"
 
 
 class Scaling(unittest.TestCase):
+    def test_frontend_tables(self):
+        for name, values, invalid in (("bridge", [1, 4, 5, 7, 2, 7], ("streams", "spans")),
+                                      ("decoded", [3, 4, 20, 9, 16], ("roots", "spans"))):
+            row = dict(zip(scaling.TABLE_FIELDS[name], values, strict=True))
+            scaling.check_tables(name, [row], 1, "verify")
+            for rows in ([], [None], [row, row], [dict(row, extra=0)],
+                         [dict(row, **{next(iter(row)): True})],
+                         [dict(row, **{next(reversed(row)): 0})]):
+                with self.assertRaises(ValueError):
+                    scaling.check_tables(name, rows, 1, "verify")
+            row[next(reversed(row))] = 0
+            scaling.check_tables(name, [row], 1, "both")
+            for mode in invalid:
+                with self.assertRaises(ValueError):
+                    scaling.check_tables(name, [row], 1, mode)
+
     def test_crate_hashes(self):
         from dependency_hashes import changed, decode
         base = "example-0123456789abcdef"
@@ -212,6 +228,35 @@ class Scaling(unittest.TestCase):
                 scaling.check_graph_reads([sample], 1, mode)
         with self.assertRaises(ValueError):
             scaling.check_graph_reads([empty], 2, "read")
+
+    def test_parser_counts(self):
+        cursor = dict(parser_statements=3, parser_expressions=4, cursor_avoided=9, cursor_verified=0)
+        scaling.check_parser([cursor], 1, "cursor")
+        scaling.check_parser([dict(cursor, cursor_avoided=0, cursor_verified=7)], 1, "verify")
+        for changes in (dict(parser_statements=6), dict(cursor_verified=1), dict(cursor_avoided=11),
+                        dict(cursor_avoided=-2), dict(cursor_verified=False), dict(unknown=0)):
+            with self.assertRaises(ValueError):
+                scaling.check_parser([dict(cursor, **changes)], 1, "cursor")
+        for samples, mode in (([cursor], "verify"), (None, "cursor"), ([cursor], "bad"), ([None], "cursor")):
+            with self.assertRaises(ValueError):
+                scaling.check_parser(samples, 1, mode)
+
+    def test_expansion_counts(self):
+        valid = dict(expansion_walks=7, expansion_leaves=3, expansion_saved=0, expansion_checked=3,
+                     token_streams=4, token_trees=12, token_checked=4)
+        normal = dict(valid, expansion_checked=0, token_checked=0)
+        scaling.check_expansion([valid], 1, "verify")
+        scaling.check_expansion([normal], 1, "tokens")
+        scaling.check_expansion([dict(normal, expansion_saved=3)], 1, "both")
+        scaling.check_expansion([dict(normal, expansion_saved=3, token_streams=0, token_trees=0)], 1, "leaves")
+        for changes in (dict(expansion_walks=2), dict(expansion_saved=3), dict(expansion_checked=2),
+                        dict(token_trees=2), dict(token_checked=0), dict(token_trees=True), dict(extra=0),
+                        dict(token_streams=0, token_checked=0), dict(expansion_leaves=-1)):
+            with self.assertRaises(ValueError):
+                scaling.check_expansion([dict(valid, **changes)], 1, "verify")
+        for samples, mode in (([normal], "leaves"), ([valid], "other"), ([], "both"), ([None], "tokens")):
+            with self.assertRaises(ValueError):
+                scaling.check_expansion(samples, 1, mode)
 
     def test_owner_counts(self):
         valid = dict(owners_hashed=7, spans_direct=12, spans_fallback=2, hashes_verified=7)

@@ -1,0 +1,112 @@
+diff --git a/rustc_proc_macro/src/bridge/mod.rs b/rustc_proc_macro/src/bridge/mod.rs
+--- a/rustc_proc_macro/src/bridge/mod.rs
++++ b/rustc_proc_macro/src/bridge/mod.rs
+@@ -104,6 +104,8 @@
+ mod selfless_reify;
+ #[forbid(unsafe_code)]
+ pub mod server;
++#[forbid(unsafe_code)]
++mod skyforge;
+ #[allow(unsafe_code)]
+ mod symbol;
+ 
+diff --git a/rustc_proc_macro/src/bridge/server.rs b/rustc_proc_macro/src/bridge/server.rs
+--- a/rustc_proc_macro/src/bridge/server.rs
++++ b/rustc_proc_macro/src/bridge/server.rs
+@@ -12,8 +12,10 @@
+     PanicMessage, TokenTree, client, handle,
+ };
+ 
+-pub(super) struct HandleStore<S: Server> {
+-    token_stream: handle::OwnedStore<MarkedTokenStream<S>>,
++pub use super::skyforge::run as skyforge_run;
++
++pub(super) struct HandleStore<S: Server> {
++    token_stream: super::skyforge::Streams<S>,
+     span: handle::InternedStore<MarkedSpan<S>>,
+ }
+ 
+@@ -23,7 +25,7 @@
+         static SPAN: AtomicU32 = AtomicU32::new(1);
+ 
+         HandleStore {
+-            token_stream: handle::OwnedStore::new(&TOKEN_STREAM),
++            token_stream: super::skyforge::Streams::new(&TOKEN_STREAM),
+             span: handle::InternedStore::new(&SPAN),
+         }
+     }
+@@ -68,7 +70,8 @@
+         $(fn $method:ident($($arg:ident: $arg_ty:ty),* $(,)?) $(-> $ret_ty:ty)?;)*
+     ) => {
+         pub trait Server {
+-            type TokenStream: 'static + Clone + Default;
++            // The isolated server verifies the token stream on mirrored lookups.
++            type TokenStream: 'static + Clone + Default + PartialEq;
+             type Span: 'static + Copy + Eq + Hash;
+             type Symbol: 'static;
+ 
+diff --git a/rustc_proc_macro/src/bridge/handle.rs b/rustc_proc_macro/src/bridge/handle.rs
+--- a/rustc_proc_macro/src/bridge/handle.rs
++++ b/rustc_proc_macro/src/bridge/handle.rs
+@@ -28,10 +28,18 @@
+ }
+ 
+ impl<T> OwnedStore<T> {
+-    pub(super) fn alloc(&mut self, x: T) -> Handle {
+-        let counter = self.counter.fetch_add(1, Ordering::Relaxed);
+-        let handle = Handle::new(counter).expect("`proc_macro` handle counter overflowed");
+-        assert!(self.data.insert(handle, x).is_none());
++    pub(super) fn fresh(&self) -> Handle {
++        let counter = self.counter.fetch_add(1, Ordering::Relaxed);
++        Handle::new(counter).expect("`proc_macro` handle counter overflowed")
++    }
++
++    pub(super) fn insert(&mut self, handle: Handle, x: T) {
++        assert!(self.data.insert(handle, x).is_none());
++    }
++
++    pub(super) fn alloc(&mut self, x: T) -> Handle {
++        let handle = self.fresh();
++        self.insert(handle, x);
+         handle
+     }
+ 
+@@ -49,13 +57,13 @@
+ 
+ /// Like `OwnedStore`, but avoids storing any value more than once.
+ pub(super) struct InternedStore<T: 'static> {
+-    owned: OwnedStore<T>,
++    owned: super::skyforge::Spans<T>,
+     interner: FxHashMap<T, Handle>,
+ }
+ 
+ impl<T: Copy + Eq + Hash> InternedStore<T> {
+     pub(super) fn new(counter: &'static AtomicU32) -> Self {
+-        InternedStore { owned: OwnedStore::new(counter), interner: FxHashMap::default() }
++        InternedStore { owned: super::skyforge::Spans::new(counter), interner: FxHashMap::default() }
+     }
+ 
+     pub(super) fn alloc(&mut self, x: T) -> Handle {
+@@ -64,6 +72,6 @@
+     }
+ 
+     pub(super) fn copy(&mut self, h: Handle) -> T {
+-        self.owned[h]
++        self.owned.copy(h)
+     }
+ }
+diff --git a/rustc_expand/src/expand.rs b/rustc_expand/src/expand.rs
+--- a/rustc_expand/src/expand.rs
++++ b/rustc_expand/src/expand.rs
+@@ -462,7 +462,10 @@
+             dir_path,
+         });
+         self.cx.skyforge = crate::expansion::Expansion::new(self.cx.sess);
+-        let krate = self.fully_expand_fragment(AstFragment::Crate(krate)).make_crate();
++        let eligible = self.cx.sess.opts.test && self.cx.sess.opts.incremental.is_some();
++        let krate = rustc_proc_macro::bridge::server::skyforge_run(eligible, || {
++            self.fully_expand_fragment(AstFragment::Crate(krate)).make_crate()
++        });
+         assert_eq!(krate.id, ast::CRATE_NODE_ID);
+         self.cx.trace_macros_diag();
+         mem::take(&mut self.cx.skyforge).report();

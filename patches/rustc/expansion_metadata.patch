@@ -1,0 +1,57 @@
+diff --git a/rustc_metadata/src/lib.rs b/rustc_metadata/src/lib.rs
+--- a/rustc_metadata/src/lib.rs
++++ b/rustc_metadata/src/lib.rs
+@@ -27,4 +27,11 @@
+ 
+ pub use fs::{METADATA_FILENAME, emit_wrapper_file};
+ pub use host_dylib::{DylibError, load_symbol_from_dylib};
+-pub use rmeta::{EncodedMetadata, METADATA_HEADER, ProcMacroKind, encode_metadata, rendered_const};
++// The installed SSA and LLVM backends still own the metadata buffer
++// and loader API. Keep only the syntax-extension path private here.
++extern crate rustc_metadata as stock_metadata;
++pub use stock_metadata::EncodedMetadata;
++pub use rmeta::{
++    EncodedMetadata as IsolatedEncodedMetadata, METADATA_HEADER, ProcMacroKind, encode_metadata,
++    rendered_const,
++};
+diff --git a/rustc_metadata/src/creader.rs b/rustc_metadata/src/creader.rs
+--- a/rustc_metadata/src/creader.rs
++++ b/rustc_metadata/src/creader.rs
+@@ -9,9 +9,8 @@
+ use rustc_ast::{self as ast, *};
+ use rustc_crate_store::{CrateDepKind, CrateSource, ExternCrate, ExternCrateSource};
+ use rustc_data_structures::fx::FxHashSet;
+-use rustc_data_structures::owned_slice::OwnedSlice;
+ use rustc_data_structures::svh::Svh;
+-use rustc_data_structures::sync::{self, FreezeReadGuard, FreezeWriteGuard};
++use rustc_data_structures::sync::{FreezeReadGuard, FreezeWriteGuard};
+ use rustc_data_structures::unord::UnordMap;
+ use rustc_expand::base::SyntaxExtension;
+ use rustc_hir::def_id::{CrateNum, LOCAL_CRATE, LocalDefId, StableCrateId};
+@@ -33,7 +32,7 @@
+ use rustc_span::edition::Edition;
+ use rustc_span::{DUMMY_SP, Ident, Span, Symbol, bug, sym};
+ use rustc_structures::CrateType;
+-use rustc_target::spec::{PanicStrategy, Target};
++use rustc_target::spec::PanicStrategy;
+ use tracing::{debug, info};
+ 
+ use crate::diagnostics;
+@@ -42,16 +41,7 @@
+     CrateDep, CrateMetadata, CrateNumMap, CrateRoot, MetadataBlob, TargetModifiers,
+ };
+ 
+-/// The backend's way to give the crate store access to the metadata in a library.
+-/// Note that it returns the raw metadata bytes stored in the library file, whether
+-/// it is compressed, uncompressed, some weird mix, etc.
+-/// rmeta files are backend independent and not handled here.
+-pub trait MetadataLoader {
+-    fn get_rlib_metadata(&self, target: &Target, filename: &Path) -> Result<OwnedSlice, String>;
+-    fn get_dylib_metadata(&self, target: &Target, filename: &Path) -> Result<OwnedSlice, String>;
+-}
+-
+-pub type MetadataLoaderDyn = dyn MetadataLoader + Send + Sync + sync::DynSend + sync::DynSync;
++pub use crate::stock_metadata::creader::{MetadataLoader, MetadataLoaderDyn};
+ 
+ pub struct CStore {
+     metadata_loader: Box<MetadataLoaderDyn>,

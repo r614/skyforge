@@ -45,6 +45,39 @@ OWNER_INPUTS = {
     "rustc_data_structures/src/stable_hash.rs": "2f3dcaed121b363cfe0102b35aaf52a7579c2ed0408a4921f5c466a2f94676a1",
     "rustc_middle/src/ty/context.rs": "7b484894e3e22aedd8a9152ec10eec544ff37be9a242c346cd37473c2edc2381",
 }
+FRONTEND_INPUTS = {
+    "compiler/rustc_proc_macro/Cargo.toml": "19cc449e6402762e320fe04604d045b7018854f43405c25a25afbfcd9894ee79",
+    "library/proc_macro/src/lib.rs": "814abfb907cecb3db568919f4b022ada310818f023fe3699815b815088f3743d",
+    "library/proc_macro/src/bridge/mod.rs": "cdcdf5e2d24471f06b59f2baa7f254c5160bc0acc25a06c535f8cb3872eeb83b",
+    "library/proc_macro/src/bridge/server.rs": "1a6eb7d13e8af5b16e3fa7930e4ff2925bf861ec4b86e06df75595d01e9e8d3a",
+    "library/proc_macro/src/bridge/handle.rs": "cd7e0b6c7940f7ae9baad9c463e4bc3a77dd5db29922a2e988dfeef4230d5bde",
+    "compiler/rustc_metadata/src/rmeta/decoder.rs": "d708a9140ff098d567a58cf3baaf73261d7a943613204289f34854c55303f04d",
+    "compiler/rustc_metadata/src/rmeta/mod.rs": "289f8afef96f4d8e48cfaa820107eacdcbf6201cecf0b6a71dd8ada98c393aed",
+}
+PARSER_INPUTS = {
+    "rustc_interface/src/passes.rs": "db2febfd53feed6a42a1302f2409ac3b1017d2d527e55f77e347931bd662e2aa",
+    "rustc_parse/src/lib.rs": "1e1848276eba07a026b315fab2dc9b5a8b350ace34bec562a014bd94b0f69c3d",
+    "rustc_parse/src/parser/mod.rs": "79e702b029623adb523f7fd6886c946388efff9b236c46f24c6594c08d39dc77",
+    "rustc_parse/src/parser/attr.rs": "aa15ab56d200c0f261122aeda250877a84cf0f3c5a18609e9ce8b2438b64e894",
+    "rustc_parse/src/parser/attr_wrapper.rs": "189cb4413a879faf8170ebd809ebf80ead01d529b604741c965000be39792aae",
+    "rustc_parse/src/parser/expr.rs": "7defe1a7ca978b077df460993ca37ca720cc7a3c42f5c4389ef0c5de785fa321",
+    "rustc_parse/src/parser/stmt.rs": "8873ec85cf8c48c3509787f84b826c730dee577df9953785d6e47fb11b04629e",
+    "rustc_attr_parsing/src/lib.rs": "43ee955c8b47db08a1602190ee191ae1335d89634d33a73d5b6d67e1066ab353",
+}
+EXPANSION_INPUTS = {
+    "rustc_expand/src/lib.rs": "ff89751182bfb62b8b9570362370f2b6552e82b48f487e3ab021dfaa76b8e9b5",
+    "rustc_expand/src/base.rs": "7818b2203de0884b78f2c193be462c73bd42b6ab61624c082d17720f7e2b8463",
+    "rustc_expand/src/expand.rs": "2cb04ff18db5c8db1026f5cb8fa2ceda75f2d09d08a90e63981d45cd1a36d4d0",
+    "rustc_expand/src/placeholders.rs": "77b222acf17252138df9123f3b19ea766d1de0e5147c2a3aff0e5d5a00b29642",
+    "rustc_expand/src/proc_macro_server.rs": "5e78c2f4786baf3f140d143248eb08b66e8da344900df46f60ded6d1dc16c1f0",
+    "rustc_metadata/src/lib.rs": "9476ee543b1b4ecb1d18288d3f9eebb787cc88e74a242f236e7226f1f987d894",
+    "rustc_metadata/src/creader.rs": "33f723fa975dac99901a431e37bbe4ec7ded453758a88374d1b8b358f0db1cde",
+    "rustc_ast/src/mut_visit.rs": "b4cea63d91c4a5e8abd578104cd4d1662874363457ede143472c1aac26c9bb38",
+    "rustc_ast/src/visit.rs": "db507bc9c3ffbafb167e5370f01bcae05f5e509bb0dd33a507f5067875753b89",
+    "rustc_ast/src/tokenstream.rs": "49e3074818514bc97876b6a87161bebe5dabceffada4592a68b3ff7a8f3a3f47",
+    "rustc_ast/src/token.rs": "c23ea560d209c8be06e774ee62ba30abbe31a1178ca6a959421d5afa02a7cde1",
+    "rustc_data_structures/src/flat_map_in_place.rs": "f2948a1997f252145352c59282b4052af75e9a7b2a4b20c98fcb052573c55a13",
+}
 GRAPH_INPUTS = {
     **BITCODE_INPUTS,
     "rustc_incremental/src/lib.rs": "55f5fd90cbf3d24edc795584bd406d3d16a09ffe5887240d0aec35e2cfb2f6c9",
@@ -63,7 +96,7 @@ PATCHES = ROOT / "patches/rustc"
 DEST = ROOT / "target/experiment/release"
 
 
-def patch(stage, env, *, owners=False, candidates=False):
+def patch(stage, env, *, owners=False, candidates=False, expansion=False, parser=False, frontend=False):
     shutil.copytree(ROOT / "driver/src", stage / "driver/src")
     (stage / "src").mkdir()
     shutil.copyfile(ROOT / "src/protocol.rs", stage / "src/protocol.rs")
@@ -79,6 +112,16 @@ def patch(stage, env, *, owners=False, candidates=False):
     for name in ("graph.rs", "spare.rs", "seed.rs", "window.rs", "causes.rs"):
         (stage / "rustc_incremental/src" / name).write_bytes((PATCHES / name).read_bytes().replace(b"\r\n", b"\n"))
     shutil.copyfile(PATCHES / "reading.rs", stage / "rustc_incremental/src/persist/reading.rs")
+    if expansion:
+        patches.extend(["expansion", "expansion_metadata"])
+        shutil.copyfile(PATCHES / "expansion.rs", stage / "rustc_expand/src/expansion.rs")
+    if parser:
+        patches.extend(["parser", "parse_scope"])
+        shutil.copyfile(PATCHES / "parser.rs", stage / "rustc_parse/src/skyforge.rs")
+    if frontend:
+        patches.extend(["bridge", "decoded"])
+        shutil.copyfile(PATCHES / "bridge.rs", stage / "rustc_proc_macro/src/bridge/skyforge.rs")
+        shutil.copyfile(PATCHES / "decoded.rs", stage / "rustc_metadata/src/decoded.rs")
     if candidates:
         patches.append("candidates")
     if owners:
@@ -112,7 +155,7 @@ def check_target(stage, cargo, env):
         raise RuntimeError("update Cargo with python tools/rustc.py --stable session-setup")
 
 
-def build(stage, *, bitcode=False, candidates=False, owners=False):
+def build(stage, *, bitcode=False, candidates=False, owners=False, expansion=False, parser=False, frontend=False):
     env = benchmark.environment(STABLE)
     rustc = Path(benchmark.output(env, "rustup", "which", "--toolchain", STABLE, "rustc"))
     version = benchmark.output(env, rustc, "-vV")
@@ -142,6 +185,20 @@ def build(stage, *, bitcode=False, candidates=False, owners=False):
     if bitcode:
         check_target(stage, BIN / "skyforge-cargo.exe", env)
     crates = list(CRATES)
+    if frontend:
+        parser = True
+        for name, expected in FRONTEND_INPUTS.items():
+            if hashlib.sha256((compiler.parent / name).read_text("utf-8").encode()).hexdigest() != expected:
+                raise RuntimeError(f"unexpected proc macro or metadata source in {name}")
+        crates.insert(crates.index("rustc_interface"), "rustc_proc_macro")
+    if parser:
+        # Parser and attribute types cross the syntax extension boundary.
+        expansion = True
+        for name, expected in PARSER_INPUTS.items():
+            if hashlib.sha256((compiler / name).read_text("utf-8").encode()).hexdigest() != expected:
+                raise RuntimeError(f"unexpected parser implementation in {name}")
+        i = crates.index("rustc_interface")
+        crates[i:i] = ["rustc_parse", "rustc_attr_parsing"]
     if owners:
         for name, expected in OWNER_INPUTS.items():
             if hashlib.sha256((compiler / name).read_text("utf-8").encode()).hexdigest() != expected:
@@ -151,14 +208,29 @@ def build(stage, *, bitcode=False, candidates=False, owners=False):
             source = compiler / "rustc_resolve/src" / name
             if hashlib.sha256(source.read_text("utf-8").encode()).hexdigest() != expected:
                 raise RuntimeError(f"unexpected name resolution implementation in {name}")
+    if expansion:
+        for name, expected in EXPANSION_INPUTS.items():
+            if hashlib.sha256((compiler / name).read_text("utf-8").encode()).hexdigest() != expected:
+                raise RuntimeError(f"unexpected macro expansion implementation in {name}")
+        # Consumers of SyntaxExtension must use the same expansion crate.
+        # The metadata loader and buffer shared with LLVM stay in the sysroot.
+        i = crates.index("rustc_interface")
+        crates[i:i] = ["rustc_expand", "rustc_expand_queries", "rustc_builtin_macros", "rustc_metadata"]
+    if candidates or expansion:
         crates.insert(crates.index("rustc_interface"), "rustc_resolve")
     for name in crates:
         shutil.copytree(compiler / name, stage / name)
-    patch(stage, env, owners=owners, candidates=candidates)
+    if frontend:
+        # The compiler crate points straight at library/proc_macro.
+        shutil.copytree(compiler.parent / "library/proc_macro/src", stage / "rustc_proc_macro/src")
+    patch(stage, env, owners=owners, candidates=candidates, expansion=expansion, parser=parser, frontend=frontend)
     cfg = dict(env, CFG_RELEASE=STABLE, CFG_VERSION=version.splitlines()[0].removeprefix("rustc "),
                CFG_VER_DATE=fields["commit-date"], CFG_VER_HASH=REV, CFG_RELEASE_CHANNEL="stable",
                RUSTC_INSTALL_BINDIR="bin", CFG_DEFAULT_CODEGEN_BACKEND="llvm",
                SKYFORGE_COMPILER_ID=REV + "-" + HOST)
+    if expansion:
+        cfg.update(CFG_VIRTUAL_RUST_SOURCE_BASE_DIR="/rustc/" + REV,
+                   CFG_VIRTUAL_RUSTC_DEV_SOURCE_BASE_DIR="/rustc/" + REV)
 
     host = stage / "skyforge-bitcode-host.exe"
 
@@ -179,6 +251,14 @@ def build(stage, *, bitcode=False, candidates=False, owners=False):
                         *args], cwd=stage, check=True, env=settings)
 
     variants = {}
+    if expansion:
+        # The sysroot contains two builds of each crate. Select the
+        # compiler-side ones reported by -Zls=root on the pinned rustc.
+        libdir = rustc.parent.parent / "lib/rustlib" / HOST / "lib"
+        variants["twox_hash"] = (libdir / "libtwox_hash-019f0ded56ea7536.rmeta").resolve(strict=True)
+        if parser:
+            name = "librustc_literal_escaper-15efa473a0fb6191.rmeta"
+            variants["rustc_literal_escaper"] = (libdir / name).resolve(strict=True)
     for crate in crates:
         local = stage / crate
         manifest = tomllib.loads((local / "Cargo.toml").read_text("utf-8"))
@@ -234,6 +314,10 @@ if __name__ == "__main__":
     parser.add_argument("--candidates", action="store_true",
                         help="compile the isolated late-resolution experiment")
     parser.add_argument("--owners", action="store_true", help="compile the HIR owner fingerprint experiment")
+    parser.add_argument("--expansion", action="store_true", help="compile the macro expansion experiment")
+    parser.add_argument("--parser", action="store_true", help="also stage the parser (includes --expansion)")
+    parser.add_argument("--frontend", action="store_true",
+                        help="include --parser plus proc macro server and metadata decoder experiments")
     options = parser.parse_args()
     with tempfile.TemporaryDirectory(dir=ROOT / "target", prefix="compiler-") as temp:
         build(Path(temp), **vars(options))

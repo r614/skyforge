@@ -183,7 +183,8 @@ def launcher(options):
                 "SKYFORGE_PREFETCH_HIR", "SKYFORGE_CGU_ISOLATION", "SKYFORGE_CGU_GROUPS",
                 "SKYFORGE_PHASE_PROFILE", "SKYFORGE_METADATA_VIEW", "SKYFORGE_PHASE_LIMIT",
                 "SKYFORGE_RELEASE_GRAPH", "SKYFORGE_COMPACT_RESOLVER", "SKYFORGE_TRAIT_CANDIDATES",
-                "SKYFORGE_OWNER_HASH"}
+                "SKYFORGE_OWNER_HASH", "SKYFORGE_EXPANSION", "SKYFORGE_PARSER",
+                "SKYFORGE_BRIDGE", "SKYFORGE_DECODED"}
     if switches.isdisjoint(options):
         return LAUNCHER
     from build_experiment import DEST
@@ -553,6 +554,17 @@ def worker(cfg):
                 if "SKYFORGE_OWNER_HASH" in cfg["options"] and case != "unchanged":
                     usage["owner_hashes"] = [measurement(out, *OWNER_FIELDS) for out in outputs]
                     check_owners(usage["owner_hashes"], len(trees), cfg["options"]["SKYFORGE_OWNER_HASH"])
+                if "SKYFORGE_EXPANSION" in cfg["options"] and case != "unchanged":
+                    usage["expansions"] = [measurement(out, *EXPANSION_FIELDS) for out in outputs]
+                    check_expansion(usage["expansions"], len(trees), cfg["options"]["SKYFORGE_EXPANSION"])
+                if "SKYFORGE_PARSER" in cfg["options"] and case != "unchanged":
+                    usage["parser_cursors"] = [measurement(out, *PARSER_FIELDS) for out in outputs]
+                    check_parser(usage["parser_cursors"], len(trees), cfg["options"]["SKYFORGE_PARSER"])
+                for feature, fields in TABLE_FIELDS.items():
+                    setting = cfg["options"].get("SKYFORGE_" + feature.upper())
+                    if setting and case != "unchanged":
+                        usage[feature] = [measurement(out, *fields) for out in outputs]
+                        check_tables(feature, usage[feature], len(trees), setting)
                 if "SKYFORGE_PHASE_LIMIT" in cfg["options"] and case != "unchanged":
                     usage["phase_limits"] = [measurement(out, *LIMIT_FIELDS) for out in outputs]
                     check_limits(usage["phase_limits"], usage["durations_us"], cfg["options"]["SKYFORGE_PHASE_LIMIT"])
@@ -629,6 +641,74 @@ def check_resolvers(samples, count):
             or any(type(v) is not int for v in s.values())
             or not 0 <= s["detached_slots"] < s["indexed_slots"] for s in samples):
         raise ValueError("missing or inconsistent AST index measurements")
+
+
+TABLE_FIELDS = {
+    "bridge": ("bridge_runs", "bridge_spans", "bridge_span_reads", "bridge_streams",
+               "bridge_stream_hits", "bridge_checked"),
+    "decoded": ("decoded_roots", "decoded_tables", "decoded_filenames", "decoded_spans", "decoded_verified"),
+}
+TABLE_MODES = {"bridge": ("spans", "streams", "both", "verify"), "decoded": ("roots", "spans", "both", "verify")}
+
+
+def check_tables(feature, samples, count, mode):
+    fields = TABLE_FIELDS[feature]
+    if mode not in TABLE_MODES[feature] or not isinstance(samples, list) or len(samples) != count:
+        raise ValueError(f"missing {feature} measurements")
+    for s in samples:
+        if (not isinstance(s, dict) or set(s) != set(fields)
+                or any(type(v) is not int or v < 0 for v in s.values())):
+            raise ValueError(f"expected {feature} measurements, build with --frontend")
+        if feature == "bridge":
+            runs, spans, reads, streams, hits, checked = (s[k] for k in fields)
+            if (spans > 2048 * runs or (not runs and streams)
+                    or (not spans and reads) or (not streams and hits)
+                    or (mode == "streams" and spans) or (mode == "spans" and streams)
+                    or checked != (reads + hits if mode == "verify" else 0)):
+                raise ValueError("inconsistent macro bridge measurements")
+        else:
+            roots, tables, filenames, spans, checked = (s[k] for k in fields)
+            if ((mode == "spans" and (roots or tables or filenames)) or (mode == "roots" and spans)
+                    or (not tables and filenames)
+                    or checked != (roots + tables + spans if mode == "verify" else 0)):
+                raise ValueError("inconsistent decoded metadata measurements")
+
+
+PARSER_FIELDS = ("parser_statements", "parser_expressions", "cursor_avoided", "cursor_verified")
+
+
+def check_parser(samples, count, mode):
+    if mode not in ("cursor", "verify") or not isinstance(samples, list) or len(samples) != count:
+        raise ValueError("missing parser measurements")
+    for s in samples:
+        if (not isinstance(s, dict) or set(s) != set(PARSER_FIELDS)
+                or any(type(v) is not int or v < 0 for v in s.values())):
+            raise ValueError("expected parser measurements, build with --parser")
+        stmts, exprs, saved, checked = (s[k] for k in PARSER_FIELDS)
+        if (not stmts + exprs <= saved + checked <= 2 * stmts + exprs
+                or (checked if mode == "cursor" else saved)):
+            raise ValueError("inconsistent parser measurements")
+
+
+EXPANSION_MODES = ("leaves", "tokens", "both", "verify")
+EXPANSION_FIELDS = ("expansion_walks", "expansion_leaves", "expansion_saved", "expansion_checked",
+                    "token_streams", "token_trees", "token_checked")
+
+
+def check_expansion(samples, count, mode):
+    if mode not in EXPANSION_MODES or not isinstance(samples, list) or len(samples) != count:
+        raise ValueError("missing expansion measurements")
+    for s in samples:
+        if (not isinstance(s, dict) or set(s) != set(EXPANSION_FIELDS)
+                or any(type(v) is not int or v < 0 for v in s.values())):
+            raise ValueError("expected macro expansion measurements, build with --expansion")
+        walks, leaves, saved, checked, streams, trees, verified = (s[k] for k in EXPANSION_FIELDS)
+        if (not walks or leaves > walks
+                or saved != (leaves if mode in ("leaves", "both") else 0)
+                or checked != (leaves if mode == "verify" else 0)
+                or (mode == "leaves" and streams) or streams > trees or (not streams and trees)
+                or verified != (streams if mode == "verify" else 0)):
+            raise ValueError("inconsistent expansion measurements")
 
 
 OWNER_FIELDS = ("owners_hashed", "spans_direct", "spans_fallback", "hashes_verified")
@@ -895,6 +975,13 @@ def run(args):
         options["SKYFORGE_TRAIT_CANDIDATES"] = args.trait_candidates
     if args.owner_hash:
         options["SKYFORGE_OWNER_HASH"] = args.owner_hash
+    if args.expansion:
+        options["SKYFORGE_EXPANSION"] = args.expansion
+    if args.parser:
+        options["SKYFORGE_PARSER"] = args.parser
+    for feature in TABLE_FIELDS:
+        if requested := getattr(args, feature, None):
+            options["SKYFORGE_" + feature.upper()] = requested
     if args.metadata_view:
         options["SKYFORGE_METADATA_VIEW"] = args.metadata_view
     if getattr(args, "graph_read", None):
@@ -1289,6 +1376,25 @@ def summaries(path):
             raise ValueError(f"unexpected HIR owner measurements in {path}: {key}")
         if owners:
             check_owners(row["owner_hashes"], count, owner_mode)
+        expansion = info.get("session_options", {}).get("SKYFORGE_EXPANSION")
+        expanded = edited and row["mode"] == "session" and expansion is not None
+        if expanded != ("expansions" in row):
+            raise ValueError(f"unexpected macro expansion measurements in {path}: {key}")
+        if expanded:
+            check_expansion(row["expansions"], count, expansion)
+        parser = info.get("session_options", {}).get("SKYFORGE_PARSER")
+        parsed = edited and row["mode"] == "session" and parser is not None
+        if parsed != ("parser_cursors" in row):
+            raise ValueError(f"unexpected parser measurements in {path}: {key}")
+        if parsed:
+            check_parser(row["parser_cursors"], count, parser)
+        for feature in TABLE_FIELDS:
+            setting = info.get("session_options", {}).get("SKYFORGE_" + feature.upper())
+            required = edited and row["mode"] == "session" and setting is not None
+            if required != (feature in row):
+                raise ValueError(f"unexpected {feature} measurements in {path}: {key}")
+            if required:
+                check_tables(feature, row[feature], count, setting)
         inputs = edited and row["mode"] == "session" and "SKYFORGE_INPUT_IO" in info.get("session_options", {})
         if inputs != ("input_costs" in row):
             raise ValueError(f"unexpected object I/O measurements in {path}: {key}")
@@ -1372,6 +1478,16 @@ def summaries(path):
                 if "owner_hashes" in group[0]:
                     for field in OWNER_FIELDS:
                         stats[field] = sum(s[field] for r in group for s in r["owner_hashes"])
+                if "expansions" in group[0]:
+                    for field in EXPANSION_FIELDS:
+                        stats[field] = sum(s[field] for r in group for s in r["expansions"])
+                if "parser_cursors" in group[0]:
+                    for field in PARSER_FIELDS:
+                        stats[field] = sum(s[field] for r in group for s in r["parser_cursors"])
+                for feature, fields in TABLE_FIELDS.items():
+                    if feature in group[0]:
+                        for field in fields:
+                            stats[field] = sum(s[field] for r in group for s in r[feature])
                 if "input_costs" in group[0]:
                     import input_costs
                     for field in input_costs.FIELDS:
@@ -1471,6 +1587,14 @@ def main():
                          help="reuse trait candidates within a single late-resolution walk")
     measure.add_argument("--owner-hash", choices=("reuse", "verify"),
                          help="reuse the parent span and definition hash while fingerprinting a single HIR owner")
+    measure.add_argument("--expansion", choices=EXPANSION_MODES,
+                         help="test avoiding empty macro expansion walks and token stream copies")
+    measure.add_argument("--parser", choices=("cursor", "verify"),
+                         help="test avoiding redundant parser cursor snapshots")
+    measure.add_argument("--bridge", choices=TABLE_MODES["bridge"],
+                         help="test compact proc macro span and token stream storage")
+    measure.add_argument("--decoded", choices=TABLE_MODES["decoded"],
+                         help="test avoiding repeated decoding of dependency metadata")
     measure.add_argument("--phase-profile", action="store_true",
                          help="record isolated compiler memory, CPU and wall clocks at phase boundaries")
     measure.add_argument("--input-io", action="store_true",

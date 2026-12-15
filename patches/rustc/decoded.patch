@@ -1,0 +1,278 @@
+diff --git a/rustc_metadata/src/lib.rs b/rustc_metadata/src/lib.rs
+--- a/rustc_metadata/src/lib.rs
++++ b/rustc_metadata/src/lib.rs
+@@ -13,6 +13,7 @@
+ 
+ pub use rmeta::provide;
+ 
++mod decoded;
+ mod dependency_format;
+ mod eii;
+ mod foreign_modules;
+diff --git a/rustc_metadata/src/creader.rs b/rustc_metadata/src/creader.rs
+--- a/rustc_metadata/src/creader.rs
++++ b/rustc_metadata/src/creader.rs
+@@ -45,6 +45,7 @@
+ 
+ pub struct CStore {
+     metadata_loader: Box<MetadataLoaderDyn>,
++    decoded: std::sync::OnceLock<crate::decoded::Policy>,
+ 
+     metas: IndexVec<CrateNum, Option<Box<CrateMetadata>>>,
+     injected_panic_runtime: Option<CrateNum>,
+@@ -523,6 +524,7 @@
+     pub fn new(metadata_loader: Box<MetadataLoaderDyn>) -> CStore {
+         CStore {
+             metadata_loader,
++            decoded: Default::default(),
+             // We add an empty entry for LOCAL_CRATE (which maps to zero) in
+             // order to make array indices in `metas` match with the
+             // corresponding `CrateNum`. This first entry will always remain
+@@ -541,6 +543,10 @@
+         }
+     }
+ 
++    fn decoded(&self, sess: &Session) -> &crate::decoded::Policy {
++        self.decoded.get_or_init(|| crate::decoded::Policy::new(sess))
++    }
++
+     fn existing_match(&self, name: Symbol, hash: Option<Svh>) -> Option<CrateNum> {
+         let hash = hash?;
+         let cnum = *self.hash_to_cnum.get(&hash)?;
+@@ -614,6 +620,7 @@
+             dep_root_for_errors,
+             &crate_root,
+             &metadata,
++            &unhashed.dep_extra_filenames,
+             cnum,
+             dep_kind,
+             private_dep,
+@@ -646,6 +653,7 @@
+             source,
+             private_dep,
+             host_hash,
++            self.decoded(tcx.sess).clone(),
+         );
+ 
+         self.set_crate_data(cnum, crate_metadata);
+@@ -802,7 +810,11 @@
+             );
+             let mut crate_rejections = CrateRejections::default();
+ 
+-            match self.load(&mut locator, &mut crate_rejections)? {
++            match self.load_library(
++                &mut locator,
++                &mut crate_rejections,
++                Some(self.decoded(tcx.sess)),
++            )? {
+                 Some(res) => (res, None),
+                 None => {
+                     info!("falling back to loading proc_macro");
+@@ -854,10 +866,33 @@
+         locator: &CrateLocator<'_>,
+         crate_rejections: &mut CrateRejections,
+     ) -> Result<Option<LoadResult>, CrateError> {
+-        let Some(library) = locator.maybe_load_library_crate(crate_rejections)? else {
+-            return Ok(None);
+-        };
+-
++        // A proc macro candidate can be discarded before registration, e.g.
++        // when target and host must both load. Always decode those roots now.
++        self.load_library(locator, crate_rejections, None)
++    }
++
++    fn load_library(
++        &self,
++        locator: &CrateLocator<'_>,
++        crate_rejections: &mut CrateRejections,
++        decoded: Option<&crate::decoded::Policy>,
++    ) -> Result<Option<LoadResult>, CrateError> {
++        let Some(library) = locator.maybe_load_library_crate(crate_rejections)? else {
++            return Ok(None);
++        };
++
++        // set_crate_data indexes every populated metas slot. Only absence
++        // rules out a duplicate, including in the presence of hash collisions.
++        // This ordinary library goes straight to register_crate, which still
++        // decodes the full root from this exact blob before using it.
++        let unique = decoded.filter(|policy| {
++            policy.roots && self.hash_to_cnum.get(&library.metadata.get_crate_hash()).is_none()
++        });
++        if let Some(policy) = unique.filter(|policy| !policy.verify) {
++            policy.root();
++            return Ok(Some(LoadResult::Loaded(library)));
++        }
++
+         // In the case that we're loading a crate, but not matching
+         // against a hash, we could load a crate which has the same hash
+         // as an already loaded crate. If this is the case prevent
+@@ -873,6 +908,10 @@
+                 break;
+             }
+         }
++        if let Some(policy) = unique {
++            assert!(matches!(&result, LoadResult::Loaded(_)), "unindexed duplicate metadata");
++            policy.root();
++        }
+         Ok(Some(result))
+     }
+ 
+@@ -883,6 +922,7 @@
+         dep_root_for_errors: &CratePaths,
+         crate_root: &CrateRoot,
+         metadata: &MetadataBlob,
++        filenames: &IndexVec<CrateNum, String>,
+         krate: CrateNum,
+         dep_kind: CrateDepKind,
+         parent_is_private: bool,
+@@ -903,7 +943,18 @@
+         // Encoded outside the hashed crate root; see `CrateRootUnhashed::dep_extra_filenames`.
+         // Holds one entry per dep after the unused `LOCAL_CRATE` slot, so it lines up with `deps`
+         // once that slot is skipped.
+-        let dep_extra_filenames = metadata.get_dep_extra_filenames();
++        let policy = self.decoded(tcx.sess);
++        let original;
++        let dep_extra_filenames = if policy.roots {
++            if policy.verify {
++                assert_eq!(filenames, &metadata.get_dep_extra_filenames());
++            }
++            policy.table(deps.len());
++            filenames
++        } else {
++            original = metadata.get_dep_extra_filenames();
++            &original
++        };
+         assert_eq!(
+             dep_extra_filenames.len(),
+             deps.len() + 1,
+diff --git a/rustc_metadata/src/rmeta/mod.rs b/rustc_metadata/src/rmeta/mod.rs
+--- a/rustc_metadata/src/rmeta/mod.rs
++++ b/rustc_metadata/src/rmeta/mod.rs
+@@ -329,7 +329,7 @@
+     /// The `-C extra-filename` of each dependency, indexed by the `CrateNum` they had in *this*
+     /// crate's encoding. The `LOCAL_CRATE` slot is unused filler so that dependency `CrateNum`s
+     /// can index this directly; this crate's own value is `extra_filename` above.
+-    dep_extra_filenames: IndexVec<CrateNum, String>,
++    pub(crate) dep_extra_filenames: IndexVec<CrateNum, String>,
+ }
+ 
+ /// On-disk representation of `DefId`.
+diff --git a/rustc_metadata/src/rmeta/decoder.rs b/rustc_metadata/src/rmeta/decoder.rs
+--- a/rustc_metadata/src/rmeta/decoder.rs
++++ b/rustc_metadata/src/rmeta/decoder.rs
+@@ -91,6 +91,7 @@
+ pub(crate) struct CrateMetadata {
+     /// The primary crate data - binary metadata blob.
+     blob: MetadataBlob,
++    decoded: crate::decoded::Policy,
+ 
+     // --- Some data pre-decoded from the metadata blob, usually for performance ---
+     /// Data about the top-level items in a crate, as well as various crate-level metadata.
+@@ -163,6 +164,25 @@
+     translated_source_file: Arc<rustc_span::SourceFile>,
+ }
+ 
++// A span needs only these three immutable byte offsets. The import
++// cache continues to own the same Arc and performs all lazy imports.
++struct ImportedPositions {
++    original_start_pos: rustc_span::BytePos,
++    original_end_pos: rustc_span::BytePos,
++    translated_start_pos: rustc_span::BytePos,
++}
++
++impl ImportedSourceFile {
++    #[inline]
++    fn positions(&self) -> ImportedPositions {
++        ImportedPositions {
++            original_start_pos: self.original_start_pos,
++            original_end_pos: self.original_end_pos,
++            translated_start_pos: self.translated_source_file.start_pos,
++        }
++    }
++}
++
+ /// Decode context used when we just have a blob of metadata from which we have to decode a header
+ /// and [`CrateRoot`]. After that, [`MetadataDecodeContext`] can be used.
+ /// Most notably, [`BlobDecodeContext]` doesn't implement [`SpanDecoder`]
+@@ -645,8 +665,8 @@
+             source_file.original_end_pos
+         );
+ 
+-        let lo = lo + source_file.translated_source_file.start_pos;
+-        let hi = hi + source_file.translated_source_file.start_pos;
++        let lo = lo + source_file.translated_start_pos;
++        let hi = hi + source_file.translated_start_pos;
+ 
+         // Do not try to decode parent for foreign spans (it wasn't encoded in the first place).
+         SpanData { lo, hi, ctxt, parent: None }
+@@ -1690,8 +1710,8 @@
+     /// external crate's metadata:
+     /// For every SourceFile in the external source_map an 'inline' copy is created in the
+     /// local source_map. The correspondence relation between external and local
+-    /// SourceFiles is recorded in the `ImportedSourceFile` objects returned from this
+-    /// function. When an item from an external crate is later inlined into this
++    /// SourceFiles is recorded in the `ImportedSourceFile` cache. This function
++    /// returns its byte positions. When an item from an external crate is later inlined into this
+     /// crate, this correspondence information is used to translate the span
+     /// information of the inlined item so that it refers the correct positions in
+     /// the local source_map (see `<decoder::DecodeContext as SpecializedDecoder<Span>>`).
+@@ -1708,7 +1728,7 @@
+     ///
+     /// Proc macro crates don't currently export spans, so this function does not have
+     /// to work for them.
+-    fn imported_source_file(&self, tcx: TyCtxt<'_>, source_file_index: u32) -> ImportedSourceFile {
++    fn imported_source_file(&self, tcx: TyCtxt<'_>, source_file_index: u32) -> ImportedPositions {
+         fn filter<'a>(
+             tcx: TyCtxt<'_>,
+             real_source_base_dir: &Option<PathBuf>,
+@@ -1811,7 +1831,7 @@
+         for _ in import_info.len()..=(source_file_index as usize) {
+             import_info.push(None);
+         }
+-        import_info[source_file_index as usize]
++        let file = import_info[source_file_index as usize]
+             .get_or_insert_with(|| {
+                 let source_file_to_import = self
+                     .root
+@@ -1913,8 +1933,23 @@
+                     original_end_pos,
+                     translated_source_file: local_version,
+                 }
+-            })
+-            .clone()
++            });
++        if !self.decoded.spans {
++            let owned = file.clone();
++            drop(import_info);
++            return owned.positions();
++        }
++
++        let positions = file.positions();
++        if self.decoded.verify {
++            let owned = file.clone();
++            assert_eq!(positions.original_start_pos, owned.original_start_pos);
++            assert_eq!(positions.original_end_pos, owned.original_end_pos);
++            assert_eq!(positions.translated_start_pos, owned.translated_source_file.start_pos);
++        }
++        drop(import_info);
++        self.decoded.span();
++        positions
+     }
+ 
+     fn get_attr_flags(&self, index: DefIndex) -> AttrFlags {
+@@ -1961,6 +1996,7 @@
+         source: CrateSource,
+         private_dep: bool,
+         host_hash: Option<Svh>,
++        decoded: crate::decoded::Policy,
+     ) -> CrateMetadata {
+         let trait_impls = root
+             .impls
+@@ -1976,6 +2012,7 @@
+ 
+         let mut cdata = CrateMetadata {
+             blob,
++            decoded,
+             root,
+             unhashed,
+             trait_impls,
