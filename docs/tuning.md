@@ -852,6 +852,46 @@ The experiment requires the prepared toolchain. Its placement decisions
 can change optimization and code size. Keep the ordinary release build
 for final validation.
 
+### Cost on ordinary edits
+
+In a fresh ten-worktree comparison, each checkout kept editing a local
+literal. The feedback rule kept the existing layout on all 120 Skyforge
+edits across two runs. Here are medians across six waves per mode.
+Times are seconds, CPU includes all ten worktrees and memory is the
+sampled peak of their combined private bytes.
+
+| Run | Mode | Wall | Job CPU | rustc CPU | Linker CPU | Private GiB |
+|---|---|---:|---:|---:|---:|---:|
+| [Compact](results/windows/tuning/feedback256-wide10.jsonl) | Cargo | 13.58 | 102.06 | 75.43 | 15.17 | 11.03 |
+| | sccache | 13.24 | 104.28 | 75.88 | 16.10 | 11.14 |
+| | Skyforge | 9.93 | 96.20 | 77.91 | 10.97 | 10.37 |
+| [Incremental LINK](results/windows/tuning/feedback256-ilk10.jsonl) | Cargo | 13.16 | 102.64 | 75.51 | 15.30 | 10.98 |
+| | sccache | 13.54 | 103.70 | 76.18 | 14.95 | 11.13 |
+| | Skyforge | 9.06 | 89.08 | 78.80 | 3.34 | 10.49 |
+
+Skyforge finished ahead of Cargo in all 12 waves. Compiler CPU was
+slightly higher. The incremental link run had a per-worktree Skyforge
+p95 of 9.09 s and an opening wave of 18.45 s. Only Skyforge changed
+link settings. Reproduce with `--study feedback --widths 10 --timeline
+--first-edit 7320`, then `--first-edit 7350 --incremental-link` in
+the [compiler benchmark](scaling.md#repeating-the-compiler-experiments).
+
+We also held the experimental binary and compact link mode constant,
+switching just the grouping policy off, on and off again. Use
+`scaling.py run --count 10 --modes session --cpu-profile --timeline
+--rounds 4` with the prepared root and the flags below.
+
+| Setting | First edit | Wall | Job CPU | rustc CPU | Private GiB |
+|---|---:|---:|---:|---:|---:|
+| [`--object-batch control`](results/windows/tuning/groupbase256-open10.jsonl) | 7330 | 9.92 | 93.88 | 77.23 | 10.44 |
+| [`--cgu-groups feedback`](results/windows/tuning/groupcost256-on10.jsonl) | 7335 | 9.85 | 93.50 | 76.55 | 10.46 |
+| [`--object-batch control`](results/windows/tuning/groupbase256-close10.jsonl) | 7340 | 9.67 | 93.97 | 77.26 | 10.52 |
+
+The grouping result sits between its controls. Its four waves actually
+took 42.48 s in total versus 39.87 and 38.75 s, including a 13.08 s
+fourth wave. These runs give no reason to expect faster compilation
+from grouping when rustc already retains almost every object.
+
 ## Keeping Cargo warm
 
 The prepared Cargo now discards the default sparse registry's in-memory
