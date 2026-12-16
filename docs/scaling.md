@@ -69,6 +69,16 @@ waves. Those counters cannot establish a cause. The table includes
 this wave. The medians over the first five waves alone were 12.09 s
 for Cargo, 12.19 s for sccache and 6.73 s for Skyforge.
 
+After freeing the ten sccache target directories and re-priming both
+remaining modes, the [ten-way repeat](results/windows/tuning/rotation256-pair10.jsonl)
+had about 12.9 GiB free. No edited wave met the report's long-pause
+criterion. Medians were 11.93 s for Cargo and 6.89 s for Skyforge, a
+**1.73× speedup**. The six edits took 71.79 and 40.98 s. Job CPU fell
+from 620.97 to 386.70 s, compiler CPU from 462.95 to 329.69 s and
+median peak private resident memory from 6.71 to 5.30 GiB. Opening
+the ten sessions and building the first change still took 12.43 s
+versus 11.80 s for Cargo. All 20 final test binaries passed.
+
 **What was actually copied?** Across the ten-way edits the native
 adapter copied zero object bytes, created 60 hardlinks, used 15,180
 existing linker names and hashed 838 MiB. That includes 990 second
@@ -1132,9 +1142,17 @@ The recorded study used the existing `target/sf-scale` worktrees.
 We primed ten sccache targets in pairs, then the first three Cargo and
 session targets together per mode. We used `--prepared` and the flags
 above. The runner primes all modes again before widths five and ten.
-Batch size limits setup only. To run the earlier experiments, use
-the following commands after building with `--bitcode` instead of
-`--development` to match their smaller set of compiler hooks.
+Batch size limits setup only. Repeat the two-way measurement on
+ten worktrees with the same driver and prepared targets.
+
+```powershell
+python tools/scaling.py prime --root target/sf-scale --count 10 --batch 3 --modes cargo session --incremental-link
+if ($LASTEXITCODE) { throw 'Priming failed' }
+python tools/bench_warm.py cargo --root target/sf-scale --study rotation --prepared --widths 10 --control cargo --batch 3 --rounds 6 --first-edit 9321 --timeline --disk-profile --input-io
+```
+
+The earlier experiments used `--bitcode` for a smaller set of compiler
+hooks. Use that build option for the commands below.
 
 ```powershell
 $runner = 'tools/bench_warm.py','cargo','--root','target/sf-scale','--prepared',
