@@ -77,6 +77,9 @@ def compiler_detail(row):
     batches = row["object_batches"]
     if all(b and "retained_objects" in b for b in batches):
         result["existing"] = sum(b["retained_objects"] - b["new_aliases"] for b in batches)
+    if "recycle_inputs" in row:
+        for key in ("recycled_objects", "recycled_bitcode", "recycle_moved"):
+            result[key] = sum(p[key] for p in row["recycle_inputs"])
     spans = []
     for group in row.get("backend_tasks", []):
         tasks = [t for t in group if t["kind"] == "materialize"]
@@ -88,6 +91,7 @@ def compiler_detail(row):
         costs = row["input_costs"]
         result.update(copies=sum(c["copied_objects"] for c in costs),
                       copy_bytes=sum(c["copied_bytes"] for c in costs),
+                      hash_bytes=sum(c["hashed_bytes"] for c in costs),
                       links=sum(c["object_links"] + c["alias_links"] for c in costs))
     return result
 
@@ -111,6 +115,9 @@ def comparison_settings(info, path):
                   SKYFORGE_RELEASE_GRAPH="early", SKYFORGE_COMPACT_RESOLVER="1",
                   SKYFORGE_METADATA_VIEW="read")
     retained = dict(shared, SKYFORGE_OBJECT_STAGE="digest", SKYFORGE_BATCH_CGU="retain")
+    rotation = dict(retained, SKYFORGE_GRAPH_READ="read", SKYFORGE_QUERY_VIEW="read",
+                    SKYFORGE_SYSROOT_VIEW="read", SKYFORGE_RECYCLE_INPUTS="1",
+                    SKYFORGE_STREAM_DRIVER="1", SKYFORGE_BATCH_DRIVER="1")
     slots = dict(shared, SKYFORGE_OBJECT_STAGE="journal", SKYFORGE_BATCH_CGU="slots",
                  SKYFORGE_CGU_GROUPS="pool")
     if pattern == "single" and units is None and not options:
@@ -120,6 +127,9 @@ def comparison_settings(info, path):
     elif (info["project"] == "cargo" and pattern == "single" and units is None
           and incremental == "force" and options == retained):
         study = "retained"
+    elif (info["project"] == "cargo" and pattern == "single" and units is None
+          and incremental == "force" and options == rotation):
+        study = "rotation"
     elif (info["project"] == "cargo" and pattern == "module" and units is None
           and incremental == "force" and options == slots):
         study = "slots"
@@ -143,7 +153,7 @@ def comparison_settings(info, path):
         study = "function64"
     else:
         raise ValueError(f"unknown comparison settings in {path}")
-    if ("SKYFORGE_INPUT_IO" in info.get("session_options", {}) and study not in ("retained", "slots")):
+    if ("SKYFORGE_INPUT_IO" in info.get("session_options", {}) and study not in ("retained", "rotation", "slots")):
         raise ValueError(f"unexpected input counters in {path}")
     if (incremental not in (None, "force") or info.get("diagnostics")
             or info.get("host_opt_level") is not None or info.get("lto_off")):
@@ -189,7 +199,7 @@ def compact(path, *, control=None):
             group["low_cpu"] = [low_cpu_intervals(points) for points in group["resources"]]
             if feedback and group["mode"] == "session":
                 group["llvm"] = [llvm_decisions(r, info["agents"]) for r in selected]
-            if study in ("retained", "slots") and group["mode"] == "session":
+            if study in ("retained", "rotation", "slots") and group["mode"] == "session":
                 group["detail"] = [compiler_detail(r) for r in selected]
         group["passed"] = next(r["tests_passed"] for r in rows if r["full"])
         group["slowest_s"] = max(t for r in selected for t in r["durations_us"]) / 1e6
@@ -230,7 +240,7 @@ def render(paths, *, collection=False, control=None):
     if not studies or (len(studies) != 1 and not collection):
         raise ValueError("expected a single study unless --collection is selected")
     result = [comparison(sorted(studies[study], key=lambda pair: pair[1][0]["agents"]))
-              for study in ("local", "checkpoint", "retained", "module", "pool", "delta", "slots", "mixed", "feedback",
+              for study in ("local", "checkpoint", "retained", "rotation", "module", "pool", "delta", "slots", "mixed", "feedback",
                             "function64", "feedback64")
               if study in studies]
     return PAGE.replace("__DATA__", json.dumps(result, separators=(",", ":")).replace("<", "\\u003c"))
@@ -339,6 +349,14 @@ Commit counts private bytes. These are sampled wave peaks. Gap is the longest sa
 Job peak is the Windows commit high-water mark through the last timed sample, including opening and validation.
 Reads and writes include cached and non-disk I/O.</small>
 <p id="gapNote" hidden></p>
+<div id="drivePanel" hidden>
+<div class="scroll"><table id="drive"><thead><tr><th>Mode</th><th>Queue</th><th>Avg. queue</th>
+<th>Read, ms</th><th>Write, ms</th><th>Modified, MiB</th><th>Probe, ms</th></tr></thead><tbody></tbody></table></div>
+<small>Peak readings across the wave. Queue counts requests outstanding on the logical drive.
+Average queue depth and read and write latency are the largest interval averages. The drive includes all
+processes and delayed writes. Modified pages cover the whole machine. Probe shows the longest counter read.
+These figures can help explain a stall, but cannot attribute one to a particular build.</small>
+</div>
 <p id="llvm" hidden></p>
 <p id="objectWork" hidden></p>
 <div class="budget" id="samples" hidden>
@@ -401,11 +419,12 @@ let scenario="edit";
 let data,widths;
 const studyNames={local:"Local edit",module:"Add or remove a module",pool:"Module edit · shared layout",mixed:"One module change per wave",
  checkpoint:"Local edit · periodic checkpoints",
- retained:"Local edit · retained objects",slots:"Module edit · stable linker names",
+ retained:"Local edit · retained objects",rotation:"Local edit · rotate checkpoint inputs",slots:"Module edit · stable linker names",
  delta:"Module edit · incremental LINK",
  feedback:"Local edit · compiler feedback",function64:"Isolate a function · 64 units",feedback64:"Compiler feedback · 64 units"};
 for(const item of studies)$("study").add(new Option(studyNames[item.study],item.study));
-if(studies.some(item=>item.study==="retained"))$("study").value="retained";
+if(studies.some(item=>item.study==="rotation"))$("study").value="rotation";
+else if(studies.some(item=>item.study==="retained"))$("study").value="retained";
 $("studyLabel").hidden=studies.length===1;
 function compareWorkloads(){
  const width=Number($("compareWidth").value),control=$("compareBase").value,entry=$("withEntry").checked;
@@ -464,7 +483,7 @@ for(const [id,label] of [["compact","Compact link · default"],["incremental","I
 $("linkageLabel").hidden=$("linkage").length===1;
 $("host").textContent="Windows  ·  "+data.cores+" logical CPUs  ·  "+data.ram+" GiB RAM";
 $("description").textContent=data.project+" @ "+data.rev+"  /  Independent Git worktrees, synchronized starts, incremental release compilation.";
-if(["local","checkpoint","retained"].includes(data.study))$("description").textContent+=" Each worktree changes the same function differently.";
+if(["local","checkpoint","retained","rotation"].includes(data.study))$("description").textContent+=" Each worktree changes the same function differently.";
 if(data.study==="checkpoint"){
  $("description").textContent+=" The experimental compiler batches native object copies and can defer up to two saves of the incremental cache. Every edit still compiles and links.";
 }
@@ -483,10 +502,11 @@ if(["pool","delta","slots"].includes(data.study)) {
  $("description").textContent+=" A worktree with no local layout can check a shared placement hint against its own compiler history.";
 }
 if(data.study==="delta")$("description").textContent+=" The driver keeps a private layout to stabilize changed object filenames for LINK.";
-if(["retained","slots"].includes(data.study)){
+if(["retained","rotation","slots"].includes(data.study)){
  $("description").textContent+=" Skyforge can defer up to five consecutive checkpoint saves and read previous ThinLTO bitcode directly on those builds.";
  $("description").textContent+=data.study==="slots"?" A private session directory keeps linker filenames stable when objects change.":
   " The compiler keeps verified native objects at names based on their contents.";
+ if(data.study==="rotation")$("description").textContent+=" Full saves can reuse existing file names from a retired checkpoint. The compiler also reads metadata and incremental state through guarded read-only mappings.";
 }
 $("command").textContent=data.command;
 $("details").textContent=[data.compiler,data.cache].filter(Boolean).join("  ·  ")+". Each target was primed before measurement. The harness checked every edit and ran all "+data.runs[0].passed+" selected tests per final binary outside timing. The first edit on entry includes Skyforge session setup. Later commands reuse the prepared session.";
@@ -529,7 +549,9 @@ function drawBudget(runs,i){
 }
 function drawUsage(runs,i){
  const body=$("usage").tBodies[0],memory=$("footprint").tBodies[0];
- body.replaceChildren();memory.replaceChildren();
+ const drive=$("drive").tBodies[0];
+ $("drivePanel").hidden=!runs.some(r=>Number.isFinite(r.waves[i].drive_max_queue));
+ body.replaceChildren();memory.replaceChildren();drive.replaceChildren();
  for(const r of runs){
   const w=r.waves[i];
   const add=(table,values)=>{
@@ -540,6 +562,8 @@ function drawUsage(runs,i){
   add(body,[w.wall_s,w.cpu_s,w.cpu_s/w.wall_s,w.compiler_cpu_s,w.cargo_cpu_s,w.linker_cpu_s]);
   add(memory,[w.peak_private_ws_gib,w.peak_working_set_gib,w.peak_private_gib,r.arm_peak_commit_gib,
               w.sample_gap_ms,w.read_mib,w.write_mib]);
+  if(!$("drivePanel").hidden) add(drive,[w.drive_max_queue,w.drive_max_avg_queue,w.drive_max_avg_read_ms,
+      w.drive_max_avg_write_ms,w.host_max_modified_mib,w.disk_max_sample_ms]);
  }
  const gaps=runs.filter(r=>r.waves[i].sample_gap_ms>500).map(
   r=>modes[r.mode][0]+" ("+(r.waves[i].sample_gap_ms/1000).toFixed(2)+" s)");
@@ -555,8 +579,12 @@ function drawUsage(runs,i){
   if(Number.isFinite(work.existing))text+=" It used "+work.existing.toLocaleString()+" existing object names.";
   if(Number.isFinite(work.object_ms))text+=" Object preparation spanned a median "+work.object_ms.toFixed(1)+
    " ms per compiler and could overlap other work.";
-  if(Number.isFinite(work.copies))text+=" The adapter made "+work.copies.toLocaleString()+" private copies ("+
-   (work.copy_bytes/1048576).toFixed(2)+" MiB) and "+work.links.toLocaleString()+" new hardlinks.";
+  if(work.recycled_objects||work.recycled_bitcode)text+=" The compiler kept "+
+   work.recycled_bitcode.toLocaleString()+" bitcode names and "+work.recycled_objects.toLocaleString()+
+   " object names in place for the checkpoint and moved "+work.recycle_moved.toLocaleString()+" fresh files.";
+  if(Number.isFinite(work.copies))text+=" The adapter hashed "+(work.hash_bytes/1048576).toFixed(2)+
+   " MiB of native objects, made "+work.copies.toLocaleString()+" private copies ("+
+   (work.copy_bytes/1048576).toFixed(2)+" MiB) and created "+work.links.toLocaleString()+" hardlinks.";
   $("objectWork").textContent=text+" Frontend CPU covers expansion and analysis within rustc.";
  }
  $("llvm").hidden=!decisions;
@@ -745,7 +773,7 @@ function draw(){
    (r.layout_shared??0)+" of "+(r.agents*r.trials)+" compiles");
   $("note").textContent+=" Skyforge accepted a shared layout in these builds ("+counts.join(" · ")+").";
  }
- if(["checkpoint","retained","slots"].includes(data.study)&&scenario!=="unchanged"){
+ if(["checkpoint","retained","rotation","slots"].includes(data.study)&&scenario!=="unchanged"){
   const counts=rows.filter(r=>r.mode==="session").map(r=>r.agents+" worktrees, "+
    r.deferred_saves+" of "+(r.agents*r.trials)+" compiles");
   $("note").textContent+=" Skyforge deferred saving incremental state ("+counts.join(" · ")+").";
@@ -754,6 +782,11 @@ function draw(){
    $("note").textContent+=" Across the displayed waves, Skyforge read "+sum("borrowed_bitcode")+
     " bitcode inputs directly and used "+sum("retained_objects")+" retained object paths, including "+
     sum("new_aliases")+" newly created links. LINK chooses when to do a full link.";
+   if(data.study==="rotation"){
+    const kept=key=>rows.filter(r=>r.mode==="session").flatMap(r=>r.detail).reduce((n,r)=>n+r[key],0).toLocaleString("en-US");
+    $("note").textContent+=" On complete saves Skyforge kept "+kept("recycled_bitcode")+" bitcode names and "+
+     kept("recycled_objects")+" object names in place and moved "+kept("recycle_moved")+" fresh files.";
+   }
   }else if(kind==="incremental"){
    const inputs=rows.filter(r=>r.mode==="session").reduce((n,r)=>n+r.digested_objects,0);
    $("note").textContent+=" Across the displayed waves, "+inputs.toLocaleString("en-US")+

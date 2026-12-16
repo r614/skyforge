@@ -178,7 +178,7 @@ Each row has its own unrestricted Cargo and sccache controls.
 | Change | Skyforge configuration | Cargo | sccache | Skyforge |
 | --- | --- | ---: | ---: | ---: |
 | One function | [Prepared session](docs/scaling.md#updated-measurements) | 15.77 | 15.78 | 13.20 |
-| One function | [Retained linker inputs](docs/scaling.md#retained-objects-on-function-edits) | 11.99 | 12.26 | 6.69 |
+| One function | [Retained objects and checkpoint rotation](docs/scaling.md#keeping-checkpoint-files-in-place-on-function-edits) | 12.11 | 12.20 | 6.74 |
 | Add or remove a module | [Stable codegen groups and linker filenames](docs/scaling.md#stable-linker-filenames-on-module-edits) | 39.31 | 39.28 | 8.60 |
 
 Only the first row uses the regular prepared session. Two stalls made
@@ -187,18 +187,18 @@ its six-wave total slower than Cargo. To try either of the other rows,
 **Incremental MSVC linking is for development.**
 It changes linker optimizations and roughly triples the test executable's size.
 
-Compared with Cargo, the experiments cut total CPU time by 35% on
-function edits and 88% on module edits. Median peak private resident
-memory fell from 6.70 to 5.29 GiB and from 7.23 to 5.44 GiB respectively.
-The ten sessions kept about 440 MiB committed between commands. In
-the function comparison, the first edit after opening the sessions
-took 23.73 s versus 13.66 s for Cargo.
+On function edits Skyforge used **36% less CPU** than Cargo. Median
+peak private resident memory fell from 6.68 to 5.26 GiB. Opening the ten
+sessions and building the first change took 14.22 s versus 13.39 s for
+Cargo. The sessions kept about 446 MiB committed between commands.
+On module edits the separate experiment cut CPU time by 88% and
+median peak private resident memory fell from 7.23 to 5.44 GiB.
 
-A [follow-up with drive counters](docs/tuning.md#drive-queues-during-simultaneous-edits)
-found zero native object bytes copied during six ten-way edits. They
-still took a median 6.56 seconds, with expansion and analysis accounting
-for most compiler CPU. The experiment also reduced private memory
-commitment by reading the query cache through a guarded mapping.
+Across the six function edits the native adapter copied zero object
+bytes. It still hashed 838 MiB, and the compiler spent most of its
+CPU time on expansion and analysis. The [full comparison](docs/scaling.md#keeping-checkpoint-files-in-place-on-function-edits)
+includes the cost of saving the next checkpoint and a long pause
+during one Cargo build.
 
 After [setting up the benchmark](docs/scaling.md#reproduce), run
 `python tools/bench_warm.py cargo --root target/sf-scale`.

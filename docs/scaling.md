@@ -8,6 +8,94 @@ cargo test --release --offline --locked -p cargo --lib --no-run
 
 The command selects Cargo's library test target. Each worktree has a private, fully warmed target directory for each of three modes. Plain Cargo and Cargo with sccache use the toolchain's normal job limits. Skyforge uses `skyforge session test` with the same flags. All three set `CARGO_BUILD_INCREMENTAL=true`. This enables incremental release builds and avoids sccache rejecting `CARGO_INCREMENTAL=1`. The project configuration, including its checkout-specific environment variable, is unchanged.
 
+## Keeping checkpoint files in place on function edits
+
+The [Windows development preset](driver.md#trying-development-links-on-windows)
+now uses [guarded reads and checkpoint rotation](tuning.md#keeping-validated-names-on-full-saves)
+on eligible test builds. This measures the combined configuration against
+freshly timed controls. All three modes used 256 local codegen units.
+Each worktree changed the same function differently. The server and
+targets were warm. Every sixth edit included a complete checkpoint.
+
+These are medians for six waves, excluding the separate opening and
+unchanged requests. Wall measures the last completion in a wave. The
+percentiles pool all individual worktree latencies. Private WS and
+commit are the medians of the sampled wave peaks. All times are seconds.
+
+| Trees | Mode | Wall | p50 | p95 | p99 | Private WS GiB | Commit GiB |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| [3](results/windows/tuning/rotation256-wide3.jsonl) | Cargo | 6.00 | 5.80 | 6.01 | 6.01 | 1.97 | 3.30 |
+| | sccache | 6.03 | 5.92 | 6.14 | 6.14 | 1.98 | 3.31 |
+| | Skyforge | 3.75 | 3.71 | 4.08 | 4.08 | 1.66 | 1.82 |
+| [5](results/windows/tuning/rotation256-wide5.jsonl) | Cargo | 7.72 | 7.51 | 7.83 | 7.84 | 3.37 | 5.59 |
+| | sccache | 7.67 | 7.53 | 7.96 | 7.97 | 3.39 | 5.62 |
+| | Skyforge | 4.73 | 4.69 | 4.91 | 4.91 | 2.69 | 2.95 |
+| [10](results/windows/tuning/rotation256-wide10.jsonl) | Cargo | 12.11 | 11.93 | 21.59 | 21.86 | 6.68 | 11.05 |
+| | sccache | 12.20 | 12.04 | 12.20 | 12.34 | 6.68 | 11.09 |
+| | Skyforge | 6.74 | 6.60 | 7.57 | 7.60 | 5.26 | 5.76 |
+
+Each row also has one opening wave with its own edit, timed separately
+in the first column below. The remaining columns total six edited waves.
+CPU measurements include time in the kernel. Job CPU includes the
+compiler, Cargo, the external linker and other descendants. Short-lived
+processes can be missing from the per-tool breakdown.
+
+| Trees | Mode | Open wall s | Six edits s | Job CPU s | rustc CPU s | Cargo CPU s | Link CPU s |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 3 | Cargo | 6.19 | 35.71 | 110.69 | 82.80 | 11.03 | 14.58 |
+| | sccache | 9.08 | 36.22 | 113.55 | 85.47 | 10.88 | 14.70 |
+| | Skyforge | 6.17 | 22.79 | 71.06 | 59.31 | 6.50 | 4.64 |
+| 5 | Cargo | 7.93 | 46.05 | 229.50 | 176.25 | 19.95 | 29.50 |
+| | sccache | 8.29 | 45.85 | 231.88 | 177.67 | 19.50 | 29.45 |
+| | Skyforge | 7.88 | 28.59 | 147.50 | 123.48 | 12.91 | 9.31 |
+| 10 | Cargo | 13.39 | 82.66 | 617.16 | 461.28 | 55.25 | 89.66 |
+| | sccache | 13.84 | 73.04 | 623.53 | 461.64 | 54.02 | 93.22 |
+| | Skyforge | 14.22 | 41.33 | 396.11 | 331.92 | 38.94 | 20.41 |
+
+Median speedups over Cargo were **1.60×, 1.63× and 1.80×**. All three
+widths used about 36% less total Job CPU. At ten worktrees the compiler
+used 28% less CPU and the linker used 77% less. Keeping ten sessions open
+cost about 446 MiB of private commitment between requests. The benchmark
+extends the idle timeout. All 324 edited executables passed the individual
+value check. Each of 54 final executables passed all 187 selected tests.
+sccache marked all 108 edited requests non-cacheable. This comparison
+says little about the value of caching cold dependency builds.
+
+The sixth ten-way Cargo wave took 21.86 s. Two intervals totaling
+6.11 s accounted for 0.188 Job CPU seconds. The highest sampled average
+write latency was 4.39 s on the logical drive, which includes other
+processes and delayed writes. The drive had about 3.3 GiB free between
+waves. Those counters cannot establish a cause. The table includes
+this wave. The medians over the first five waves alone were 12.09 s
+for Cargo, 12.19 s for sccache and 6.73 s for Skyforge.
+
+**What was actually copied?** Across the ten-way edits the native
+adapter copied zero object bytes, created 60 hardlinks, used 15,180
+existing linker names and hashed 838 MiB. That includes 990 second
+checks per wave when a retained object had the same contents as the
+selected one under a different file ID. On the sixth wave the ten
+compilers kept 2,540 native names and 2,550 bitcode names in place and
+moved 60 fresh files. These step counts overlap. The full save took
+7.60 s. The other five took 6.56–6.97 s. Median Job transfers still
+totaled 421 MiB of reads and 1,084 MiB of writes per wave, including
+cached I/O and writes to the null device.
+
+The [storage snapshot](results/windows/tuning/rotation256-storage.jsonl)
+found 5,120 retired filenames totaling 224 MiB. Only 760 KiB of file
+data was exclusively allocated to the retired directories. This excludes
+directory and filesystem metadata. Total distinct target file lengths
+were 10.16 GB with both controls and 11.13 GB with Skyforge. The larger
+test images and private MSVC linker databases are still a cost. These
+targets and shared caches have been used by earlier experiments.
+
+Finishing ten times faster than Cargo's ten-way median would take 1.21 s.
+Even perfect use of 24 logical CPUs allows only 29.05 CPU seconds.
+The measured median from root parsing through expansion and analysis
+was 38.89 process CPU seconds across ten compilers. Eliminating every
+remaining copy in the backend could not close this gap. See the
+[reproduction commands](#retained-objects-and-stable-linker-filenames)
+and [compiler profile](tuning.md#separating-the-calling-thread-from-backend-work).
+
 ## Stable linker filenames on module edits
 
 When each worktree added or removed a private helper module,
@@ -999,13 +1087,13 @@ the [pre-LTO input hook](tuning.md#using-the-original-thinlto-bitcode)
 to the experiment only. The regular installed compiler stays unchanged.
 
 ```powershell
-python tools/build_experiment.py --bitcode
+python tools/build_experiment.py --development
 if ($LASTEXITCODE) { throw 'Experiment build failed' }
-python tools/check_experiment.py --bitcode
+python tools/check_experiment.py --development
 if ($LASTEXITCODE) { throw 'Experiment checks failed' }
 ```
 
-Both presets keep Cargo and sccache unrestricted and run the same
+These studies keep Cargo and sccache unrestricted and run the same
 release profile in all three arms. Only Skyforge uses the experimental
 driver, read-only dependency metadata, compact syntax indices, early
 graph release, incremental MSVC links and a six-edit checkpoint interval.
@@ -1014,17 +1102,39 @@ waves. Every command still verifies inputs, compiles and links as needed.
 
 * `--study retained` changes one existing function. Unchanged objects
   can reach LINK through a bounded directory of content-named hardlinks.
+* `--study rotation` makes the same edits with the current development
+  preset. It also enables [checkpoint rotation](tuning.md#keeping-validated-names-on-full-saves),
+  guarded graph, query and sysroot reads, and streamed, batched driver
+  validation. The benchmark forces incremental linking on its test target.
 * `--study slots` adds or removes a helper module. It combines a validated
   layout with [per-session filenames](tuning.md#keeping-a-linker-filename-when-the-object-changes).
   For best results, put the temporary directory and build outputs
   on the same local NTFS volume.
 
-On a new machine, run either command with a new `--root` and omit
+On a new machine, run a study with a new `--root` and omit
 `--prepared` to include setup. For an already primed root, use an
 unused edit range. The commands below time six changes per worktree
 so that every Skyforge target has an opportunity to save a complete
 checkpoint. Fewer rounds are useful for debugging and can miss this
 cost entirely.
+
+To reproduce the rotation study from scratch, use the following command
+after setup. Choose a short path on local NTFS. The drive counters cover
+the entire logical drive. The object counters cover the native adapter
+only. Both are optional. The storage report includes the allocation
+of retired checkpoint files with no other links.
+
+```powershell
+python tools/bench_warm.py cargo --root target/rotate --study rotation --widths 3 5 10 --batch 3 --rounds 6 --first-edit 9300 --timeline --disk-profile --input-io
+```
+
+The recorded study used the existing `target/sf-scale` worktrees.
+We primed ten sccache targets in pairs, then the first three Cargo and
+session targets together per mode. We used `--prepared` and the flags
+above. The runner primes all modes again before widths five and ten.
+Batch size limits setup only. To run the earlier experiments, use
+the following commands after building with `--bitcode` instead of
+`--development` to match their smaller set of compiler hooks.
 
 ```powershell
 $runner = 'tools/bench_warm.py','cargo','--root','target/sf-scale','--prepared',

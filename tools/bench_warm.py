@@ -25,14 +25,17 @@ def bench(args):
     if "sccache" in controls and not shutil.which("sccache"):
         raise RuntimeError("sccache is missing. Use --control cargo for a two-way comparison.")
     windows = sys.platform == "win32"
-    incremental = args.incremental_link or args.study in ("delta", "retained", "slots")
+    retained = args.study in ("retained", "rotation", "slots")
+    incremental = args.incremental_link or args.study == "delta" or retained
     input_io = getattr(args, "input_io", False)
-    if input_io and args.study not in ("retained", "slots"):
-        raise ValueError("--input-io requires --study retained or --study slots")
+    if input_io and not retained:
+        raise ValueError("--input-io requires retained, rotation or slots")
     if incremental and not windows:
         raise ValueError("this linker trial needs Windows MSVC")
     if args.timeline and not windows:
         raise ValueError("timeline sampling needs Windows Job counters")
+    if args.disk_profile and not args.timeline:
+        raise ValueError("--disk-profile requires --timeline")
     profile, changes = [], []
     pool = args.study in ("pool", "delta", "slots")
     if args.study != "local":
@@ -40,7 +43,7 @@ def bench(args):
             raise ValueError("the experimental compiler studies use Cargo on Windows MSVC")
         if args.study in ("function64", "feedback64"):
             profile = ["--codegen-units", "64"]
-        if args.study in ("retained", "slots"):
+        if retained:
             changes = ["--graph-writes", "checkpoint", "--checkpoint-interval", "6",
                        "--metadata-view", "read", "--phase-profile", "--compact-resolver",
                        "--release-graph", "--borrow-bitcode"]
@@ -51,6 +54,9 @@ def bench(args):
                                 "--cgu-groups", "pool", "--edit-pattern", "module"])
             else:
                 changes.extend(["--object-batch", "retain", "--stage-objects", "digest"])
+                if args.study == "rotation":
+                    changes.extend(["--graph-read", "read", "--query-view", "read", "--sysroot-view", "read",
+                                    "--recycle-inputs", "--stream-driver", "--batch-driver"])
             scaling.launcher({"SKYFORGE_GRAPH_WRITES": "checkpoint"})
         elif args.study == "checkpoint":
             changes = ["--graph-writes", "checkpoint", "--object-batch",
@@ -113,7 +119,8 @@ def bench(args):
         with path.open("xb") as out:
             step("run", "--count", str(width), "--rounds", str(args.rounds),
                  "--first-edit", str(first), *(["--cpu-profile"] if windows else []),
-                 *(["--timeline"] if args.timeline else []), *modes, *profile, *changes, *link, output=out)
+                 *(["--timeline"] if args.timeline else []),
+                 *(["--disk-profile"] if args.disk_profile else []), *modes, *profile, *changes, *link, output=out)
         for row in scaling.summaries(path):
             scaling.oss.emit(**row)
         files.append(path)
@@ -121,7 +128,8 @@ def bench(args):
     if windows:
         (results / "comparison.html").write_text(render(files, control=args.control), encoding="utf-8")
     with (results / "storage.jsonl").open("xb") as out:
-        step("storage", "--count", str(max(widths)), *modes, output=out)
+        step("storage", "--count", str(max(widths)), *modes,
+             *(["--checkpoints"] if args.study == "rotation" else []), output=out)
     print(f"Verified results in {results}", file=sys.stderr)
 
 
@@ -135,14 +143,15 @@ if __name__ == "__main__":
     parser.add_argument("--rounds", type=int, default=6)
     parser.add_argument("--first-edit", type=int, default=1)
     parser.add_argument("--study", choices=("local", "checkpoint", "module", "mixed", "pool", "delta", "feedback",
-                                            "function64", "feedback64", "retained", "slots"),
-                        default="local", help="retained and slots need the --bitcode experiment on Windows")
+                                            "function64", "feedback64", "retained", "rotation", "slots"),
+                        default="local", help="rotation needs --development, retained and slots need --bitcode")
     parser.add_argument("--control", choices=("cargo", "sccache"),
                         help="compare Skyforge with just one control (default: both)")
     parser.add_argument("--incremental-link", action="store_true",
                         help="measure experimental MSVC linking in the Skyforge arm only")
     parser.add_argument("--timeline", action="store_true", help="include detailed Windows resource samples")
-    parser.add_argument("--input-io", action="store_true", help="count guarded object operations for retained or slots")
+    parser.add_argument("--disk-profile", action="store_true", help="include Windows drive counters in the timeline")
+    parser.add_argument("--input-io", action="store_true", help="count guarded object operations with retained inputs")
     parser.add_argument("--prepared", action="store_true",
                         help="use already primed targets with an unused edit range")
     options = parser.parse_args()

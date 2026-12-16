@@ -1169,14 +1169,15 @@ with subprocess.Popen([sys.executable, "-c", "data=bytearray(8388608);print(1,fl
 
     def test_canonical_study_commands(self):
         cases = ("local", "checkpoint", "module", "mixed", "pool", "delta", "feedback", "function64",
-                 "feedback64", "retained", "slots")
+                 "feedback64", "retained", "rotation", "slots")
         examples = [(name, False, None) for name in cases] + [
             ("checkpoint", True, None), ("slots", False, "cargo"), ("retained", False, "sccache")]
         for study, digest, control in examples:
             with self.subTest(study=study, digest=digest, control=control), tempfile.TemporaryDirectory() as tmp:
                 args = SimpleNamespace(study=study, project="cargo", root=Path(tmp), batch=1,
                                        widths=[3, 5], rounds=6, first_edit=100, prepared=False,
-                                       incremental_link=digest, timeline=True, worktrees_root=None, control=control)
+                                       incremental_link=digest, timeline=True, disk_profile=study == "rotation",
+                                       worktrees_root=None, control=control)
                 with (patch.object(bench_warm, "sys", SimpleNamespace(platform="win32", executable="python",
                                                                      stderr=StringIO())),
                       patch.dict("sys.modules", {"psutil": object()}),
@@ -1189,7 +1190,7 @@ with subprocess.Popen([sys.executable, "-c", "data=bytearray(8388608);print(1,fl
                 prime = [s for s in steps if s[0] == "prime"]
                 timed = [s for s in steps if s[0] == "run"]
                 pool = study in ("pool", "delta", "slots")
-                leased = study in ("retained", "slots")
+                leased = study in ("retained", "rotation", "slots")
                 if control:
                     for s in [*timed, steps[-1]]:
                         self.assertEqual(s[s.index("--modes") + 1:][:2], [control, "session"])
@@ -1209,7 +1210,9 @@ with subprocess.Popen([sys.executable, "-c", "data=bytearray(8388608);print(1,fl
                     self.assertEqual("--modes" in again, bool(control))
                     self.assertNotIn("--start", again)
                 self.assertEqual([s[s.index("--first-edit") + 1] for s in timed], ["100", "107"])
+                self.assertEqual("--checkpoints" in steps[-1], study == "rotation")
                 for s in prime + timed:
+                    self.assertEqual("--disk-profile" in s, study == "rotation" and s[0] == "run")
                     self.assertEqual("--codegen-units" in s, study in ("function64", "feedback64"))
                     self.assertEqual("--timeline" in s, s[0] == "run")
                     donor = pool and s[0] == "prime" and s[s.index("--count") + 1] == "1"
@@ -1218,9 +1221,12 @@ with subprocess.Popen([sys.executable, "-c", "data=bytearray(8388608);print(1,fl
                         stage = {"slots": "journal", "delta": "delta"}.get(study, "digest")
                         self.assertEqual(s[s.index("--stage-objects") + 1], stage)
                     self.assertEqual("--incremental-link" in s,
-                                     digest or study == "retained" or (study in ("delta", "slots") and s != prime[0]))
+                                     digest or study in ("retained", "rotation") or (study in ("delta", "slots") and s != prime[0]))
                     self.assertEqual("--cgu-groups" in s,
-                                     donor or (s[0] == "run" and study not in ("local", "checkpoint", "function64", "retained")))
+                                     donor or (s[0] == "run" and study not in ("local", "checkpoint", "function64", "retained", "rotation")))
+                    for flag in ("--graph-read", "--query-view", "--sysroot-view", "--recycle-inputs",
+                                 "--stream-driver", "--batch-driver"):
+                        self.assertEqual(flag in s, study == "rotation" and s[0] == "run")
                     checkpoint = (study == "checkpoint" or leased) and s[0] == "run"
                     self.assertEqual("--graph-writes" in s, checkpoint)
                     self.assertEqual("--object-batch" in s, checkpoint)
@@ -1232,7 +1238,8 @@ with subprocess.Popen([sys.executable, "-c", "data=bytearray(8388608);print(1,fl
                         self.assertEqual(s[s.index("--metadata-view") + 1], "read")
                     if "--graph-writes" in s:
                         self.assertEqual(s[s.index("--graph-writes") + 1], "checkpoint")
-                        batch = {"slots": "slots", "retained": "retain"}.get(study, "fused" if digest else "overlap")
+                        batch = {"slots": "slots", "retained": "retain", "rotation": "retain"}.get(
+                            study, "fused" if digest else "overlap")
                         self.assertEqual(s[s.index("--object-batch") + 1], batch)
                     if "--cgu-groups" in s:
                         self.assertEqual(s[s.index("--cgu-groups") + 1], "pool" if pool else "feedback")
@@ -1264,6 +1271,26 @@ with subprocess.Popen([sys.executable, "-c", "data=bytearray(8388608);print(1,fl
                     dict(later, us=263002, private_bytes=-1)):
             with self.assertRaises(ValueError):
                 render_scaling.resource_points({"timeline": [point, later, bad]})
+
+    def test_checkpoint_rotation_detail(self):
+        path = BASE / "tuning/guard-reuse-a10.jsonl"
+        header, *rows = map(json.loads, path.read_bytes().splitlines())
+        deferred, _, saved = (render_scaling.compiler_detail(r) for r in rows if r["scenario"] == "edit")
+        self.assertEqual((deferred["bitcode"], deferred["recycled_bitcode"]), (2550, 0))
+        self.assertEqual((saved["bitcode"], saved["recycled_bitcode"]), (0, 2550))
+        self.assertEqual((saved["recycled_objects"], saved["recycle_moved"]), (2540, 60))
+        self.assertEqual((saved["copies"], saved["copy_bytes"], saved["links"]), (0, 0, 10))
+        self.assertEqual(saved["hash_bytes"], 146444550)
+        # The pilot used a different interval and detailed wait counters.
+        # Only the canonical options qualify for the named comparison.
+        for key, value in (("SKYFORGE_CHECKPOINT_INTERVAL", "6"), ("SKYFORGE_INPUT_IO", "1")):
+            with self.assertRaises(ValueError):
+                render_scaling.comparison_settings(header, path)
+            header["session_options"][key] = value
+        self.assertEqual(render_scaling.comparison_settings(header, path), ("rotation", False, "force"))
+        del header["session_options"]["SKYFORGE_RECYCLE_INPUTS"]
+        with self.assertRaises(ValueError):
+            render_scaling.comparison_settings(header, path)
 
     def test_linker_comparisons(self):
         compact = BASE / "warm-3.jsonl"
