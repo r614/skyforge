@@ -292,13 +292,17 @@ Build scripts and helper programs keep their usual link settings.
 Cargo resolves the configured target directory first. Each checkout
 keeps its own outputs in a separate `skyforge-dev` subtree there.
 
-On local NTFS with Rust 1.100.1 the `retained` preset also enables
-guarded reads of the dependency graph, query cache and sysroot metadata.
-It batches and streams validation for large dependency sets. Eligible
-one-shot compilers can [reuse the filenames in a retired checkpoint](tuning.md#keeping-validated-names-on-full-saves)
-when saving another one. The separate graph delta experiment is off.
-For `slots`, put the temporary directory and target on the same NTFS
-volume for hardlink reuse. This preset uses a different journal.
+On local NTFS with Rust 1.100.1, the `--development` build enables
+guarded reads of the dependency graph, query cache and sysroot metadata
+for both presets. It batches and streams validation for large dependency
+sets. Both can [keep the first cached object in place](tuning.md#keeping-the-first-cached-object-in-place).
+The separate graph delta experiment is off.
+
+With `retained`, eligible one-shot compilers can
+[reuse the filenames in a retired checkpoint](tuning.md#keeping-validated-names-on-full-saves)
+when saving another one. With `slots`, put the temporary directory
+and target on the same NTFS volume for hardlink reuse. This preset
+keeps a separate journal and skips checkpoint rotation.
 
 Keep the target path short. The [compact filenames](tuning.md#keeping-linker-inputs-on-longer-paths)
 can fit an output directory of up to 175 UTF-16 code units for the

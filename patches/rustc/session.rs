@@ -40,22 +40,24 @@ fn development() -> Result<(), &'static str> {
     }
     if slots {
         env::set_var("SKYFORGE_CGU_GROUPS", "pool");
+        env::remove_var("SKYFORGE_RECYCLE_INPUTS");
     } else {
         env::remove_var("SKYFORGE_CGU_GROUPS");
-        // Only the matching isolated build has all three guarded
-        // readers and the complete-checkpoint hooks. The journal in
-        // the slots preset uses a different object namespace.
-        if cfg!(skyforge_rotation) {
-            for (key, value) in [
-                ("SKYFORGE_GRAPH_READ", "read"),
-                ("SKYFORGE_QUERY_VIEW", "read"),
-                ("SKYFORGE_SYSROOT_VIEW", "read"),
-                ("SKYFORGE_RECYCLE_INPUTS", "1"),
-                ("SKYFORGE_STREAM_DRIVER", "1"),
-                ("SKYFORGE_BATCH_DRIVER", "1"),
-            ] {
-                env::set_var(key, value);
-            }
+    }
+    if cfg!(skyforge_rotation) {
+        for (key, value) in [
+            ("SKYFORGE_GRAPH_READ", "read"),
+            ("SKYFORGE_QUERY_VIEW", "read"),
+            ("SKYFORGE_SYSROOT_VIEW", "read"),
+            ("SKYFORGE_STREAM_DRIVER", "1"),
+            ("SKYFORGE_BATCH_DRIVER", "1"),
+        ] {
+            env::set_var(key, value);
+        }
+        // Only retained names can be rotated. The journal owns
+        // a separate namespace with its own lifetime and receipt.
+        if !slots {
+            env::set_var("SKYFORGE_RECYCLE_INPUTS", "1");
         }
     }
     // Nested Skyforge builds make their own choice.

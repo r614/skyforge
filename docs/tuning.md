@@ -644,6 +644,162 @@ python @base @ten --object-batch slots --first-edit 8297
 python @base @ten --object-batch overlap --first-edit 8304
 ```
 
+### Keeping the first cached object in place
+
+Two Windows linker helpers used the first regular object as a
+filename template. The symbol list needs the crate stem. The import
+library needs the output directory. Previously the driver kept an
+ordinary temporary for that input, even if it could pin every other
+object. With a session journal it made a private copy on every use.
+
+The [isolated driver](../patches/rustc/kept.patch) now asks rustc for
+the filename and checks its parent against the active reservation.
+It never puts a placeholder or a persistent path in the list of
+compiler outputs to remove. The import helper can get the directory
+directly. The [copy workers](../patches/rustc/batch.rs) handle the
+first input like any other. LINK still receives the same ordered
+objects with write protection and file identity checks.
+
+A stable filename can change contents or revert to an older
+version. The final codegen layout and [journal](../patches/rustc/journal.rs)
+still determine which inputs need a fresh private copy. Changing
+the time on a hard link would change the compiler's saved object
+too. The [driver check](../tools/check_experiment.py) requires all
+eligible cached objects to be retained on the first clean pass.
+It also restores old EXE and ILK files, changes file attributes,
+reverts code, forces a failed link and checks each successful
+executable independently.
+
+All rows below are warm Cargo `--lib --no-run` sessions. Each record
+covers six waves, including a full save on the sixth. Tests ran after
+timing. The module trial adds and removes modules in private worktrees.
+Wall and resident memory are medians. CPU seconds and copy counts are
+totals. Memory is the sampled peak across all worktrees in GiB. The
+native counters cover the adapter's own file operations.
+
+| Trees | Compiler | Wall s | Six edits s | Job CPU s | Compiler CPU s | Private resident | Private commit | Copies | Bytes copied |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 3 | [Previous](results/windows/tuning/slotio-base3.jsonl) | 4.686 | 27.023 | 89.13 | 78.38 | 1.750 | 2.267 | 27 | 1,351,179 |
+| 3 | [Guarded reads](results/windows/tuning/slotio-guard3.jsonl) | 4.557 | 26.227 | 88.08 | 77.17 | 1.718 | 1.886 | 27 | 1,351,179 |
+| 3 | [All eligible objects](results/windows/tuning/slotio-new3.jsonl) | 4.662 | 26.914 | 90.02 | 79.28 | 1.748 | 1.911 | 9 | 182,799 |
+| 10 | [Previous](results/windows/tuning/slotio-base10.jsonl) | 8.406 | 47.890 | 505.91 | 439.23 | 5.527 | 7.265 | 90 | 4,503,930 |
+| 10 | [Guarded reads](results/windows/tuning/slotio-guard10.jsonl) | 8.191 | 47.612 | 504.08 | 440.44 | 5.545 | 6.096 | 90 | 4,503,930 |
+| 10 | [All eligible objects](results/windows/tuning/slotio-new10.jsonl) | 8.277 | 48.048 | 503.42 | 442.27 | 5.532 | 6.087 | 30 | 609,330 |
+| 10 | [Guarded reads, repeat](results/windows/tuning/slotio-check10.jsonl) | 8.631 | 55.342 | 509.59 | 447.94 | 5.567 | 6.112 | 90 | 4,503,930 |
+| 10 | [All eligible objects, repeat](results/windows/tuning/slotio-repeat10.jsonl) | 8.338 | 48.290 | 509.97 | 447.59 | 5.504 | 6.055 | 30 | 609,330 |
+
+Adding read-only views of the graph, query cache and sysroot metadata
+together with batched, streamed driver validation reduced peak private
+commit by **1.17 GiB** at ten worktrees. Resident memory changed little.
+The `slots` preset in the `--development` build now includes these
+settings. Its previous `--bitcode` build still works.
+
+Compared with those same read settings, keeping the first input
+saved one copy per compiler. The two new ten-way series pinned
+**29,974 of 30,034** cached objects. The remaining 60 copies came
+from the journal's refresh path. Combined copy volume fell from
+9,007,860 to 1,218,660 bytes, **86.5% less**. The compiler still
+hashed 1.13 GiB of native inputs across those twelve waves.
+
+The pooled median fell from 8.474 to 8.289 s. Job CPU hardly moved
+(1,013.67 to 1,013.39 s). Total elapsed time fell from 102.95 to
+96.34 s, but the second control included a 13.33 s edit with
+[4.69 s of low activity](#long-pauses) and no measurable Job CPU in
+that interval. LINK had yet to start. None of the instrumented file
+operations spanned the gap. The first pair took 47.61 and 48.05 s.
+There is no clear wall-time win from removing these copies.
+
+The [backend report](../tools/phase_costs.py) now sums CPU time on
+the threads preparing cached objects. That includes hashing, opening
+files and creating links inside the workers. It excludes later journal
+processing. This broader task took 24.88 and 25.45 CPU seconds across
+the twelve waves per version, about 2.5% of Job CPU. Worker intervals
+overlap. Task CPU cannot be subtracted from elapsed time.
+
+For the function edit, both compilers used the `retained` preset
+with checkpoint rotation. A switch from module edits leaves a different
+previous checkpoint than a second set of function edits. Both orders
+are included. Each row uses ten worktrees over six waves.
+
+| Driver and preceding workload | Wall median s | Total s | Job CPU s | Compiler CPU s | Retained / batched | Object hardlinks | Alias hardlinks |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [Current after module](results/windows/tuning/slotio-fnnew10.jsonl) | 6.530 | 40.699 | 393.50 | 331.13 | 15,240 / 15,240 | 330 | 20 |
+| [Previous after function](results/windows/tuning/slotio-fnbefore10.jsonl) | 6.594 | 40.048 | 387.30 | 333.08 | 15,180 / 15,240 | 60 | 0 |
+| [Previous after module](results/windows/tuning/slotio-fnreverse10.jsonl) | 6.573 | 41.121 | 397.02 | 333.75 | 15,180 / 15,240 | 390 | 0 |
+| [Current after function](results/windows/tuning/slotio-fnrepeat10.jsonl) | 6.534 | 39.576 | 383.53 | 330.94 | 15,240 / 15,240 | 0 | 0 |
+
+Both versions copied **zero** private object bytes. Both needed 330
+additional object hardlinks when the last full checkpoint had a different
+partition. The current compiler avoided 60 ordinary temporary links in
+each series. In the final run the adapter made no object or alias links
+during the entire six-edit window, including the last full checkpoint.
+It still hashed 705 MiB of native inputs. Other compiler and linker
+work continues to read and write files.
+
+Pooling the orders gave 6.59 vs 6.53 s median wall, 784.31 vs 777.03
+Job CPU seconds and 5.31 vs 5.32 GiB median peak private working set
+(previous vs current). The differences are small. This comparison
+isolates an implementation change within Skyforge. Use the [three-way
+benchmark](scaling.md#keeping-checkpoint-files-in-place-on-function-edits)
+for results against Cargo and sccache.
+
+For each of the two current ten-way function runs, sum `total_cpu_s`
+for the first two intervals in `phase_costs.py`. Together they span
+the time from parsing the crate root through expansion and analysis.
+Across twelve waves that interval used **467.72 of 777.03 Job CPU
+seconds** (60.2%). Preparing cached objects used 16.00 CPU seconds.
+On the current ten-way module runs, the same front-end interval used
+495.80 of 1,013.39 CPU seconds (48.9%). Backend tasks can overlap
+compiler intervals. These measurements cannot be added as independent
+wall times.
+
+Across all twelve records, the harness checked the edited behavior
+594 times and ran 187 tests on each of 99 final executables.
+
+Using the [prepared fixture](scaling.md#reproduce), build and run
+the old cases at commit `00aae34` before switching to the new
+compiler. For the original measurement order, keep both sets of
+driver and launcher binaries and switch them together. Leave targets
+warm. Each measurement still opens a separate session and includes
+that cost in its own row.
+
+```powershell
+python tools/build_experiment.py --development
+python tools/check_experiment.py --development
+$run = 'tools/scaling.py','run','--root','target/sf-scale','--modes','session',
+       '--cpu-profile','--timeline','--graph-writes','checkpoint','--incremental-link',
+       '--metadata-view','read','--phase-profile','--compact-resolver','--release-graph',
+       '--borrow-bitcode','--checkpoint-interval','6','--input-io','--input-waits',
+       '--disk-profile','--rounds','6'
+$modules = '--object-batch','slots','--stage-objects','journal','--cgu-groups','pool',
+           '--edit-pattern','module'
+$read = '--stream-driver','--batch-driver','--graph-read','read','--query-view','read',
+        '--sysroot-view','read'
+$body = '--object-batch','retain','--stage-objects','digest','--recycle-inputs'
+# Previous
+python @run @modules --count 3 --first-edit 9389
+python @run @modules @read --count 3 --first-edit 9396
+python @run @modules --count 10 --first-edit 9403
+python @run @modules @read --count 10 --first-edit 9410
+# Current
+python @run @modules @read --count 3 --first-edit 9417
+python @run @modules @read --count 10 --first-edit 9424
+python @run @body @read --count 10 --first-edit 9431
+# Previous
+python @run @body @read --count 10 --first-edit 9438
+python @run @modules @read --count 10 --first-edit 9445
+# Current
+python @run @modules @read --count 10 --first-edit 9452
+# Previous
+python @run @body @read --count 10 --first-edit 9459
+# Current
+python @run @body @read --count 10 --first-edit 9466
+python tools/phase_costs.py docs/results/windows/tuning/slotio-fnnew10.jsonl
+python tools/phase_costs.py docs/results/windows/tuning/slotio-fnrepeat10.jsonl
+python tools/phase_costs.py --backend docs/results/windows/tuning/slotio-repeat10.jsonl
+python tools/input_costs.py docs/results/windows/tuning/slotio-repeat10.jsonl
+```
+
 ### Reserving less memory for dependency metadata
 
 At ten worktrees the compiler's median private commitment at the end

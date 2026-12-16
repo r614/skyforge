@@ -97,7 +97,6 @@ struct Plan {
     bound: Vec<bool>,
     direct: Option<Vec<OnceLock<Prepared>>>,
     pool: Option<stage::kept::Pool>,
-    first: Option<usize>,
     scratch: bool,
 }
 
@@ -115,17 +114,12 @@ impl Plan {
     }
 
     fn prepare(&self, index: usize, source: &Path, name: &str) -> io::Result<Prepared> {
-        // The symbol list and import library helpers need the first
-        // regular temporary. Preserve the spellings of journaled inputs
-        // even when they later come from an incremental checkpoint.
-        let candidate = self.pool.as_ref().filter(|_| self.first != Some(index));
+        // Defer every slot until the complete layout is known. The
+        // symbol and import helpers need only a reserved filename.
         if self.slots {
-            return if candidate.is_some() {
-                stage::kept::Source::read(source, name).map(Prepared::Slot)
-            } else {
-                self.ordinary(source, name).map(Prepared::Journal)
-            };
+            return stage::kept::Source::read(source, name).map(Prepared::Slot);
         }
+        let candidate = self.pool.as_ref();
         if self.journal && (candidate.is_none() || self.bound[index]) {
             return self.ordinary(source, name).map(Prepared::Journal);
         }
@@ -604,21 +598,8 @@ impl WriteBackendMethods for Batch {
             let pool = (slots || (direct || journal) && mode.as_deref() == Ok("retain"))
                 .then(|| stage::kept::Pool::open(crate::views::local_ntfs, slots))
                 .flatten();
-            let first = pool.as_ref().and_then(|_| {
-                copies
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, wp)| &wp.cgu_name)
-                    .map(|(i, _)| i)
-            });
-            let (refreshed, bound) = if let Some(first) = first.filter(|_| slots) {
-                // Only the first ordinary temporary is needed for the
-                // native library helpers. It can be a restored input.
-                (
-                    std::collections::BTreeSet::from([copies[first].cgu_name.clone()]),
-                    Vec::new(),
-                )
-            } else if journal {
+            let slots = slots && pool.is_some();
+            let (refreshed, bound) = if journal && !slots {
                 stage::journal_inputs(
                     &c.output_filenames,
                     copies.iter().map(|wp| wp.cgu_name.as_str()),
@@ -630,7 +611,7 @@ impl WriteBackendMethods for Batch {
                 Default::default()
             };
             let p = Arc::new(Plan {
-                slots: slots && pool.is_some(),
+                slots,
                 refreshed,
                 bound,
                 journal,
@@ -638,7 +619,6 @@ impl WriteBackendMethods for Batch {
                     || direct && matches!(mode.as_deref(), Ok("fused" | "scratch" | "retain")))
                 .then(|| (0..copies.len()).map(|_| OnceLock::new()).collect()),
                 pool,
-                first,
                 scratch: direct && mode.as_deref() == Ok("scratch"),
                 fresh: if digest {
                     todo.iter().map(|m| m.name().to_owned()).collect()

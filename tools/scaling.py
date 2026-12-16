@@ -964,7 +964,7 @@ def valid_aliases(batch):
     if any(type(x) is not int or x < 0 for x in counts):
         return False
     retained, new, equal, total = counts
-    return new + equal <= retained < total and retained <= 512
+    return total > 0 and new + equal <= retained <= min(total, 512)
 
 
 def check_slots(batches, histories):

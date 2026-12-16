@@ -991,7 +991,7 @@ def object_test(root, *, bitcode=False):
     exe = root / f"objects{extra}.exe"
 
     def compile(number, mode, *, reserve=None, functions=72, opt="-O", step=None, busy=False,
-                require_fresh=False, missing_lib=False, history=None, output=root):
+                require_fresh=False, missing_lib=False, history=None, output=root, keep_all=False):
         # The expected answer comes from the test environment, so a stale
         # program with matching stale constants cannot pass.
         terms = "+".join(f"m{i}::f()" for i in range(functions))
@@ -1077,6 +1077,9 @@ def object_test(root, *, bitcode=False):
                 raise RuntimeError(f"missed private object copies: {costs}")
             if mode == "slots" and journal and journal["refreshed"] and not costs["copied_objects"]:
                 raise RuntimeError(f"missed private journal input: {costs}")
+            if keep_all and (not batch or batch["retained_objects"] != batch["batched_cgus"]
+                             or batch["batched_cgus"] != len(products()) or costs["copied_objects"]):
+                raise RuntimeError(f"ordinary temporary for an unchanged object: {batch} {costs}")
         elif costs is not None:
             raise RuntimeError("reported input costs without opting in")
         if mode == "scratch":
@@ -1237,9 +1240,11 @@ def object_test(root, *, bitcode=False):
             raise RuntimeError("scratch inputs missing or changed the original archive")
     compile(404, "scratch", **digest, step=1, missing_lib=True)
     compile(403, "scratch", **digest, step=2)
-    compile(41, "stock")
+    # Recompile identical source so no fresh regular object can supply
+    # the filename for either Windows linker helper.
+    compile(501, "stock")
     pool = root / ".sf-objects-v1"
-    initial, _ = compile(501, "retain", **digest, step=0)
+    initial, _ = compile(501, "retain", **digest, step=0, keep_all=True)
     if not initial or initial.get("new_aliases", 0) < 32:
         raise RuntimeError(f"did not pin expected linker inputs: {initial}")
     saved = native_state()
@@ -1367,7 +1372,16 @@ def object_test(root, *, bitcode=False):
         compile(50, "overlap", reserve="journal", step=1, history="revert", output=deep)
         if list(deep.glob("*.--*")) or (deep / ".sf-temporaries").exists():
             raise RuntimeError("abandoned a long journal path after reversion")
-        compile(48, "overlap", reserve="tag", step=0)
+        compile(51, "overlap", reserve="tag", step=0)
+        # Do not carry a deliberately coarse timestamp into the all-hit
+        # case. Give only the disposable name a new file and precise time.
+        for obj in products().values():
+            if obj.stat().st_mtime_ns % 10_000_000 == 0:
+                replacement = root / "precise-object"
+                shutil.copyfile(obj, replacement)
+                stamp = (int(time.time()) - 1) * 1_000_000_000 + 1_000_000
+                os.utime(replacement, ns=(stamp, stamp))
+                replacement.replace(obj)
     print("Verified link history, reversion, failed links, busy sessions, restored EXE/ILK and immutable inputs")
     with hold_receipt(root, env, slots=True) as receipt:
         def slotted(n, step, history, **opts):
@@ -1376,7 +1390,7 @@ def object_test(root, *, bitcode=False):
                 raise RuntimeError(f"did not retain session links: {batch}")
             return batch
 
-        initial = slotted(51, 0, "new")
+        initial = slotted(51, 0, "new", keep_all=True)
         if initial["new_aliases"] != initial["retained_objects"]:
             raise RuntimeError("the new session inherited someone else's slots")
         # Replace only disposable aliases. Equal content with a future
@@ -1703,6 +1717,9 @@ def development_test(root, *, bitcode, rotation=False):
             # This fixture also fits the small persistent worker. Exercise
             # the one-shot path used by projects with procedural macros.
             flags["SKYFORGE_RUSTC_WORKERS"] = "0"
+            if i >= 9:
+                # A journal session must clear an inherited rotation request.
+                flags["SKYFORGE_RECYCLE_INPUTS"] = "1"
         if i != 7:
             flags["SKYFORGE_RESUME_CHECKPOINT"] = "1"
         with session(launcher, flags, tree, "--lib") as (request, _):
@@ -1710,13 +1727,16 @@ def development_test(root, *, bitcode, rotation=False):
             if measurement(result, "checkpoint_step") != {"checkpoint_step": step}:
                 raise RuntimeError(f"unexpected checkpoint at launch {i}: {result[-1600:]}")
             recycled = measurement(result, *TABLE_FIELDS["recycle_inputs"])
-            if rotation and i < 9:
+            if rotation:
                 graph = measurement(result, *GRAPH_READ_FIELDS)
                 query = measurement(result, *QUERY_VIEW_FIELDS)
                 libs = measurement(result, *TABLE_FIELDS["sysroot_view"])
                 if not (graph and graph["graph_read_only"] and query and query["query_view_read"]
-                        and libs and libs["sysroot_read"] and recycled and not recycled["recycle_discard"]):
+                        and libs and libs["sysroot_read"]):
                     raise RuntimeError(f"missing development inputs at launch {i}: {result[-2000:]}")
+            if rotation and i < 9:
+                if not recycled or recycled["recycle_discard"]:
+                    raise RuntimeError(f"missing checkpoint rotation at launch {i}: {result[-2000:]}")
                 if i in (7, 8) and not (recycled["recycled_objects"] and recycled["recycled_bitcode"]):
                     raise RuntimeError(f"no input rotation on a complete save at launch {i}: {recycled}")
             elif recycled is not None:

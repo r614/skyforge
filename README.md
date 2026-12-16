@@ -200,5 +200,10 @@ CPU time on expansion and analysis. The [full comparison](docs/scaling.md#keepin
 includes the cost of saving the next checkpoint and a long pause
 during one Cargo build.
 
+In a [follow-up on module edits](docs/tuning.md#keeping-the-first-cached-object-in-place),
+keeping the first cached object in place cut private object copies
+from 90 to 30 across six ten-worktree builds. That saved 86.5% of
+the copied bytes. It had little effect on total CPU or elapsed time.
+
 After [setting up the benchmark](docs/scaling.md#reproduce), run
 `python tools/bench_warm.py cargo --root target/sf-scale`.

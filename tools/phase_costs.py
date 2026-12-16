@@ -88,7 +88,11 @@ def check_tasks(wave):
 
 
 def backend(rows):
-    """Task CPU is for calling threads. Wall spans may overlap across workers."""
+    """Task CPU is for calling threads. Wall spans may overlap across workers.
+
+    Unit and span medians are per compiler. CPU medians are per wave.
+    Totals cover the same edits as the copy counters in scaling.py.
+    """
     if not all(r.get("backend_tasks") and all(r.get("object_batches", [])) for r in rows):
         raise ValueError("expected --phase-profile with active object batching on every edit")
     for kind in TASKS:
@@ -104,7 +108,8 @@ def backend(rows):
             cpu.append(total)
             kernel.append(system)
         yield dict(kind=kind, units=median(counts), compiler_span_s=median(spans)/1e6,
-                   caller_s=median(cpu)/1e6, kernel_s=median(kernel)/1e6)
+                   caller_s=median(cpu)/1e6, kernel_s=median(kernel)/1e6,
+                   total_units=sum(counts), total_caller_s=sum(cpu)/1e6, total_kernel_s=sum(kernel)/1e6)
 
 
 def intervals(rows):
@@ -114,16 +119,19 @@ def intervals(rows):
         for wave in rows:
             spans = [(p[left], p[right]) for p in wave["compiler_phases"]]
             times.extend((b["us"] - a["us"]) / 1e6 for a, b in spans)
-            users.append(sum(b["user"] - a["user"] for a, b in spans) / 1e6)
-            kernels.append(sum(b["kernel"] - a["kernel"] for a, b in spans) / 1e6)
+            users.append(sum(b["user"] - a["user"] for a, b in spans))
+            kernels.append(sum(b["kernel"] - a["kernel"] for a, b in spans))
             if all(a["thread"] == b["thread"] for a, b in spans):
                 callers.append(sum(b[k] - a[k] for a, b in spans
-                                   for k in ("local_user", "local_kernel")) / 1e6)
+                                   for k in ("local_user", "local_kernel")))
             private.extend(b["private"] / 2**20 for _, b in spans)
             faults.append(sum((b["faults"] - a["faults"]) % 2**32 for a, b in spans))
+        same_thread = len(callers) == len(rows)
         yield dict(start=left, end=right, compiler_wall_s=median(times),
-                   cpu_s=median(u + k for u, k in zip(users, kernels)), kernel_s=median(kernels),
-                   caller_s=median(callers) if len(callers) == len(rows) else None,
+                   cpu_s=median(u + k for u, k in zip(users, kernels))/1e6, kernel_s=median(kernels)/1e6,
+                   caller_s=median(callers)/1e6 if same_thread else None,
+                   total_cpu_s=(sum(users) + sum(kernels))/1e6, total_kernel_s=sum(kernels)/1e6,
+                   total_caller_s=sum(callers)/1e6 if same_thread else None,
                    end_private_mib=median(private), faults=median(faults))
 
 

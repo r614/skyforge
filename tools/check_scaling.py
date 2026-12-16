@@ -661,10 +661,13 @@ class Scaling(unittest.TestCase):
             scaling.experiment(SimpleNamespace(**{**vars(args), "stage_objects": "journal"}))
         args.resume_checkpoint = False
         self.assertEqual(scaling.object_counters(line + kept)["new_aliases"], 16)
-        for error in (kept, line + kept.replace("22", "23"), line + kept.replace("16", "17"),
+        self.assertEqual(scaling.object_counters(line + kept.replace("22", "23"))["retained_objects"], 23)
+        for error in (kept, line + kept.replace("22", "24"), line + kept.replace("16", "17"),
                       line + kept + "\n" + scratch):
             with self.assertRaises(ValueError):
                 scaling.object_counters(error)
+        self.assertFalse(scaling.valid_aliases(dict(retained_objects=0, new_aliases=0,
+                                                   equal_aliases=0, batched_cgus=0)))
         self.assertFalse(scaling.valid_aliases(dict(retained_objects=2, new_aliases=1,
                                                    equal_aliases=True, batched_cgus=3)))
         self.assertFalse(scaling.valid_aliases(dict(retained_objects=513, new_aliases=1,
@@ -1078,12 +1081,17 @@ with subprocess.Popen([sys.executable, "-c", "data=bytearray(8388608);print(1,fl
             text += (f"skyforge: phase {mark} us={i*4000} user={i*2000} kernel={i*3000} thread=7 "
                      f"core=2 local_user={i*1000} local_kernel={i*2000} private=2097152 resident=4096 faults={i}\n")
         p = phase_costs.parse(text)
-        first = next(phase_costs.intervals([dict(compiler_phases=[p, p])]))
+        wave = dict(compiler_phases=[p, p])
+        first = next(phase_costs.intervals([wave, wave]))
         self.assertEqual(first, dict(start="parsed", end="expanded", compiler_wall_s=0.004,
                                      cpu_s=0.01, kernel_s=0.006, caller_s=0.006,
+                                     total_cpu_s=0.02, total_kernel_s=0.012, total_caller_s=0.012,
                                      end_private_mib=2, faults=2))
         p["expanded"]["thread"] += 1
-        self.assertIsNone(next(phase_costs.intervals([dict(compiler_phases=[p])]))["caller_s"])
+        switched = next(phase_costs.intervals([wave]))
+        self.assertIsNone(switched["caller_s"])
+        self.assertIsNone(switched["total_caller_s"])
+        self.assertEqual(switched["total_cpu_s"], 0.01)
         for broken in ("", text + text, text.replace("us=8000 ", "us=1 "),
                        text.replace("kernel=3000 ", "kernel=-1 "), text.replace("expanded", "report")):
             with self.assertRaises(ValueError):
@@ -1102,8 +1110,9 @@ with subprocess.Popen([sys.executable, "-c", "data=bytearray(8388608);print(1,fl
         row = dict(compiler_phases=[marks, marks], backend_tasks=[tasks, tasks],
                    object_batches=[dict(batched_cgus=7)] * 2)
         ph.check_tasks(row)
-        self.assertEqual(list(ph.backend([row]))[-1],
-                         dict(kind="materialize", units=7, compiler_span_s=0.004, caller_s=0.0024, kernel_s=0.0012))
+        self.assertEqual(list(ph.backend([row, row]))[-1],
+                         dict(kind="materialize", units=7, compiler_span_s=0.004, caller_s=0.0024,
+                              kernel_s=0.0012, total_units=28, total_caller_s=0.0048, total_kernel_s=0.0024))
         for bad in ([], tasks[:-1], [*tasks, tasks[0]], [*tasks[:-1], dict(tasks[-1], start=2000)],
                     [dict(tasks[0], units=10), *tasks[1:]], [*tasks[:-1], dict(tasks[-1], end=5001)]):
             with self.assertRaises(ValueError):

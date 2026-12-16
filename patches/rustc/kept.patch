@@ -46,7 +46,8 @@ diff --git a/driver/src/main.rs b/driver/src/main.rs
          }
 -        let modules = if self.incremental_link {
 +        let mut modules = if self.incremental_link {
-             link::prepare(sess, modules, &mut info, self.trace)
+-            link::prepare(sess, modules, &mut info, self.trace)
++            link::prepare(sess, modules, &mut info, outputs, self.trace)
          } else {
              modules
          };
@@ -66,3 +67,79 @@ diff --git a/driver/src/main.rs b/driver/src/main.rs
          rustc_interface::phases::mark("linked");
          if self.trace {
              eprintln!(
+diff --git a/driver/src/link.rs b/driver/src/link.rs
+--- a/driver/src/link.rs
++++ b/driver/src/link.rs
+@@ -147,13 +147,31 @@
+ }
+ 
+ #[cfg(all(windows, target_env = "msvc"))]
+-fn stabilize_symbols(modules: &mut CompiledModules, info: &mut CrateInfo) -> Option<()> {
++fn stabilize_symbols(
++    modules: &mut CompiledModules,
++    info: &mut CrateInfo,
++    outputs: &crate::OutputFilenames,
++) -> Option<()> {
+     use std::io::Write;
+     let symbols = info.linked_symbols.get_mut(&CrateType::Executable)?;
+     if symbols.is_empty() {
+         return None;
+     }
+-    let first = modules.modules.first()?.object.as_ref()?;
++    let module = modules.modules.first()?;
++    // A pinned input has no temporary to unlink. Derive its spelling
++    // from rustc without creating, opening or registering that file.
++    let template;
++    let first = if let Some(path) = &module.object {
++        path
++    } else if rustc_interface::stage::digest_reserved() {
++        template = outputs.temp_path_ext_for_cgu("o", &module.name);
++        if template.parent()? != rustc_interface::stage::current()? {
++            return None;
++        }
++        &template
++    } else {
++        return None;
++    };
+     let stem = first
+         .file_name()?
+         .to_str()?
+@@ -297,6 +315,7 @@
+     sess: &Session,
+     mut modules: CompiledModules,
+     info: &mut CrateInfo,
++    outputs: &crate::OutputFilenames,
+     trace: bool,
+ ) -> CompiledModules {
+     if !sess.target.is_like_msvc || info.crate_types.as_slice() != [CrateType::Executable] {
+@@ -327,7 +346,7 @@
+         }
+     }
+     #[cfg(all(windows, target_env = "msvc"))]
+-    stabilize_symbols(&mut modules, info);
++    stabilize_symbols(&mut modules, info, outputs);
+     #[cfg(all(windows, target_env = "msvc", target_arch = "x86_64"))]
+     if sess.opts.test
+         && env::var_os("SKYFORGE_TEST_RUNTIME").as_deref() == Some("1".as_ref())
+diff --git a/driver/src/link_import.rs b/driver/src/link_import.rs
+--- a/driver/src/link_import.rs
++++ b/driver/src/link_import.rs
+@@ -63,7 +63,17 @@
+     {
+         return None;
+     }
+-    let out = modules.modules.first()?.object.as_ref()?.parent()?;
++    // All regular objects can be retained. Their names belong to a
++    // pool, but the import library must stay in the output directory.
++    let stage;
++    let out = if let Some(path) = &modules.modules.first()?.object {
++        path.parent()?
++    } else if rustc_interface::stage::digest_reserved() {
++        stage = rustc_interface::stage::current()?;
++        &stage
++    } else {
++        return None;
++    };
+ 
+     let out = if rustc_interface::stage::separate() {
+         out.parent()?
