@@ -275,6 +275,12 @@ pub struct Input {
 }
 
 impl Input {
+    /// Only a content match under a different file ID needs a second
+    /// hash on the next build. Our handle prevents reuse of this ID.
+    pub fn duplicate(&self) -> Option<(&Path, (u32, u64))> {
+        self.compared.then_some((&self.path, self.id))
+    }
+
     fn check(&self, sess: &Session) -> Option<File> {
         // Now also exclude deletion and rename until LINK has exited.
         let final_guard = open(&self.path, READ).ok()?;

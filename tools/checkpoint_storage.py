@@ -6,6 +6,7 @@ import stat
 
 GRAPH = "skyforge-spare-graph-v2"
 INPUTS = "skyforge-retired-inputs-v1"
+POOL = ".sf-objects-v1"
 
 
 if os.name == "nt":
@@ -45,9 +46,9 @@ def files(root):
                     entry.stat(follow_symlinks=False).st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT):
                 continue
             if entry.is_dir(follow_symlinks=False):
-                if entry.name == INPUTS:
+                if entry.name in (INPUTS, POOL):
                     for item in Path(entry.path).iterdir():
-                        yield "inputs", item
+                        yield ("inputs" if entry.name == INPUTS else "pool"), item
                 else:
                     yield from files(entry.path)
             elif entry.name == GRAPH:
@@ -55,7 +56,7 @@ def files(root):
 
 
 def measure(roots):
-    by_kind = {name: {} for name in ("graph", "inputs")}
+    by_kind = {name: {} for name in ("graph", "inputs", "pool", "combined")}
     for root in roots:
         for name, path in files(root):
             before = path.lstat()
@@ -68,14 +69,17 @@ def measure(roots):
                     raise ValueError("checkpoint replaced during storage measurement")
                 size = allocation(file, meta)
             key = (meta.st_dev, meta.st_ino)
-            previous = by_kind[name].get(key)
             attrs = (meta.st_size, size, meta.st_nlink)
-            if previous and previous[:3] != attrs:
-                raise ValueError("inconsistent checkpoint file")
-            count = (previous[3] if previous else 0) + 1
-            if count > meta.st_nlink:
-                raise ValueError("overlapping roots or checkpoint changed during measurement")
-            by_kind[name][key] = (*attrs, count)
+            # A retained linker input can also appear in the retired
+            # directory. Count that allocation once across both sets.
+            for group in (by_kind[name], by_kind["combined"]):
+                previous = group.get(key)
+                if previous and previous[:3] != attrs:
+                    raise ValueError("inconsistent checkpoint file")
+                count = (previous[3] if previous else 0) + 1
+                if count > meta.st_nlink:
+                    raise ValueError("overlapping roots or checkpoint changed during measurement")
+                group[key] = (*attrs, count)
 
     result = {}
     for name, group in by_kind.items():

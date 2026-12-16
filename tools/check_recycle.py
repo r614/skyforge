@@ -52,7 +52,8 @@ def recycle_test(root):
     exe = root / f"reuse{extra}.exe"
     modules = 72
 
-    def build(value, session, *, expect="reuse", inc=tree, broken=False, digest=False, delta=None):
+    def build(value, session, *, expect="reuse", inc=tree, broken=False, digest=False, delta=None,
+              unified=None):
         # Changing the session token forces the next full checkpoint. Use
         # the same token to exercise the ordinary transient path once.
         code = "\n".join(
@@ -72,6 +73,8 @@ def recycle_test(root):
             child["SKYFORGE_RECYCLE_INPUTS"] = "1"
         if digest:
             child.update(SKYFORGE_OBJECT_STAGE="digest", SKYFORGE_MSVC_INCREMENTAL="force")
+        if unified is not None:
+            child["SKYFORGE_UNIFY_OBJECTS"] = "1"
         if delta is not None:
             child["SKYFORGE_GRAPH_DELTA"] = "verify"
         args = ["rustc" if expect == "stock" else driver, "reuse.rs", "--test", "--edition=2021",
@@ -111,6 +114,14 @@ def recycle_test(root):
             held = measurement(p.stderr, "retained_objects", "new_aliases", "equal_aliases")
             if not held or held["retained_objects"] < 32:
                 raise RuntimeError(f"did not retain independent MSVC linker inputs: {held}")
+        joined = measurement(p.stderr, "unify_checked", "unify_objects", "unify_bytes")
+        if unified is not None:
+            if (not joined or joined["unify_checked"] != len(unified)
+                    or joined["unify_objects"] != len(unified)
+                    or joined["unify_bytes"] != sum(path.stat().st_size for path in unified)):
+                raise RuntimeError(f"unexpected detached object sharing at {value}: {joined}")
+        elif joined is not None:
+            raise RuntimeError("checkpoint sharing was not requested")
         if delta is not None:
             sample = delta_counters(p.stderr)
             check_deltas([sample], [0], "verify")
@@ -248,7 +259,65 @@ def recycle_test(root):
         raise RuntimeError("delta output escaped an incomplete rotation")
     build(117, 22, digest=True, delta=False)
     build(118, 23, digest=True, delta=True)
-    build(119, 24, expect="stock")
+
+    # Simulate a rebuilt incremental store. Use new, disconnected pool
+    # files, leaving all the previous checkpoint and pool bytes alone.
+    pool = root / ".sf-objects-v1"
+    old_pool = pool.rename(root / "original-pool")
+    pool.mkdir()
+    previous = finalized(tree)
+    inputs = {obj.stat().st_ino: obj.name for obj in previous.glob("*.o")}
+    chosen = {}
+    for path in sorted(old_pool.glob("*.o")):
+        if name := inputs.get(path.stat().st_ino):
+            copy = pool / path.name
+            shutil.copy2(path, copy)
+            chosen[copy] = name
+            if len(chosen) == 10:
+                break
+    if len(chosen) != 10:
+        raise RuntimeError("did not find ten previously retained input objects")
+    wrong, external, *same = chosen
+    before = wrong.stat()
+    data = bytearray(wrong.read_bytes())
+    data[-1] ^= 1
+    wrong.write_bytes(data)
+    os.utime(wrong, ns=(before.st_atime_ns, before.st_mtime_ns))
+    os.link(external, root / "unrelated-name")
+    times = same[0].stat()
+    os.utime(same[0], ns=(times.st_atime_ns, times.st_mtime_ns - 60_000_000_000))
+    protected = {p: snapshot(p) for p in (*chosen, old_pool)}
+    saved = snapshot(previous)
+    build(119, 23, expect="transient", digest=True, unified=[])
+    unchanged(previous, saved)
+    build(120, 24, digest=True, unified=same)
+    current = finalized(tree)
+    for path, name in chosen.items():
+        obj = current / name
+        if obj.samefile(path) != (path in same):
+            raise RuntimeError(f"incorrect checkpoint identity for {path}")
+        if obj.read_bytes() != (old_pool / path.name).read_bytes():
+            raise RuntimeError("detached object changed compiler-selected bytes")
+    for path, before in protected.items():
+        unchanged(path, before)
+    build(121, 24, expect="transient", digest=True, unified=[])
+    # Make the same links into another fresh working directory but
+    # deny the final swap. No linked file can authorize publication.
+    prior_pool = pool.rename(root / "prior-pool")
+    pool.mkdir()
+    for path in same:
+        shutil.copy2(prior_pool / path.name, path)
+    saved = snapshot(current)
+    protected = {p: snapshot(p) for p in (*same, prior_pool)}
+    with prevent_rename(spare):
+        build(122, 25, expect="discard", digest=True, unified=same)
+    if finalized(tree) != current or claim.exists():
+        raise RuntimeError("detached links published after a failed directory swap")
+    unchanged(current, saved)
+    for path, before in protected.items():
+        unchanged(path, before)
+    build(123, 26, digest=True)
+    build(124, 27, expect="stock")
     unchanged(outside, original)
     if claim.exists():
         raise RuntimeError("leaked scratch reservation")

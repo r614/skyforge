@@ -1948,6 +1948,75 @@ edit in the second revised run took 13.797 s. From 5.90 to 12.46 s
 the entire Job consumed only 0.297 CPU seconds. The largest sampled
 average disk write latency was 412 ms. The table includes the stall.
 
+### Reconnecting identical objects after a rebuild
+
+An old retained linker input and the native object selected by LLVM can
+have the same bytes but different NTFS file IDs. Each edit hashes both.
+On these ten Cargo targets, this happened for 253 objects per checkout
+on the first three and 33 each on the other seven. A new target with
+no detached files has no work to recover.
+
+The optional `--unify-objects` experiment can use a detached file for a
+new checkpoint link. It requires a full save with a retired directory
+reservation, a compiler-selected native object, an independently
+verified content digest and a single-link pool file. Reopen without
+delete sharing, check both file IDs and compare all bytes using bounded
+buffers. Create only a vacant working name. Check the resulting file
+identity, length and link count again. Failure before link creation
+uses ordinary staging. A failed postcondition stops the build. The
+[interchange checks](../tools/check_recycle.py) cover different timestamps,
+same-length corruption, extra aliases, interrupted publication and a
+subsequent stock compiler. Use trusted private local NTFS targets.
+
+On the [deterministic fixture](results/windows/tuning/detached3.jsonl)
+each of three compilers had 125 detached objects. The runners alternated
+order on twelve edits per arm. The third edit linked all 375 files. The
+sixth edit had to replace the older names in the other directory.
+Total wall time increased from 3.28 to 3.65 s and Job CPU from 9.86 to
+11.42 s. After both saves, the final six edits took 1.59 and 1.60 s.
+Exclusive allocation across the pool and retired files fell from
+1,524 to 24 KiB. Every test executable passed its value check.
+
+For Cargo, use the same ten warm worktrees in sequence. Each series
+has an opening edit and six measured edits with complete saves on
+edits three and six. The table totals the six edits and keeps the
+opening wave separate. Memory is the median peak private resident
+working set. Exclusive allocation counts a file once only if *all*
+of its links belong to the pool and retired files together.
+
+| Series | Opening s | Six edits s | Job CPU s | Compiler CPU s | Private GiB | Native MiB hashed | Exclusive MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [Before](results/windows/tuning/unify-a10.jsonl) | 13.38 | 39.42 | 385.80 | 334.36 | 5.40 | 837.96 | [60.88](results/windows/tuning/unify-a10-storage.jsonl) |
+| [Rejoin](results/windows/tuning/unify-link10.jsonl) | 11.34 | 40.25 | 394.88 | 342.22 | 5.39 | 575.44 | [15.11](results/windows/tuning/unify-link10-storage.jsonl) |
+| [Disabled again](results/windows/tuning/unify-after10.jsonl) | 11.01 | 39.35 | 386.47 | 335.98 | 5.38 | 575.44 | [15.11](results/windows/tuning/unify-after10-storage.jsonl) |
+
+The middle series reconnected 990 files during opening. Their 43.76
+MiB of contents were read from each side for the extra byte comparison.
+The new links removed 5,940 second hashes over six edits, but also
+required 990 extra link operations on opening and on the next full
+save. The counters measure verified operations. The runner independently
+rejects discarded saves. All 180 edited binaries passed their value
+checks and all 30 final test programs passed 187 tests. The storage
+reduction persisted. There is no clear speed benefit, so this stays
+off in the development preset.
+
+Use `--development` for the builder and checks. The small fixture
+forces the duplicate condition in a temporary directory. The Cargo
+study uses whatever detached objects already exist on the prepared
+targets. Use `$save` and `$extra` from the [rotation study](#keeping-validated-names-on-full-saves).
+
+```powershell
+python tools/bench_paths.py --detached
+$ten = '--count','10','--rounds','6','--sysroot-view','read','--recycle-inputs','--disk-profile'
+$space = 'tools/scaling.py','storage','--root','target/sf-scale','--count','10','--modes','session','--checkpoints'
+python @save @extra @ten --first-edit 9330
+python @space
+python @save @extra @ten --first-edit 9337 --unify-objects
+python @space
+python @save @extra @ten --first-edit 9344
+python @space
+```
+
 ### Time spent parsing external modules
 
 The optional [module profiler](../patches/rustc/modules.rs) measures

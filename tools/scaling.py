@@ -167,6 +167,10 @@ def experiment(args):
                 or args.cgu_groups):
             raise ValueError("--recycle-inputs needs borrowed bitcode and retained digest staging without groups")
         options["SKYFORGE_RECYCLE_INPUTS"] = "1"
+    if getattr(args, "unify_objects", None):
+        if not args.recycle_inputs:
+            raise ValueError("--unify-objects needs --recycle-inputs")
+        options["SKYFORGE_UNIFY_OBJECTS"] = "1"
     if getattr(args, "resume_checkpoint", False):
         if (args.graph_writes, args.stage_objects, args.object_batch) != ("checkpoint", "digest", "retain"):
             raise ValueError("--resume-checkpoint requires checkpoint writes and retained digest staging")
@@ -255,7 +259,10 @@ def storage(args):
         detail = {}
         if args.checkpoints:
             import checkpoint_storage
-            detail["retired"] = checkpoint_storage.measure(outputs)
+            retained = checkpoint_storage.measure(outputs)
+            detail["link_pool"] = retained.pop("pool")
+            detail["combined"] = retained.pop("combined")
+            detail["retired"] = retained
         oss.emit(project=info["project"], agents=args.count, mode=mode,
                  targets=oss.disk_bytes(outputs), cache=oss.disk_bytes(cache), **detail)
 
@@ -684,6 +691,7 @@ def check_resolvers(samples, count):
 
 
 TABLE_FIELDS = {
+    "unify_objects": ("unify_checked", "unify_objects", "unify_bytes"),
     "leaf_index": ("leaf_walks", "leaf_candidates", "leaf_verified", "leaf_skipped",
                    "leaf_replayed", "leaf_complete", "leaf_index_ns"),
     "move_scan": ("move_scans", "move_candidates", "move_verified", "move_skipped", "move_scan_ns"),
@@ -702,7 +710,7 @@ TABLE_FIELDS = {
 TABLE_MODES = {"bridge": ("spans", "streams", "both", "verify"), "decoded": ("roots", "spans", "both", "verify"),
                "leaf_index": ("verify", "reuse"), "move_scan": ("verify", "reuse"),
                "capacity": ("measure", "partial", "all", "large"), "sysroot_view": GRAPH_READ_MODES,
-               "module_profile": ("1",), "recycle_inputs": ("1",)}
+               "module_profile": ("1",), "recycle_inputs": ("1",), "unify_objects": ("1",)}
 
 
 def check_tables(feature, samples, count, mode):
@@ -715,6 +723,8 @@ def check_tables(feature, samples, count, mode):
             flag = "--frontend"
             if feature in ("sysroot_view", "recycle_inputs"):
                 flag = "--" + feature.replace("_", "-")
+            elif feature == "unify_objects":
+                flag = "--recycle-inputs"
             elif feature in ("leaf_index", "move_scan"):
                 flag = "--walks"
             raise ValueError(f"expected {feature} measurements, build with {flag}")
@@ -729,6 +739,12 @@ def check_tables(feature, samples, count, mode):
             if (candidates > scans or verified + skipped != candidates
                     or verified != (candidates if mode == "verify" else 0)):
                 raise ValueError("inconsistent move initializer measurements")
+        elif feature == "unify_objects":
+            checked, objects, size = (s[k] for k in fields)
+            if not objects <= checked <= 512 or not objects <= size <= (64 << 20):
+                raise ValueError("inconsistent detached object links")
+            if not objects and size:
+                raise ValueError("bytes without detached object links")
         elif feature == "recycle_inputs":
             claimed, bitcode, objects, fallback, discard, micros, missed, moved = (s[k] for k in fields)
             if (claimed > 1 or fallback > 1 or discard > claimed or max(bitcode, objects) > 4096
@@ -903,6 +919,16 @@ def check_recycled_inputs(row):
         if (sample["recycle_discard"] or step and any(sample.values())
                 or sample["recycled_objects"] > (batch or {}).get("batched_cgus", 0)):
             raise ValueError("invalid or incomplete checkpoint during input recycling")
+    if "unify_objects" in row:
+        for batch, sample, links in zip(row["object_batches"], row["recycle_inputs"],
+                                        row["unify_objects"], strict=True):
+            # These are physical operations. The current linker run can
+            # still compare both files. A later run checks for the same ID.
+            batch = batch or {}
+            if (links["unify_checked"] > batch.get("equal_aliases", 0)
+                    or links["unify_checked"] and not sample["recycle_claimed"]
+                    or links["unify_objects"] + sample["recycled_objects"] > batch.get("batched_cgus", 0)):
+                raise ValueError("unverified detached checkpoint link")
 
 
 def object_counters(output):
@@ -1546,6 +1572,8 @@ def summaries(path):
                 raise ValueError(f"unexpected {feature} measurements in {path}: {key}")
             if required:
                 check_tables(feature, row[feature], count, setting)
+        if "unify_objects" in row and "recycle_inputs" not in row:
+            raise ValueError("detached object links require checkpoint rotation")
         if "recycle_inputs" in row:
             if not borrow:
                 raise ValueError("recycling requires guarded bitcode inputs")
@@ -1818,6 +1846,8 @@ def main():
                            help="use guarded pre-LTO inputs during deferrals (build_experiment.py --bitcode)")
         phase.add_argument("--recycle-inputs", action="store_const", const="1",
                            help="reuse verified retired inputs on full saves (build with --recycle-inputs)")
+        phase.add_argument("--unify-objects", action="store_const", const="1",
+                           help="link byte-identical detached inputs into a vacant working checkpoint")
         phase.add_argument("--resume-checkpoint", action="store_true",
                            help="continue a retained checkpoint interval when restarting a session")
         phase.add_argument("--isolate-cgu", choices=("control", "one"),

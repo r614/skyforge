@@ -11,6 +11,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     env,
     fs::{self, File, Metadata},
+    io::{self, Read, Seek},
     os::windows::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::{
@@ -106,8 +107,11 @@ fn open(path: &Path) -> Option<File> {
 }
 
 fn identity(file: &File) -> Option<(u32, u64)> {
-    let m = file.metadata().ok()?;
-    if !plain(&m) || m.len() == 0 {
+    identity_of(&file.metadata().ok()?)
+}
+
+fn identity_of(m: &Metadata) -> Option<(u32, u64)> {
+    if !plain(m) || m.len() == 0 {
         return None;
     }
     Some((m.volume_serial_number()?, m.file_index()?))
@@ -121,6 +125,14 @@ pub struct Slot {
     spare: File,
     _claim: File,
     missed: AtomicUsize,
+    unify: Option<Unify>,
+}
+
+#[derive(Default)]
+struct Unify {
+    checked: AtomicUsize,
+    linked: AtomicUsize,
+    bytes: AtomicUsize,
 }
 
 fn ordinary_path(path: &Path) -> Option<&Path> {
@@ -192,11 +204,60 @@ pub fn begin(sess: &Session, incr: &IncrCompSession, move_new: Move) -> Option<A
         spare,
         _claim: claim,
         missed: AtomicUsize::new(0),
+        unify: (env::var("SKYFORGE_UNIFY_OBJECTS").as_deref() == Ok("1")).then(Unify::default),
     };
     Some(Arc::new(slot))
 }
 
 impl Slot {
+    /// A rebuild can leave a byte-identical, now detached linker input.
+    /// Link it into a *vacant* working slot only after LLVM selects the
+    /// original and an exact comparison succeeds. Never relink an existing
+    /// name or change the contents or attributes of either input.
+    pub fn unify(
+        &self,
+        original: &mut File,
+        dest: &Path,
+        duplicate: Option<(&Path, (u32, u64))>,
+    ) -> io::Result<bool> {
+        let (Some(stats), Some((path, id))) = (&self.unify, duplicate) else {
+            return Ok(false);
+        };
+        if dest.parent() != Some(self.history.work.as_path())
+            || !dest
+                .file_name()
+                .and_then(|s| s.to_str())
+                .and_then(|s| s.strip_suffix(".o"))
+                .is_some_and(|s| base36(s, 25))
+        {
+            return Ok(false);
+        }
+        // Re-open without delete sharing. The pool guard keeps its
+        // directory and the original file ID alive. Exclude a surviving
+        // alias elsewhere, reparse points and read-only files.
+        let Some(mut alias) = open(path) else {
+            return Ok(false);
+        };
+        let Some(len) = exact_duplicate(original, &mut alias, id) else {
+            return Ok(false);
+        };
+        stats.checked.fetch_add(1, Ordering::Relaxed);
+        if fs::hard_link(path, dest).is_err() {
+            return Ok(false);
+        }
+        // No fallback may overwrite a newly created name. A failed
+        // postcondition aborts the compilation before publication.
+        let linked = open(dest).and_then(|f| f.metadata().ok());
+        if !linked.is_some_and(|m| {
+            identity_of(&m) == Some(id) && m.number_of_links() == Some(2) && m.len() == len as u64
+        }) {
+            return Err(io::Error::other("failed to verify new checkpoint link"));
+        }
+        stats.linked.fetch_add(1, Ordering::Relaxed);
+        stats.bytes.fetch_add(len, Ordering::Relaxed);
+        Ok(true)
+    }
+
     /// Called only for rustc-selected bitcode and LLVM-selected native copies.
     /// No path or name match authorizes reuse. Both non-reparse files remain
     /// open against writes and deletion through the end of the merge.
@@ -304,6 +365,34 @@ impl Slot {
     }
 }
 
+// Only a rare file ID mismatch needs scratch buffers. Both files are
+// pinned against writes and deletion for this entire operation.
+#[inline(never)]
+fn exact_duplicate(original: &mut File, alias: &mut File, id: (u32, u64)) -> Option<usize> {
+    let meta = alias.metadata().ok()?;
+    if identity_of(&meta)? != id
+        || meta.number_of_links()? != 1
+        || meta.len() > 64 << 20
+        || original.metadata().ok()?.len() != meta.len()
+    {
+        return None;
+    }
+    original.rewind().ok()?;
+    let len = meta.len() as usize;
+    let (mut a, mut b) = ([0u8; 8192], [0u8; 8192]);
+    let mut remaining = len;
+    while remaining > 0 {
+        let n = remaining.min(a.len());
+        original.read_exact(&mut a[..n]).ok()?;
+        alias.read_exact(&mut b[..n]).ok()?;
+        if a[..n] != b[..n] {
+            return None;
+        }
+        remaining -= n;
+    }
+    Some(len)
+}
+
 /// Finish exactly once after the LLVM coordinator and all copy jobs join.
 pub fn finish(slot: Option<Arc<Slot>>) {
     if slot.is_none() && env::var("SKYFORGE_RECYCLE_INPUTS").as_deref() != Ok("1") {
@@ -313,6 +402,7 @@ pub fn finish(slot: Option<Arc<Slot>>) {
     let (mut bitcode, mut objects) = (0usize, 0usize);
     let mut fallback = claimed == 0 && HISTORY.get().is_some();
     let mut discard = false;
+    let mut joined = (0, 0, 0);
     let (mut merge_us, mut missed, mut moved) = (0u128, 0usize, 0usize);
     if let Some(slot) = slot {
         let started = Instant::now();
@@ -320,6 +410,13 @@ pub fn finish(slot: Option<Arc<Slot>>) {
             .ok()
             .expect("recycle jobs still running");
         let history = slot.history;
+        if let Some(stats) = &slot.unify {
+            joined = (
+                stats.checked.load(Ordering::Relaxed),
+                stats.linked.load(Ordering::Relaxed),
+                stats.bytes.load(Ordering::Relaxed),
+            );
+        }
         missed = slot.missed.load(Ordering::Relaxed);
         for (name, entry) in &slot.files {
             if entry.get().is_some() {
@@ -363,6 +460,14 @@ pub fn finish(slot: Option<Arc<Slot>>) {
             u8::from(fallback),
             u8::from(discard)
         );
+        // Count verified link operations. Only successful publication
+        // makes the new names available to subsequent compilations.
+        if env::var("SKYFORGE_UNIFY_OBJECTS").as_deref() == Ok("1") {
+            let (checked, objects, bytes) = joined;
+            eprintln!(
+                "skyforge: measurements unify_checked={checked} unify_objects={objects} unify_bytes={bytes}"
+            );
+        }
     }
 }
 

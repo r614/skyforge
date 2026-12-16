@@ -143,6 +143,26 @@ class Scaling(unittest.TestCase):
             with self.assertRaises(ValueError):
                 scaling.check_recycled_inputs(dict(row, **bad))
 
+    def test_detached_object_validation(self):
+        feature = "unify_objects"
+        sample = dict(unify_checked=3, unify_objects=2, unify_bytes=4097)
+        empty = dict.fromkeys(sample, 0)
+        scaling.check_tables(feature, [sample, empty], 2, "1")
+        for changes in (dict(unify_checked=1), dict(unify_objects=0), dict(unify_bytes=1),
+                        dict(unify_checked=513), dict(unify_bytes=(64 << 20) + 1)):
+            with self.assertRaises(ValueError):
+                scaling.check_tables(feature, [dict(sample, **changes)], 1, "1")
+        batch = dict(batched_cgus=5, equal_aliases=3)
+        retired = dict(recycle_claimed=1, recycled_objects=3, recycle_discard=0)
+        row = dict(checkpoint_steps=[0], object_batches=[batch], recycle_inputs=[retired],
+                   unify_objects=[sample])
+        scaling.check_recycled_inputs(row)
+        for bad in (dict(object_batches=[dict(batch, equal_aliases=2)]),
+                    dict(recycle_inputs=[dict(retired, recycled_objects=4)]),
+                    dict(recycle_inputs=[dict(retired, recycle_claimed=0)])):
+            with self.assertRaises(ValueError):
+                scaling.check_recycled_inputs(dict(row, **bad))
+
     def test_external_module_costs(self):
         feature = "module_profile"
         sample = dict(zip(scaling.TABLE_FIELDS[feature], [2, 800, 3, 7, 15, 4, 9, 20, 1], strict=True))
@@ -783,6 +803,24 @@ class Scaling(unittest.TestCase):
             (folder / "unexpected").mkdir()
             with self.assertRaisesRegex(ValueError, "unexpected checkpoint entry"):
                 store.measure([parent])
+
+    def test_retired_file_also_in_object_pool(self):
+        import checkpoint_storage as store
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for folder in (store.INPUTS, store.POOL):
+                (root / folder).mkdir()
+            obj = root / store.POOL / "kept.o"
+            obj.write_bytes(b"a" * 4096)
+            os.link(obj, root / store.INPUTS / "old.o")
+            first = store.measure([root])
+            self.assertEqual(first["pool"]["exclusive_bytes"], 0)
+            self.assertEqual(first["inputs"]["exclusive_bytes"], 0)
+            self.assertEqual(first["combined"]["names"], 2)
+            self.assertEqual(first["combined"]["unique_bytes"], 4096)
+            self.assertEqual(first["combined"]["exclusive_bytes"], first["pool"]["allocated_bytes"])
+            os.link(obj, root / "live.o")
+            self.assertEqual(store.measure([root])["combined"]["exclusive_bytes"], 0)
 
     def test_storage(self):
         with tempfile.TemporaryDirectory() as tmp:

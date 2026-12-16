@@ -30,7 +30,7 @@ diff --git a/driver/src/batch.rs b/driver/src/batch.rs
              return Ok(Prepared::Kept(pin));
          }
          if self.journal {
-@@ -162,14 +168,20 @@
+@@ -162,14 +168,30 @@
      fn materialize(&self, index: usize, wp: &WorkProduct) -> io::Result<()> {
          let name = &wp.saved_files["o"];
          let source = self.old.join(name);
@@ -46,14 +46,24 @@ diff --git a/driver/src/batch.rs b/driver/src/batch.rs
 -            copy(&source, &store.join(name))?;
 +            let dest = store.join(name);
 +            #[cfg(skyforge_bitcode)]
-+            if self.recycle.as_ref().is_some_and(|slot| slot.keep(&source, &dest, held)) {
-+                return Ok(());
++            if let Some(slot) = &self.recycle {
++                if let (Some(original), Some(Prepared::Kept(pin))) =
++                    (held.as_mut(), self.direct.as_ref().and_then(|jobs| jobs[index].get()))
++                {
++                    if slot.unify(original, &dest, pin.duplicate())? {
++                        phases::object(phases::Object::Link);
++                        return Ok(());
++                    }
++                }
++                if slot.keep(&source, &dest, held) {
++                    return Ok(());
++                }
 +            }
 +            copy(&source, &dest)?;
          }
          Ok(())
      }
-@@ -328,8 +340,6 @@
+@@ -328,8 +350,6 @@
          .downcast::<OngoingCodegen<Batch>>()
          .unwrap()
          .join(sess, incr, info);
@@ -71,7 +81,7 @@ diff --git a/driver/src/batch.rs b/driver/src/batch.rs
      audit::finish(&modules);
      (modules, products)
  }
-@@ -636,6 +648,8 @@
+@@ -636,6 +658,8 @@
                      || direct && matches!(mode.as_deref(), Ok("fused" | "scratch" | "retain")))
                  .then(|| (0..copies.len()).map(|_| OnceLock::new()).collect()),
                  pool,
