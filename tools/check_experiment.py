@@ -2557,6 +2557,10 @@ if __name__ == "__main__":
     parser.add_argument("--frontend", action="store_true", help="verify all four front-end experiments")
     parser.add_argument("--lazy-cursor", action="store_true", help="verify deferred nested parser snapshots")
     args = parse_experiment(parser)
+    if args.lookups:
+        from check_lookups import lookup_test
+        with tempfile.TemporaryDirectory(dir=ROOT / "target", prefix="lookups-") as tmp:
+            lookup_test(Path(tmp))
     if args.recycle_inputs:
         from check_recycle import recycle_test
         with tempfile.TemporaryDirectory(dir=ROOT / "target", prefix="recycle-test-") as tmp:

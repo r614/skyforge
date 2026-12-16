@@ -2017,6 +2017,69 @@ python @save @extra @ten --first-edit 9344
 python @space
 ```
 
+### Repeated lookups of foreign definitions
+
+During incremental decoding rustc can resolve the same external
+definition many times. The [probe](../patches/rustc/lookups.rs)
+keeps at most 2,048 successful results in the current crate store.
+The slot index is a hint. Require a match on both the supplied
+stable crate identity and the complete definition path hash. On
+a collision or missing definition use rustc. No entry survives
+the compiler invocation.
+
+When decoding an upstream source position, rustc can also request
+all the dependency's files again. Publish a per-crate completion bit
+only after the ordinary import loop finishes. Races may repeat the
+loop. Verification checks that every source slot is present, reruns
+the original loop, and compares every proposed definition hit with
+the unmodified lookup. These hooks are limited to incremental test
+compilers in a separate build.
+
+In the [verification run](results/windows/tuning/lookup-verify3.jsonl),
+six edited compilations made 1,727,804 external lookups. All 814,566
+candidate hits agreed with rustc. Of 2,382 source import calls, 1,980
+repeated completed work covering 374,760 of 385,710 logical file
+entries. These counts measure repeated table visits. They do not
+measure how many file contents were read or copied.
+
+Use the [rotation trial](#keeping-validated-names-on-full-saves)
+variables with the same six edits and two complete saves in each
+ten-way series. The [focused test](../tools/check_lookups.py)
+also swaps two dependencies with the same name, reorders definitions,
+changes crate aliases, removes and restores an upstream function and
+switches back to stock rustc.
+
+Ten worktrees, six edits per run, both orders. Wall and CPU totals
+exclude opening and unchanged commands. Memory is the median sampled
+wave peak in GiB. The comparison uses the same experimental binary.
+The baseline leaves `--lookups` unset.
+
+| Twelve edits | Wall median s | Wall total s | Job CPU s | Compiler CPU s | Private resident | Private commit |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| [Disabled](results/windows/tuning/lookup-base-a10.jsonl) and [repeat](results/windows/tuning/lookup-base-b10.jsonl) | 6.463 | 79.193 | 776.03 | 669.28 | 5.361 | 5.860 |
+| [Reuse](results/windows/tuning/lookup-reuse-a10.jsonl) and [repeat](results/windows/tuning/lookup-reuse-b10.jsonl) | 6.517 | 79.302 | 772.38 | 667.09 | 5.358 | 5.855 |
+
+17,460,529 of 40,674,441 lookups hit and 7,496,280 of 7,715,280 source
+entries were skipped. Total compiler CPU fell by 0.33%. Elapsed time
+was effectively unchanged. A separate [six-edit control counting requests](results/windows/tuning/lookup-control10.jsonl)
+without storing results took 39.35 seconds and 387.89 Job CPU seconds.
+This is close to half the twelve-edit baseline. It covers call counters
+only and cannot isolate the cost of tracking individual hits. The normal development
+build excludes these hooks.
+
+```powershell
+python tools/build_experiment.py --development --lookups
+python tools/check_lookups.py
+$paths = '--sysroot-view','read','--recycle-inputs','--disk-profile'
+python @save @extra @paths --count 3 --rounds 2 --first-edit 9351 --lookups verify
+$ten = '--count','10','--rounds','6'
+python @save @extra @paths @ten --first-edit 9354
+python @save @extra @paths @ten --first-edit 9361 --lookups reuse
+python @save @extra @paths @ten --first-edit 9368 --lookups reuse
+python @save @extra @paths @ten --first-edit 9375
+python @save @extra @paths @ten --first-edit 9382 --lookups control
+```
+
 ### Time spent parsing external modules
 
 The optional [module profiler](../patches/rustc/modules.rs) measures

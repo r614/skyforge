@@ -1,0 +1,127 @@
+diff --git a/rustc_metadata/src/lib.rs b/rustc_metadata/src/lib.rs
+--- a/rustc_metadata/src/lib.rs
++++ b/rustc_metadata/src/lib.rs
+@@ -17,6 +17,7 @@
+ mod eii;
+ mod foreign_modules;
+ mod host_dylib;
++mod lookups;
+ mod native_libs;
+ mod rmeta;
+ mod sysroot_view;
+diff --git a/rustc_metadata/src/creader.rs b/rustc_metadata/src/creader.rs
+--- a/rustc_metadata/src/creader.rs
++++ b/rustc_metadata/src/creader.rs
+@@ -62,6 +62,7 @@
+     /// Cached map from hash to CrateNum, to avoid scanning metas during crate resolution.
+     hash_to_cnum: UnordMap<Svh, CrateNum>,
+     sysroot_view: std::sync::OnceLock<Option<crate::sysroot_view::Policy>>,
++    lookups: std::sync::OnceLock<Option<crate::lookups::Policy>>,
+ 
+     /// Names that were used to load the crates via `extern crate` or paths.
+     resolved_externs: UnordMap<Symbol, CrateNum>,
+@@ -186,6 +187,10 @@
+ }
+ 
+ impl CStore {
++    pub(crate) fn lookup_policy(&self, sess: &Session) -> Option<&crate::lookups::Policy> {
++        self.lookups.get_or_init(|| crate::lookups::Policy::new(sess)).as_ref()
++    }
++
+     pub fn from_tcx(tcx: TyCtxt<'_>) -> FreezeReadGuard<'_, CStore> {
+         FreezeReadGuard::map(tcx.untracked().cstore.read(), |cstore| {
+             cstore.as_any().downcast_ref::<CStore>().expect("`tcx.cstore` is not a `CStore`")
+@@ -536,6 +541,7 @@
+             has_alloc_error_handler: false,
+             hash_to_cnum: UnordMap::default(),
+             sysroot_view: Default::default(),
++            lookups: Default::default(),
+             resolved_externs: UnordMap::default(),
+             unused_externs: Vec::new(),
+             used_extern_options: Default::default(),
+@@ -1312,6 +1318,8 @@
+     }
+ 
+     pub fn postprocess(&mut self, tcx: TyCtxt<'_>, krate: &ast::Crate) {
++        // Emit a zero-count sample even for a cold compilation without lookups.
++        let _ = self.lookup_policy(tcx.sess);
+         self.inject_compiler_builtins(tcx, krate);
+         self.inject_forced_externs(tcx);
+         self.inject_profiler_runtime(tcx);
+diff --git a/rustc_metadata/src/rmeta/decoder.rs b/rustc_metadata/src/rmeta/decoder.rs
+--- a/rustc_metadata/src/rmeta/decoder.rs
++++ b/rustc_metadata/src/rmeta/decoder.rs
+@@ -110,6 +110,7 @@
+     raw_proc_macros: Option<&'static [ProcMacroClient]>,
+     /// Source maps for code from the crate.
+     source_map_import_info: Lock<Vec<Option<ImportedSourceFile>>>,
++    source_map_imported: std::sync::atomic::AtomicBool,
+     /// For every definition in this crate, maps its `DefPathHash` to its `DefIndex`.
+     def_path_hash_map: DefPathHashMapRef<'static>,
+     /// Likewise for ExpnHash.
+@@ -1982,6 +1983,7 @@
+             incoherent_impls: Default::default(),
+             raw_proc_macros,
+             source_map_import_info: Lock::new(Vec::new()),
++            source_map_imported: Default::default(),
+             def_path_hash_map,
+             expn_hash_map: Default::default(),
+             alloc_decoding_state,
+diff --git a/rustc_metadata/src/rmeta/decoder/cstore_impl.rs b/rustc_metadata/src/rmeta/decoder/cstore_impl.rs
+--- a/rustc_metadata/src/rmeta/decoder/cstore_impl.rs
++++ b/rustc_metadata/src/rmeta/decoder/cstore_impl.rs
+@@ -772,15 +772,21 @@
+         // If this is a DefPathHash from an upstream crate, let the CrateStore map
+         // it to a DefId.
+         let cstore = CStore::from_tcx(tcx);
+-        let cnum = *tcx
+-            .untracked()
+-            .stable_crate_ids
+-            .read()
+-            .get(&stable_crate_id)
+-            .unwrap_or_else(|| bug!("uninterned StableCrateId: {stable_crate_id:?}"));
+-        assert_ne!(cnum, LOCAL_CRATE);
+-        let def_index = cstore.get_crate_data(cnum).def_path_hash_to_def_index(hash)?;
+-        Some(DefId { krate: cnum, index: def_index })
++        let stock = || {
++            let cnum = *tcx
++                .untracked()
++                .stable_crate_ids
++                .read()
++                .get(&stable_crate_id)
++                .unwrap_or_else(|| bug!("uninterned StableCrateId: {stable_crate_id:?}"));
++            assert_ne!(cnum, LOCAL_CRATE);
++            let def_index = cstore.get_crate_data(cnum).def_path_hash_to_def_index(hash)?;
++            Some(DefId { krate: cnum, index: def_index })
++        };
++        match cstore.lookup_policy(tcx.sess) {
++            Some(policy) => policy.lookup(hash, stable_crate_id, stock),
++            None => stock(),
++        }
+     };
+ 
+     providers.hooks.expn_hash_to_expn_id = |tcx, cnum, index_guess, hash| {
+@@ -790,8 +796,20 @@
+     providers.hooks.import_source_files = |tcx, cnum| {
+         let cstore = CStore::from_tcx(tcx);
+         let cdata = cstore.get_crate_data(cnum);
+-        for file_index in 0..cdata.root.source_map.size() {
+-            cdata.imported_source_file(tcx, file_index as u32);
+-        }
++        let slots = cdata.root.source_map.size();
++        let stock = || {
++            for file_index in 0..slots {
++                cdata.imported_source_file(tcx, file_index as u32);
++            }
++        };
++        if let Some(policy) = cstore.lookup_policy(tcx.sess) {
++            let populated = || {
++                let files = cdata.source_map_import_info.lock();
++                files.len() == slots && files.iter().all(Option::is_some)
++            };
++            policy.import(&cdata.source_map_imported, slots, populated, stock);
++        } else {
++            stock();
++        }
+     };
+ }

@@ -143,6 +143,25 @@ class Scaling(unittest.TestCase):
             with self.assertRaises(ValueError):
                 scaling.check_recycled_inputs(dict(row, **bad))
 
+    def test_foreign_lookups_are_verified_per_compiler(self):
+        fields = scaling.TABLE_FIELDS["lookups"]
+        sample = dict(zip(fields, (80, 35, 40, 40, 21, 630, 16, 480, 16), strict=True))
+        # Driver phase timings already use the lookup_calls prefix.
+        trace = ("skyforge: measurements lookup_calls=2 lookup_us=45\n"
+                 "skyforge: measurements " + " ".join(f"{k}={v}" for k, v in sample.items()))
+        self.assertEqual(scaling.measurement(trace, *fields), sample)
+        valid = dict(sample, defpath_verified=0, import_verified=0)
+        scaling.check_tables("lookups", [sample], 1, "verify")
+        scaling.check_tables("lookups", [valid], 1, "reuse")
+        scaling.check_tables("lookups", [dict.fromkeys(fields, 0)], 1, "control")
+        for change in (dict(defpath_verified=39), dict(import_verified=15), dict(defpath_calls=74),
+                       dict(defpath_fills=2049, defpath_calls=3000), dict(defpath_fills=0),
+                       dict(import_saved_slots=631), dict(import_calls=12)):
+            with self.assertRaises(ValueError):
+                scaling.check_tables("lookups", [dict(sample, **change)], 1, "verify")
+        with self.assertRaises(ValueError):
+            scaling.check_tables("lookups", [valid], 1, "control")
+
     def test_detached_object_validation(self):
         feature = "unify_objects"
         sample = dict(unify_checked=3, unify_objects=2, unify_bytes=4097)

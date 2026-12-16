@@ -691,6 +691,8 @@ def check_resolvers(samples, count):
 
 
 TABLE_FIELDS = {
+    "lookups": ("defpath_calls", "defpath_fills", "defpath_hits", "defpath_verified",
+                "import_calls", "import_slots", "import_hits", "import_saved_slots", "import_verified"),
     "unify_objects": ("unify_checked", "unify_objects", "unify_bytes"),
     "leaf_index": ("leaf_walks", "leaf_candidates", "leaf_verified", "leaf_skipped",
                    "leaf_replayed", "leaf_complete", "leaf_index_ns"),
@@ -707,7 +709,8 @@ TABLE_FIELDS = {
     "capacity": ("initial_nodes", "final_nodes", "partial_hint", "partial_entries", "owner_hint", "owner_entries",
                  "pattern_hint", "pattern_entries", "block_hint", "block_entries"),
 }
-TABLE_MODES = {"bridge": ("spans", "streams", "both", "verify"), "decoded": ("roots", "spans", "both", "verify"),
+TABLE_MODES = {"lookups": ("control", "reuse", "verify"),
+               "bridge": ("spans", "streams", "both", "verify"), "decoded": ("roots", "spans", "both", "verify"),
                "leaf_index": ("verify", "reuse"), "move_scan": ("verify", "reuse"),
                "capacity": ("measure", "partial", "all", "large"), "sysroot_view": GRAPH_READ_MODES,
                "module_profile": ("1",), "recycle_inputs": ("1",), "unify_objects": ("1",)}
@@ -721,14 +724,22 @@ def check_tables(feature, samples, count, mode):
         if (not isinstance(s, dict) or set(s) != set(fields)
                 or any(type(v) is not int or v < 0 for v in s.values())):
             flag = "--frontend"
-            if feature in ("sysroot_view", "recycle_inputs"):
+            if feature in ("sysroot_view", "recycle_inputs", "lookups"):
                 flag = "--" + feature.replace("_", "-")
             elif feature == "unify_objects":
                 flag = "--recycle-inputs"
             elif feature in ("leaf_index", "move_scan"):
                 flag = "--walks"
             raise ValueError(f"expected {feature} measurements, build with {flag}")
-        if feature == "leaf_index":
+        if feature == "lookups":
+            calls, fills, hits, checked, imports, slots, repeated, saved, verified = (s[k] for k in fields)
+            if (hits + fills > calls or fills > 2048 or hits and not fills
+                    or repeated > imports or saved > slots or not repeated and saved
+                    or not imports and slots or mode == "control" and (fills or hits or repeated)
+                    or checked != (hits if mode == "verify" else 0)
+                    or verified != (repeated if mode == "verify" else 0)):
+                raise ValueError("inconsistent foreign definition or source import measurements")
+        elif feature == "leaf_index":
             walks, candidates, verified, skipped, replayed, complete, _ = (s[k] for k in fields)
             if (complete > 1 or candidates > walks or skipped + replayed != candidates
                     or verified != (candidates if mode == "verify" else 0)
@@ -1787,6 +1798,8 @@ def main():
                          help="test avoiding empty macro expansion walks and token stream copies")
     measure.add_argument("--parser", choices=("cursor", "verify", *LAZY_MODES),
                          help="test avoiding redundant parser cursor snapshots")
+    measure.add_argument("--lookups", choices=TABLE_MODES["lookups"],
+                         help="probe repeated foreign definitions and source imports (build with --lookups)")
     measure.add_argument("--bridge", choices=TABLE_MODES["bridge"],
                          help="test compact proc macro span and token stream storage")
     measure.add_argument("--decoded", choices=TABLE_MODES["decoded"],

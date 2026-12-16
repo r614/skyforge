@@ -80,6 +80,11 @@ EXPANSION_INPUTS = {
     "rustc_ast/src/token.rs": "c23ea560d209c8be06e774ee62ba30abbe31a1178ca6a959421d5afa02a7cde1",
     "rustc_data_structures/src/flat_map_in_place.rs": "f2948a1997f252145352c59282b4052af75e9a7b2a4b20c98fcb052573c55a13",
 }
+LOOKUP_INPUTS = {
+    "rustc_metadata/src/rmeta/decoder.rs": "d708a9140ff098d567a58cf3baaf73261d7a943613204289f34854c55303f04d",
+    "rustc_metadata/src/rmeta/decoder/cstore_impl.rs": "5b4078359be201a9a5bfcb52310eff960641f2be2bdad1d52d0acc62554f07a7",
+    "rustc_middle/src/ty/context.rs": "7b484894e3e22aedd8a9152ec10eec544ff37be9a242c346cd37473c2edc2381",
+}
 SYSROOT_INPUTS = {
     "rustc_metadata/src/lib.rs": "9476ee543b1b4ecb1d18288d3f9eebb787cc88e74a242f236e7226f1f987d894",
     "rustc_metadata/src/creader.rs": "33f723fa975dac99901a431e37bbe4ec7ded453758a88374d1b8b358f0db1cde",
@@ -109,7 +114,7 @@ DEST = ROOT / "target/experiment/release"
 
 
 def patch(stage, env, *, owners=False, candidates=False, expansion=False, parser=False, frontend=False, lazy=False,
-          sysroot_view=False, recycle_inputs=False, walks=False):
+          sysroot_view=False, recycle_inputs=False, walks=False, lookups=False):
     shutil.copytree(ROOT / "driver/src", stage / "driver/src")
     (stage / "src").mkdir()
     shutil.copyfile(ROOT / "src/protocol.rs", stage / "src/protocol.rs")
@@ -149,6 +154,9 @@ def patch(stage, env, *, owners=False, candidates=False, expansion=False, parser
         patches.append("sysroot_view")
         for name in ("file_view.rs", "sysroot_view.rs"):
             shutil.copyfile(PATCHES / name, stage / "rustc_metadata/src" / name)
+    if lookups:
+        patches.append("lookups")
+        shutil.copyfile(PATCHES / "lookups.rs", stage / "rustc_metadata/src/lookups.rs")
     if candidates:
         patches.append("candidates")
     if owners:
@@ -220,7 +228,7 @@ def compiler_flags(generate, profile, native, units):
 
 def build(stage, *, bitcode=False, candidates=False, owners=False, expansion=False, parser=False,
           frontend=False, lazy=False, host_generate=None, host_profile=None, host_native=False, host_units=None,
-          query_view=False, sysroot_view=False, recycle_inputs=False, walks=False):
+          query_view=False, sysroot_view=False, recycle_inputs=False, walks=False, lookups=False):
     if recycle_inputs and not bitcode:
         raise ValueError("--recycle-inputs needs --bitcode")
     env = benchmark.environment(STABLE)
@@ -288,6 +296,12 @@ def build(stage, *, bitcode=False, candidates=False, owners=False, expansion=Fal
         for name, expected in OWNER_INPUTS.items():
             if hashlib.sha256((compiler / name).read_text("utf-8").encode()).hexdigest() != expected:
                 raise RuntimeError(f"unexpected HIR fingerprint implementation in {name}")
+    if lookups:
+        if not sysroot_view:
+            raise ValueError("--lookups needs --sysroot-view")
+        for name, expected in LOOKUP_INPUTS.items():
+            if hashlib.sha256((compiler / name).read_text("utf-8").encode()).hexdigest() != expected:
+                raise RuntimeError(f"unexpected external definition lookup implementation in {name}")
     if candidates or frontend or sysroot_view:
         for name, expected in RESOLUTION_INPUTS.items():
             source = compiler / "rustc_resolve/src" / name
@@ -315,7 +329,8 @@ def build(stage, *, bitcode=False, candidates=False, owners=False, expansion=Fal
         # The compiler crate points straight at library/proc_macro.
         shutil.copytree(compiler.parent / "library/proc_macro/src", stage / "rustc_proc_macro/src")
     patch(stage, env, owners=owners, candidates=candidates, expansion=expansion, parser=parser,
-          frontend=frontend, lazy=lazy, sysroot_view=sysroot_view, recycle_inputs=recycle_inputs, walks=walks)
+          frontend=frontend, lazy=lazy, sysroot_view=sysroot_view, recycle_inputs=recycle_inputs, walks=walks,
+          lookups=lookups)
     cfg = dict(env, CFG_RELEASE=STABLE, CFG_VERSION=version.splitlines()[0].removeprefix("rustc "),
                CFG_VER_DATE=fields["commit-date"], CFG_VER_HASH=REV, CFG_RELEASE_CHANNEL="stable",
                RUSTC_INSTALL_BINDIR="bin", CFG_DEFAULT_CODEGEN_BACKEND="llvm",
@@ -422,12 +437,15 @@ def parse_experiment(parser):
     """Build and test the same set of optional compiler hooks."""
     parser.add_argument("--development", action="store_true",
                         help="select --bitcode --query-view --sysroot-view --recycle-inputs")
+    parser.add_argument("--lookups", action="store_true", help="probe per-compiler foreign definition lookups")
     options = parser.parse_args()
     if options.development:
         options.bitcode = options.query_view = options.sysroot_view = options.recycle_inputs = True
     del options.development
     if options.recycle_inputs and not options.bitcode:
         parser.error("--recycle-inputs requires --bitcode")
+    if options.lookups and not options.sysroot_view:
+        parser.error("--lookups requires --sysroot-view or --development")
     return options
 
 
