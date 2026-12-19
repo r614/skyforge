@@ -1,6 +1,6 @@
 # Experimental rustc driver
 
-The [launcher](../tools/rustc.py) builds both executables in a separate target directory and verifies the driver version and sysroot. Use `--stable` for Rust 1.100.1. Omitting it selects nightly-2026-09-28. Both developer modes intentionally select an exact toolchain even in projects with a toolchain override. See the [stable setup commands](../README.md#optional-native-scheduling-on-rust-11001). Use Python 3.9+ and rustup.
+The [launcher](../tools/rustc.py) builds both executables in a separate target directory and verifies the driver version and sysroot. Use `--stable` for Rust 1.100.1. Omitting it selects nightly-2026-09-28. Both developer modes intentionally select an exact toolchain even in projects with a toolchain override. See the [stable setup commands](usage.md#optional-native-scheduling-on-rust-11001). Use Python 3.9+ and rustup.
 
 ## Execution
 
@@ -27,7 +27,7 @@ heap. See the [measurements](tuning.md).
 
 ## Cargo test sessions
 
-The [prepared launcher](../README.md#repeat-tests-in-a-session) checks the selected Cargo and rustc revisions once. A foreground session binds one test command to the starting directory, environment and toolchain. Enter repeats it. EOF, `q`, an error or the idle timeout closes it. Set `SKYFORGE_SESSION_IDLE` to 1 through 3,600 seconds (default 10). Stop before replacing a toolchain, editing environment variables or switching branches that replace the workspace. Tests must leave stdin available for the next request.
+The [prepared launcher](usage.md#repeat-tests-in-a-session) checks the selected Cargo and rustc revisions once. A foreground session binds one test command to the starting directory, environment and toolchain. Enter repeats it. EOF, `q`, an error or the idle timeout closes it. Set `SKYFORGE_SESSION_IDLE` to 1 through 3,600 seconds (default 10). Stop before replacing a toolchain, editing environment variables or switching branches that replace the workspace. Tests must leave stdin available for the next request.
 
 The [session patch](../patches/cargo/0002-session.patch) and [sccache integration](../patches/cargo/0003-session-sccache.patch) build on [Cargo 3acc79c](https://github.com/rust-lang/cargo/tree/3acc79c0c841844675bc53a605922dbfc441e750). Cargo loads the workspace, resolves dependencies, selects features and constructs its own compilation units. The launcher uses Cargo's resolved target directory with a private `skyforge-session[-split]/<workspace-hash>` suffix for both fingerprints and artifacts. The hash covers the absolute root manifest path, including for `--manifest-path` or a common target directory. This creates a separate first build. No project file changes are needed.
 
@@ -263,7 +263,7 @@ These hooks are excluded from the standard driver and bundle.
 ### Trying development links on Windows
 
 Use this in a trusted x64 MSVC project when you repeatedly build the
-same test target. First run the [session setup](../README.md#repeat-tests-in-a-session)
+same test target. First run the [session setup](usage.md#repeat-tests-in-a-session)
 from the Skyforge checkout. Then build the experiment there.
 
 ```powershell

@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 766 294" width="766" height="294" role="img" aria-labelledby="title desc">
+  <title id="title">Building Cargo in 10 parallel worktrees</title>
+  <desc id="desc">Median warm build times in seconds. For function edits, Skyforge took 6.74, Cargo 12.11 and Cargo with sccache 12.20. For module changes, Skyforge took 8.60, Cargo 39.31 and Cargo with sccache 39.28. Both charts use the same scale.</desc>
+  <style>
+    text { font: 17px "Segoe UI", Arial, sans-serif; fill: #475569; font-variant-numeric: tabular-nums }
+    .heading { font-weight: 600; fill: #172033 }
+    .sky { fill: #2563eb; font-weight: 600 }
+    .other { fill: #cbd5e1 }
+    .time { text-anchor: end }
+    @media (prefers-color-scheme: dark) {
+      text { fill: #cbd5e1 }
+      .heading { fill: #f1f5f9 }
+      .sky { fill: #60a5fa }
+      .other { fill: #52647b }
+    }
+  </style>
+  <g transform="translate(0 21)">
+    <text x="2" class="heading">Edit a function</text>
+    <text x="2" y="37" class="sky">Skyforge</text>
+    <rect x="160" y="23" width="87.62" height="16" class="sky"/>
+    <text x="762" y="37" class="sky time">6.74 s</text>
+    <text x="2" y="71">Cargo</text>
+    <rect x="160" y="57" width="157.43" height="16" class="other"/>
+    <text x="762" y="71" class="time">12.11 s</text>
+    <text x="2" y="105">Cargo + sccache</text>
+    <rect x="160" y="91" width="158.60" height="16" class="other"/>
+    <text x="762" y="105" class="time">12.20 s</text>
+  </g>
+  <g transform="translate(0 177)">
+    <text x="2" class="heading">Add or remove a module</text>
+    <text x="2" y="37" class="sky">Skyforge</text>
+    <rect x="160" y="23" width="111.80" height="16" class="sky"/>
+    <text x="762" y="37" class="sky time">8.60 s</text>
+    <text x="2" y="71">Cargo</text>
+    <rect x="160" y="57" width="511.03" height="16" class="other"/>
+    <text x="762" y="71" class="time">39.31 s</text>
+    <text x="2" y="105">Cargo + sccache</text>
+    <rect x="160" y="91" width="510.64" height="16" class="other"/>
+    <text x="762" y="105" class="time">39.28 s</text>
+  </g>
+</svg>
