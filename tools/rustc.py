@@ -35,6 +35,8 @@ def main(args):
         if stable and name == "skyforge-rustc":
             # rustc_private is confined to this one developer-built executable.
             build["RUSTC_BOOTSTRAP"] = "skyforge_rustc"
+        if name == "skyforge-rustc" and sys.platform == "linux":
+            build["LIBRARY_PATH"] = os.pathsep.join(filter(None, [str(sysroot / "lib"), env.get("LIBRARY_PATH")]))
         subprocess.run([cargo, "build", "--locked", "--release", "--target-dir", target],
                        env=build, cwd=folder, check=True)
         binaries.append(target / "release" / (name + SUFFIX))

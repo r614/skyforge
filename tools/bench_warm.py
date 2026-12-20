@@ -10,6 +10,18 @@ import scaling
 
 
 def bench(args):
+    copies = getattr(args, "copies", False)
+    cgroup = getattr(args, "linux_cgroup", False)
+    links = getattr(args, "link_jobs", None)
+    pattern = getattr(args, "edit_pattern", "single")
+    if pattern != "single" and (args.project != "cargo" or args.study != "local"):
+        raise ValueError("--edit-pattern requires the local Cargo study")
+    if links is not None and not 1 <= links <= 255:
+        raise ValueError("expected 1..255 link jobs")
+    if copies and args.worktrees_root:
+        raise ValueError("--copies and --worktrees-root are mutually exclusive")
+    if cgroup and (sys.platform != "linux" or not shutil.which("systemd-run")):
+        raise ValueError("--linux-cgroup requires Linux and systemd-run")
     widths = args.widths
     last = args.first_edit + len(widths) * (args.rounds + 1) - 1
     if (widths != sorted(set(widths)) or not 1 <= min(widths) <= max(widths) <= 32
@@ -87,7 +99,7 @@ def bench(args):
     link = ["--incremental-link"] if incremental else []
     if not args.prepared:
         paths = ["--worktrees-root", args.worktrees_root] if args.worktrees_root else []
-        step("prepare", args.project, "--count", str(max(widths)), *paths)
+        step("prepare", args.project, "--count", str(max(widths)), *paths, *(["--copies"] if copies else []))
         if not changes:
             step("prime", "--count", str(max(widths)), "--batch", str(args.batch), *modes, *link)
     else:
@@ -119,6 +131,9 @@ def bench(args):
         with path.open("xb") as out:
             step("run", "--count", str(width), "--rounds", str(args.rounds),
                  "--first-edit", str(first), *(["--cpu-profile"] if windows else []),
+                 *(["--linux-cgroup"] if cgroup else []),
+                 *(["--link-jobs", str(links)] if links is not None else []),
+                 *(["--edit-pattern", pattern] if pattern != "single" else []),
                  *(["--timeline"] if args.timeline else []),
                  *(["--disk-profile"] if args.disk_profile else []), *modes, *profile, *changes, *link, output=out)
         for row in scaling.summaries(path):
@@ -138,6 +153,11 @@ if __name__ == "__main__":
     parser.add_argument("project", choices=scaling.oss.PROJECTS)
     parser.add_argument("--root", type=Path, required=True, help="new scratch directory")
     parser.add_argument("--worktrees-root", type=Path, help="optional short parent for new worktrees")
+    parser.add_argument("--copies", action="store_true", help="prepare independent local Git clones")
+    parser.add_argument("--linux-cgroup", action="store_true", help="measure CPU and charged memory via systemd")
+    parser.add_argument("--link-jobs", type=int, help="override the session link limit for timed waves")
+    parser.add_argument("--edit-pattern", choices=scaling.rotating.PATTERNS, default="single",
+                        help="vary Cargo edits without changing compilers")
     parser.add_argument("--widths", nargs="+", type=int, default=[3, 5, 10])
     parser.add_argument("--batch", type=int, default=3, help="parallelism during priming only")
     parser.add_argument("--rounds", type=int, default=6)

@@ -65,6 +65,15 @@ python tools/rustc.py --stable session-setup
 
 In a trusted project already using that toolchain, use the executable path printed by setup. Fetch dependencies first if needed.
 
+On Linux, see the [build prerequisites](linux.md). Run the launcher from your project directory.
+
+```sh
+cargo fetch --locked
+/path/to/skyforge/target/stable/release/skyforge session test --frozen --release
+```
+
+On Windows, use PowerShell.
+
 ```powershell
 cargo fetch --locked
 & C:/path/to/skyforge/target/stable/release/skyforge.exe session test --frozen --release

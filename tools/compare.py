@@ -11,6 +11,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import uuid
 from time import perf_counter_ns
 
 import benchmark
@@ -178,7 +179,12 @@ def worker():
 
 @contextmanager
 def arm(env, cfg, worker_path=__file__):
-    child = subprocess.Popen([sys.executable, worker_path, "--worker"], env=env,
+    command = [sys.executable, worker_path, "--worker"]
+    if cfg.get("linux_cgroup"):
+        unit = f"skyforge-{uuid.uuid4().hex}.scope"
+        cfg = dict(cfg, unit=unit)
+        command = ["systemd-run", "--user", "--scope", "--quiet", "--unit", unit, *command]
+    child = subprocess.Popen(command, env=env,
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
     try:
         child.stdin.write(json.dumps(cfg) + "\n")

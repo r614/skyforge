@@ -20,6 +20,65 @@ import scaling
 BASE = Path(__file__).resolve().parents[1] / "docs/results/windows"
 
 
+class LinuxAccounting(unittest.TestCase):
+    def test_linux_study_commands(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            args = SimpleNamespace(study="local", project="cargo", root=Path(tmp), batch=2,
+                                   widths=[3], rounds=6, first_edit=100, prepared=False,
+                                   incremental_link=False, timeline=False, disk_profile=False,
+                                   worktrees_root=None, control="cargo", copies=True,
+                                   linux_cgroup=True, edit_pattern="module", link_jobs=5)
+            with (patch.object(bench_warm, "sys", SimpleNamespace(platform="linux", executable="python",
+                                                                   stderr=StringIO())),
+                  patch("bench_warm.shutil.which", return_value="/usr/bin/systemd-run"),
+                  patch("bench_warm.subprocess.run") as run, patch("scaling.summaries", return_value=()),
+                  patch.object(Path, "is_file", return_value=True)):
+                bench_warm.bench(args)
+            prepare, prime, timed, storage = [call.args[0][3:] for call in run.call_args_list]
+            self.assertIn("--copies", prepare)
+            self.assertIn("--linux-cgroup", timed)
+            self.assertNotIn("--cpu-profile", timed)
+            self.assertEqual(timed[timed.index("--link-jobs") + 1], "5")
+            self.assertEqual(timed[timed.index("--edit-pattern") + 1], "module")
+            for step in (prepare, prime, storage):
+                self.assertNotIn("--linux-cgroup", step)
+                self.assertNotIn("--link-jobs", step)
+
+    def test_wave_counters(self):
+        from linux_meter import LinuxMeter
+        with tempfile.TemporaryDirectory() as tmp:
+            meter = LinuxMeter.__new__(LinuxMeter)
+            meter.folder = Path(tmp)
+            cpu = meter.folder / "cpu.stat"
+            cpu.write_text("usage_usec 120\nuser_usec 90\nsystem_usec 30\n")
+            with (meter.folder / "memory.peak").open("w+") as peak:
+                meter.peak = peak
+                meter.start()
+                peak.seek(0)
+                peak.write("4096")
+                cpu.write_text("usage_usec 180\nuser_usec 140\nsystem_usec 40\n")
+                self.assertEqual(meter.finish(), dict(tree_cpu_us=60, user_cpu_us=50,
+                                                     kernel_cpu_us=10, cgroup_peak_bytes=4096))
+
+    def test_fixture_counts_use_recorded_host(self):
+        self.assertEqual(scaling.cargo_tests("Linux-6.18-x86_64"), 186)
+        self.assertEqual(scaling.cargo_tests("Windows-11"), 187)
+
+    def test_linux_data(self):
+        path = BASE.parent / "linux/cargo-default-3.jsonl"
+        rows = list(scaling.summaries(path))
+        self.assertEqual(len(rows), 9)
+        self.assertTrue(all(r["cpu_s"] > 0 and r["cgroup_peak_gib"] > 0 for r in rows))
+        header, first, *others = path.read_text(encoding="utf-8").splitlines()
+        sample = json.loads(first)
+        del sample["cgroup_peak_bytes"]
+        with tempfile.TemporaryDirectory() as tmp:
+            copy_path = Path(tmp) / path.name
+            copy_path.write_text("\n".join([header, json.dumps(sample), *others]), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Linux scope counters"):
+                list(scaling.summaries(copy_path))
+
+
 class Scaling(unittest.TestCase):
     def test_stock_measurements(self):
         import bench_seeds as seeds

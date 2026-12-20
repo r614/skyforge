@@ -30,6 +30,10 @@ NAMED_LAYOUTS = ("adapt", "focus", "caller", *FEEDBACK_LAYOUTS)
 GROUP_LAYOUTS = ("record", "keep", *NAMED_LAYOUTS)
 
 
+def cargo_tests(system):
+    return 186 if system.startswith("Linux") else 187
+
+
 def sha(path):
     # Some inputs are 100+ MiB dep graphs. Keep validation outside the wave
     # and stream from a bounded buffer, even for a single large file.
@@ -56,17 +60,20 @@ def environment(root, host_opt_level=None, codegen_units=None, lto_off=False):
 
 
 def prepare(args):
+    if args.copies and args.worktrees_root:
+        raise ValueError("--copies and --worktrees-root are mutually exclusive")
     root = args.root
     root.mkdir(parents=True, exist_ok=False)
     if args.worktrees_root:
         args.worktrees_root.mkdir(parents=True, exist_ok=True)
     env = environment(root)
     project = oss.PROJECTS[args.project]
-    trees, original, lock = oss.prepare(root, args.project, project, env, args.count,
-                                        worktree_root=args.worktrees_root)
+    trees, original, lock = oss.prepare(
+        root, args.project, project, env, args.count,
+        worktree_root=args.worktrees_root, copies=args.copies)
     manifest = dict(project=args.project, revision=project.revision, lock_sha256=lock,
                     original_sha256=hashlib.sha256(original.encode()).hexdigest(),
-                    trees=[str(tree) for tree in trees[1:]])
+                    copies=args.copies, trees=[str(tree) for tree in trees[1:]])
     (root / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     print(*trees[1:], sep="\n")
 
@@ -79,12 +86,17 @@ def load(root, env):
     if (info["revision"] != project.revision or len(set(trees)) != len(trees)
             or info["original_sha256"] != hashlib.sha256(original.encode()).hexdigest()):
         raise RuntimeError("benchmark fixture changed")
-    for tree in trees:
+    for index, tree in enumerate(trees):
+        expected = root / "base/.git"
+        if info.get("copies"):
+            expected = tree / ".git"
+            if tree != root / f"a{index}" or expected.resolve() != expected or not expected.is_dir():
+                raise RuntimeError("unexpected benchmark copy path")
         common = oss.command(tree, env, "git", "rev-parse", "--path-format=absolute", "--git-common-dir")
         changes = oss.command(tree, env, "git", "-c", "core.autocrlf=false", "diff",
                               "--no-ext-diff", "--no-textconv", "--name-only", "--no-renames",
                               "-z", "HEAD", "--")
-        if (Path(common.strip()).resolve() != (root / "base/.git").resolve()
+        if (Path(common.strip()).resolve() != expected.resolve()
                 or oss.command(tree, env, "git", "rev-parse", "HEAD").strip() != project.revision
                 or set(changes.split("\0")) - {"", "Cargo.lock", project.tests, project.source}
                 or sha(tree / "Cargo.lock") != info["lock_sha256"]
@@ -454,7 +466,11 @@ def worker(cfg):
             drives = ((tree / "target" / TARGETS[mode]).resolve().drive for tree in trees)
             disk_sample = scope.enter_context(disk_profile.counters(drives))
         # Create the Job before configure() can launch sccache.
-        meter = Meter(profiler, timeline=cfg.get("timeline", False), disk_sample=disk_sample)
+        if cfg.get("linux_cgroup"):
+            from linux_meter import LinuxMeter
+            meter = LinuxMeter(cfg["unit"], scope)
+        else:
+            meter = Meter(profiler, timeline=cfg.get("timeline", False), disk_sample=disk_sample)
         snapshot = configure(mode, Path(cfg["root"]), scope, env)
         if snapshot and meter.sample and not meter.sample()[0]:
             raise RuntimeError("sccache escaped its measurement job")
@@ -612,7 +628,8 @@ def worker(cfg):
                 if len(outcomes) != 1:
                     raise RuntimeError("different successful tests across worktrees")
                 usage["tests_passed"], usage["tests_sha256"] = outcomes.pop()
-                if request["full"] and cfg["project"] == "cargo" and usage["tests_passed"] != 187:
+                if (request["full"] and cfg["project"] == "cargo"
+                        and usage["tests_passed"] != cargo_tests(platform.system())):
                     raise RuntimeError(f"unexpected Cargo test count: {usage['tests_passed']}")
             usage["image_bytes"] = [p.stat().st_size for p in paths.values()]
             if mode == "session" and "SKYFORGE_MSVC_INCREMENTAL" in cfg["options"]:
@@ -1086,6 +1103,8 @@ def run(args):
         raise ValueError("invalid worktree, round, edit or mode selection")
     if args.edit_pattern != "single" and info["project"] != "cargo":
         raise ValueError("the rotating edits require the pinned Cargo fixture")
+    if args.linux_cgroup and (sys.platform != "linux" or not shutil.which("systemd-run")):
+        raise ValueError("--linux-cgroup requires Linux and systemd-run")
     if args.timeline and not args.cpu_profile:
         raise ValueError("--timeline requires --cpu-profile")
     if args.disk_profile and not args.timeline:
@@ -1163,9 +1182,9 @@ def run(args):
         raise ValueError("session options need session mode")
     data = dict(project=info["project"], revision=project.revision, lock_sha256=info["lock_sha256"],
                 modes=args.modes, agents=args.count, rounds=args.rounds, first_edit=args.first_edit,
-                edit_pattern=args.edit_pattern,
+                edit_pattern=args.edit_pattern, copies=info.get("copies", False),
                 session_options=options, diagnostics=args.diagnose, host_opt_level=args.host_opt_level,
-                timeline=args.timeline, disk_profile=args.disk_profile,
+                timeline=args.timeline, disk_profile=args.disk_profile, linux_cgroup=args.linux_cgroup,
                 codegen_units=args.codegen_units, lto_off=args.lto_off,
                 profile="incremental", command=command(project), cpu_profile=args.cpu_profile,
                 logical_cpus=os.cpu_count(), platform=platform.platform(), python=platform.python_version(),
@@ -1224,7 +1243,7 @@ def run(args):
         for mode in args.modes:
             cfg = dict(project=info["project"], root=str(args.root), mode=mode,
                        trees=list(map(str, trees)), cpu_profile=args.cpu_profile,
-                       diagnose=args.diagnose, timeline=args.timeline,
+                       diagnose=args.diagnose, timeline=args.timeline, linux_cgroup=args.linux_cgroup,
                        disk_profile=args.disk_profile, options=options)
             arms[mode] = scope.enter_context(compare.arm(env, cfg, __file__))
             sample(mode, "open", 0)
@@ -1258,6 +1277,7 @@ def wave_metrics(row):
         stats.update(disk_profile.peaks(row["timeline"]))
     for label, name, divisor in (
             ("wall_s", "wall_us", 1e6), ("cpu_s", "tree_cpu_us", 1e6),
+            ("cgroup_peak_gib", "cgroup_peak_bytes", 2**30),
             ("user_cpu_s", "user_cpu_us", 1e6), ("kernel_cpu_s", "kernel_cpu_us", 1e6),
             ("peak_private_gib", "sampled_peak_private_bytes", 2**30),
             ("peak_working_set_gib", "sampled_peak_ws_bytes", 2**30),
@@ -1417,6 +1437,10 @@ def summaries(path):
     tests, oracles = set(), set()
     for row in rows:
         key = row["mode"], row["trial"], row["scenario"]
+        if info.get("linux_cgroup") and (not row.get("cgroup_peak_bytes") or any(
+                type(row.get(k)) is not int or row[k] < 0 for k in
+                ("tree_cpu_us", "user_cpu_us", "kernel_cpu_us", "cgroup_peak_bytes"))):
+            raise ValueError(f"invalid Linux scope counters: {key}")
         edited = row["scenario"] != "unchanged"
         if (key not in expected or any(len(row[k]) != count for k in (
                 "durations_us", "start_offsets_us", "events_us", "image_bytes"))
@@ -1619,7 +1643,8 @@ def summaries(path):
         if limited:
             check_limits(row["phase_limits"], row["durations_us"], limit)
         if row["full"]:
-            if row["tests_passed"] < 2 or (info["project"] == "cargo" and row["tests_passed"] != 187):
+            if row["tests_passed"] < 2 or (info["project"] == "cargo"
+                    and row["tests_passed"] != cargo_tests(info.get("platform", ""))):
                 raise ValueError("missing final checks")
             tests.add((row["tests_passed"], row["tests_sha256"]))
         elif edited:
@@ -1754,6 +1779,7 @@ def main():
     setup.add_argument("project", choices=oss.PROJECTS)
     setup.add_argument("--root", type=Path, required=True)
     setup.add_argument("--worktrees-root", type=Path)
+    setup.add_argument("--copies", action="store_true", help="prepare independent local clones")
     setup.add_argument("--count", type=int, default=10, choices=range(1, 33))
     warm = commands.add_parser("prime")
     warm.add_argument("--root", type=Path, required=True)
@@ -1776,6 +1802,7 @@ def main():
     measure.add_argument("--edit-pattern", choices=rotating.PATTERNS,
                          default="single", help="choose the Cargo fixture's function and module changes")
     measure.add_argument("--cpu-profile", action="store_true")
+    measure.add_argument("--linux-cgroup", action="store_true", help="measure each mode in a systemd user scope")
     measure.add_argument("--fresh-units", action="store_true",
                          help="defer fresh diagnostic setup in validated sessions")
     measure.add_argument("--stream-driver", action="store_true",

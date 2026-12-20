@@ -16,7 +16,7 @@ Rust 1.100.1, incremental release builds, <code>cargo test --no-run</code>.
 
 ## Quick start
 
-Install with Rust 1.85 or later.
+Install on Linux, macOS or Windows with Rust 1.85 or later.
 
 ```sh
 cargo install --git https://github.com/r614/skyforge --locked cargo-skyforge
@@ -31,6 +31,10 @@ cargo skyforge test --release
 Skyforge coordinates compiler and linker jobs across builds on the same
 machine. The coordinator starts on demand and exits after ten idle seconds.
 Your project keeps its Cargo configuration, lockfile and test runner.
+
+For repeated builds, try [persistent sessions](docs/usage.md#repeat-tests-in-a-session).
+See the [Linux measurements and reproduction commands](docs/linux.md) for
+results using the standard Linux linker.
 
 ## Sharing incremental builds
 

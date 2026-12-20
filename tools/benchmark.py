@@ -50,6 +50,12 @@ def environment(toolchain):
     if bins[0].parent != bins[1].parent:
         raise RuntimeError("expected rustc and cargo in the same toolchain")
     env["PATH"] = os.pathsep.join([str(bins[0].parent), env["PATH"]])
+    if sys.platform == "linux":
+        # Cargo fingerprints $RUSTUP_HOME/toolchains/$RUSTUP_TOOLCHAIN/bin/rustc.
+        # A short channel here silently disables its warm probe cache.
+        env["RUSTUP_TOOLCHAIN"] = bins[0].parent.parent.name
+        env["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, [
+            str(bins[0].parent.parent / "lib"), env.get("LD_LIBRARY_PATH")]))
     # Verify the tools selected by name, as used in the actual workloads.
     for name, binary in zip(("rustc", "cargo"), bins):
         if output(env, name, "-vV") != output(env, binary, "-vV"):

@@ -70,6 +70,8 @@ jobs:
       - run: python tools/rustc.py --stable session-setup
       - if: runner.os == 'Linux'
         run: python tools/rustc.py --stable worker --rounds 1
+      - if: runner.os == 'Linux'
+        run: python tools/bench_warm.py itoa --root "${{ runner.temp }}/warm" --copies --control cargo --widths 2 --rounds 1
       - run: python tools/check_graph.py target/stable/release/skyforge-cargo${{ matrix.suffix }}
       - run: python tools/check_session.py target/stable/release/skyforge${{ matrix.suffix }}
       - run: python tools/check_fresh_units.py target/stable/release/skyforge${{ matrix.suffix }}

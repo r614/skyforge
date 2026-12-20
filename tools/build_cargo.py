@@ -82,6 +82,10 @@ def main():
     prepare(env, source, revision, patches)
     cargo = Path(subprocess.check_output(["rustup", "which", "--toolchain", pin, "cargo"],
                                          env=env, text=True).strip())
+    if sys.platform == "linux":
+        # Build scripts can call rustc directly, bypassing the rustup proxy.
+        env["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, [
+            str(cargo.parent.parent / "lib"), env.get("LD_LIBRARY_PATH")]))
     env.update(RUSTC=str(cargo.with_name("rustc" + SUFFIX)), RUSTC_WRAPPER="",
                RUSTC_WORKSPACE_WRAPPER="", PATH=str(cargo.parent) + os.pathsep + env["PATH"])
     target = source / "target"
