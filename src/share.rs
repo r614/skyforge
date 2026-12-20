@@ -708,8 +708,9 @@ fn staging(dest: &Path) -> io::Result<PathBuf> {
 // Native objects are installed by unlink-and-replace (rustc_fs_util).
 fn fork(base: &Path, dest: &Path) -> io::Result<()> {
     let stage = staging(dest)?;
-    let result = copy_snapshot(base, &stage, 0).and_then(|()| {
-        if !has_seed(&stage) {
+    let mut try_clone = true;
+    let result = copy_snapshot(base, &stage, 0, &mut try_clone).and_then(|found| {
+        if !found {
             return Err(io::Error::other("missing finalized session"));
         }
         fs::rename(&stage, dest)
@@ -720,7 +721,10 @@ fn fork(base: &Path, dest: &Path) -> io::Result<()> {
     result
 }
 
-fn copy_snapshot(from: &Path, to: &Path, depth: usize) -> io::Result<()> {
+// Validate the seed during the one traversal that materializes it. No
+// directory index to refresh and no second scan of the staged tree.
+fn copy_snapshot(from: &Path, to: &Path, depth: usize, clone: &mut bool) -> io::Result<bool> {
+    let mut found = false;
     for item in fs::read_dir(from)? {
         let item = item?;
         let name = item.file_name();
@@ -732,20 +736,57 @@ fn copy_snapshot(from: &Path, to: &Path, depth: usize) -> io::Result<()> {
                 continue;
             }
             fs::create_dir(&dst)?;
-            copy_snapshot(&src, &dst, depth + 1)?;
+            let child = copy_snapshot(&src, &dst, depth + 1, clone)?;
+            found |= child && (depth == 0 || name.to_string_lossy().starts_with("s-"));
         } else if kind.is_file() {
+            found |= depth == 2 && name == "dep-graph.bin";
             if depth == 2
                 && matches!(src.extension().and_then(OsStr::to_str), Some("o" | "obj"))
                 && fs::hard_link(&src, &dst).is_ok()
             {
                 continue;
             }
-            fs::copy(src, dst)?;
+            copy_private(&src, &dst, clone)?;
         } else {
             return Err(io::Error::other("unexpected incremental entry"));
         }
     }
-    Ok(())
+    Ok(found)
+}
+
+fn copy_private(src: &Path, dst: &Path, _clone: &mut bool) -> io::Result<()> {
+    // A reflink has an independent inode, so rustc can overwrite its
+    // pre-LTO bitcode without changing another checkout's session.
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    if *_clone {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::OpenOptionsExt;
+        let input = fs::File::open(src)?;
+        let mut output = fs::File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(dst)?;
+        #[allow(unsafe_code)]
+        fn clone_file(out: i32, source: i32) -> bool {
+            unsafe extern "C" {
+                fn ioctl(fd: i32, request: std::os::raw::c_ulong, ...) -> i32;
+            }
+            // SAFETY: FICLONE takes a source descriptor (not a pointer).
+            // Both files are live, and the destination was just created.
+            unsafe { ioctl(out, 0x4004_9409, source) == 0 }
+        }
+        if !clone_file(output.as_raw_fd(), input.as_raw_fd()) {
+            // Probe at most once per fork on filesystems without reflinks.
+            *_clone = false;
+            io::copy(&mut &input, &mut output)?;
+        }
+        return Ok(());
+    }
+    fs::copy(src, dst).map(|_| ())
 }
 
 #[cfg(test)]

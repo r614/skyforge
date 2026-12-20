@@ -1,5 +1,22 @@
 # Skyforge performance log
 
+## Adaptive scheduling under memory pressure
+
+Run `python tools/bench_pressure.py` on Windows after `cargo build --release --locked`.
+Four independent synthetic projects shared a 12-job ceiling on a 24-thread,
+32 GB machine while a Linux compiler build ran in WSL. Two runs per mode
+gave these medians. CPU time covers direct rustc children only.
+
+| Admission | Wall time | Compiler CPU |
+| --- | ---: | ---: |
+| Fixed | 4.31 s | 30.94 s |
+| Adaptive | 4.88 s | 25.69 s |
+
+With about 10% of physical memory available, the adaptive budget dropped
+to six jobs. Builds took 13% longer despite 17% lower measured compiler CPU.
+Background load varied and this small sample does not establish a memory
+saving. Adaptive scheduling remains opt-in with `SKYFORGE_ADAPTIVE=1`.
+
 ## Holding codegen groups and linker names steady, 2026-12-15
 
 Adding or removing a private helper module in each copy of Cargo

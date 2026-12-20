@@ -42,6 +42,8 @@ impl FileTime {
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
+    fn GetSystemTimes(idle: *mut FileTime, kernel: *mut FileTime, user: *mut FileTime) -> i32;
+    fn GlobalMemoryStatusEx(status: *mut MemoryStatus) -> i32;
     fn GetProcessTimes(
         process: RawHandle,
         created: *mut FileTime,
@@ -52,6 +54,41 @@ unsafe extern "system" {
     fn K32GetProcessMemoryInfo(process: RawHandle, counters: *mut MemoryCounters, size: u32)
         -> i32;
     fn GetProcessIoCounters(process: RawHandle, counters: *mut IoCounters) -> i32;
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct MemoryStatus {
+    length: u32,
+    load: u32,
+    total: u64,
+    available: u64,
+    remaining: [u64; 5],
+}
+
+pub fn system() -> Option<(u64, u64, u64, u64)> {
+    let mut idle = FileTime::default();
+    let mut kernel = FileTime::default();
+    let mut user = FileTime::default();
+    let mut memory = MemoryStatus {
+        length: size_of::<MemoryStatus>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: Both APIs write only to these live, correctly sized C records.
+    unsafe {
+        if GetSystemTimes(&mut idle, &mut kernel, &mut user) == 0
+            || GlobalMemoryStatusEx(&mut memory) == 0
+        {
+            return None;
+        }
+    }
+    // Kernel time includes idle time.
+    Some((
+        kernel.ticks().checked_add(user.ticks())?,
+        idle.ticks(),
+        memory.total,
+        memory.available,
+    ))
 }
 
 pub fn run(cmd: &mut Command) -> io::Result<(ExitStatus, String)> {

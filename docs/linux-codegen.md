@@ -66,17 +66,30 @@ compiler APIs. It leaves the installed sysroot unchanged.
 ```sh
 rustup toolchain install 1.100.1 --profile minimal --component rustc-dev
 python3 tools/rustc.py --stable session-setup
-python3 tools/build_experiment.py
 python3 tools/check_linux_codegen.py
 export SKYFORGE_BIN="$PWD/target/experiment/release/skyforge"
 ```
 
-In a trusted project using that toolchain, fetch dependencies and launch a
-[session](usage.md#repeat-tests-in-a-session). Press Enter after each edit.
+In a trusted project, run `"$SKYFORGE_BIN" test` for a single build.
+Cargo and rustup resolve the compiler as usual. The prepared wrapper
+recognizes the exact rustc installation used at setup and selects the
+partitioning driver for native incremental tests. Release profiles need
+incremental compilation enabled to benefit. The ordinary wrapper skips
+the driver for other toolchains, external wrappers, explicit targets,
+custom backends and unrecognized flags such as response files.
+Set `SKYFORGE_CGU_GROUPS=off` to disable automatic grouping.
+
+The installation stores a small local record of the compiler path, file
+length and modification time. This avoids repeatedly probing
+rustc during compilation. Rebuild after replacing the toolchain. The record
+is a routing hint for a trusted installation. It does not validate artifacts.
+
+For a [persistent session](usage.md#repeat-tests-in-a-session), select
+Rust 1.100.1 first. Press Enter after each edit.
 
 ```sh
 cargo fetch --locked
-SKYFORGE_CGU_GROUPS=caller SKYFORGE_LINK_JOBS=5 SKYFORGE_LLD_JOBS=4 \
+SKYFORGE_LINK_JOBS=5 SKYFORGE_LLD_JOBS=4 \
   "$SKYFORGE_BIN" session test --frozen --release --lib --no-run
 ```
 

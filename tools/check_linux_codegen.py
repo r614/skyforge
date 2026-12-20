@@ -1,16 +1,17 @@
 """Exercise the pinned Linux partitioner with real LLVM objects and test binaries."""
 from pathlib import Path
+import socket
 import subprocess
 import tempfile
 
 import benchmark
 from build_experiment import DEST
-from rustc import STABLE
+from rustc import ROOT, STABLE, SUFFIX
 from scaling import group_counters
 
 
 def check(root):
-    env = dict(benchmark.environment(STABLE), SKYFORGE_CGU_GROUPS="caller", SKYFORGE_LLD_JOBS="1",
+    env = dict(benchmark.environment(STABLE), SKYFORGE_LLD_JOBS="1",
                SKYFORGE_SESSION_TRACE="1")
     compiler = DEST / "skyforge-rustc"
     source = root / "fixture.rs"
@@ -52,6 +53,42 @@ def check(root):
         subprocess.run([exe], env=env, check=True)
 
 
+def check_selection(root):
+    # Let Cargo resolve both the project's default compiler and an override.
+    # The override forwards to the same compiler but must never be bypassed.
+    env = dict(benchmark.environment(STABLE), SKYFORGE_TRACE="1", SKYFORGE_IDLE_SECS="1")
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        env["SKYFORGE_PORT"] = str(sock.getsockname()[1])
+    (root / "Cargo.toml").write_text(
+        '[package]\nname="routing"\nversion="0.1.0"\nedition="2021"\n'
+        '[lib]\npath="fixture.rs"\n[profile.test]\ncodegen-units=8\n')
+    (root / ".cargo").mkdir()
+    config = root / ".cargo/config.toml"
+    shim = root / "override"
+    shim.write_text('#!/bin/sh\necho called >> shim.log\nexec rustc "$@"\n')
+    shim.chmod(0o700)
+    launcher = ROOT / "target/partition/release/skyforge.exe" if SUFFIX else DEST / "skyforge"
+    for mode in (("auto", "off") if SUFFIX else ("auto", "off", "override")):
+        settings = env.copy()
+        if mode == "off":
+            settings["SKYFORGE_CGU_GROUPS"] = "off"
+        if mode == "override":
+            config.write_text('[build]\nrustc="./override"\n')
+        result = subprocess.run([launcher, "test", "--offline", "--lib",
+                                 "--target-dir", f"out-{mode}"], cwd=root, env=settings,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        selected = "using prepared partition driver" in result.stdout
+        if result.returncode or selected != (mode == "auto") or "1 passed" not in result.stdout:
+            raise RuntimeError(f"unexpected selection in {mode}: {result.stdout}")
+        if mode == "override" and not (root / "shim.log").is_file():
+            raise RuntimeError("Cargo compiler override was skipped")
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as work:
-        check(Path(work))
+        if SUFFIX:
+            (Path(work) / "fixture.rs").write_text("#[test] fn smoke() {}")
+        else:
+            check(Path(work))
+        check_selection(Path(work))

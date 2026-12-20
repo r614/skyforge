@@ -3,6 +3,7 @@ mod args;
 mod benchmark;
 mod broker;
 mod config;
+mod pressure;
 mod protocol;
 #[cfg(windows)]
 mod resources;
@@ -30,6 +31,7 @@ Examples:
   cargo skyforge check --workspace
 
 Set SKYFORGE_JOBS to cap active compiler wrappers across builds.
+Set SKYFORGE_ADAPTIVE=1 to reduce concurrency under pressure on Windows or Linux.
 The coordinator starts on demand and stops after 10 seconds idle.
 For ordinary cargo commands set RUSTC_WRAPPER=cargo-skyforge.
 Share uses Git worktrees or SKYFORGE_COPIES, incremental release builds, and remapped source paths.
@@ -264,6 +266,12 @@ fn wrapper(compiler: &OsStr, original: &[OsString]) -> io::Result<ExitCode> {
     } else {
         Command::new(compiler)
     };
+    #[cfg(any(windows, target_os = "linux"))]
+    if compiling && inner.is_none() && expanded.is_none() {
+        if let Some(driver) = runtime::partition_driver(compiler, args) {
+            cmd = driver;
+        }
+    }
     if cfg!(windows)
         && sccache
         && !bypass

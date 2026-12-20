@@ -290,6 +290,11 @@ pub fn serve() -> io::Result<()> {
             }
         }
     });
+    let mut budget = crate::pressure::Budget::new(
+        jobs,
+        links,
+        env::var_os("SKYFORGE_ADAPTIVE").as_deref() == Some("1".as_ref()),
+    );
     let mut running: Vec<Job> = vec![];
     let mut queued: Vec<Pending> = vec![];
     let mut last = Instant::now();
@@ -298,26 +303,37 @@ pub fn serve() -> io::Result<()> {
         let timeout = if running.is_empty() {
             idle.saturating_sub(last.elapsed())
         } else {
-            idle
+            budget.timeout(idle)
         };
-        match rx.recv_timeout(timeout) {
+        let event = rx.recv_timeout(timeout);
+        if !running.is_empty() || matches!(&event, Ok(Event::New(_))) {
+            budget.refresh();
+        }
+        let status = matches!(&event, Ok(Event::Status(_)));
+        match event {
             Err(RecvTimeoutError::Disconnected) => return Ok(()),
             Err(RecvTimeoutError::Timeout) if running.is_empty() => return Ok(()),
-            Err(RecvTimeoutError::Timeout) => continue,
+            // A recovered budget can admit waiters without a lease release.
+            Err(RecvTimeoutError::Timeout) => {}
             Ok(Event::Status(mut s)) => {
-                let _=write!(s,"skyforge pid={} jobs={jobs} link_jobs={links} active={} queued={} peak={peak} grants={grants} waits={waits} idle_secs={}",process::id(),active(&running),queued.len(),idle.as_secs());
+                let _ = write!(
+                    s, "skyforge pid={} jobs={jobs} link_jobs={links} active={} queued={} peak={peak} grants={grants} waits={waits} idle_secs={}{}",
+                    process::id(), active(&running), queued.len(), idle.as_secs(), budget.status()
+                );
                 if running.is_empty() && last.elapsed() >= idle {
                     return Ok(());
                 }
-                continue;
+                if queued.is_empty() {
+                    continue;
+                }
             }
             Ok(Event::New(p)) => {
                 if queued.len() + running.len() >= MAX_CLIENTS {
                     let _ = p.socket.shutdown(std::net::Shutdown::Both);
                     continue;
                 }
-                if (!p.job.phase && active(&running) >= jobs)
-                    || (p.job.heavy && running.iter().filter(|a| a.heavy).count() >= links)
+                if (!p.job.phase && active(&running) >= budget.jobs)
+                    || (p.job.heavy && running.iter().filter(|a| a.heavy).count() >= budget.links)
                     || (p.job.key != 0 && running.iter().any(|j| j.key == p.job.key))
                 {
                     waits += 1;
@@ -340,8 +356,15 @@ pub fn serve() -> io::Result<()> {
                 queued.retain(|p| p.job.id != id);
             }
         }
-        last = Instant::now();
-        while let Some(i) = choose(&running, jobs, links, queued.iter().map(|p| p.job)) {
+        if !status {
+            last = Instant::now();
+        }
+        while let Some(i) = choose(
+            &running,
+            budget.jobs,
+            budget.links,
+            queued.iter().map(|p| p.job),
+        ) {
             let mut p = queued.remove(i);
             if p.socket.write_all(&[GRANT]).is_ok() {
                 running.push(p.job);

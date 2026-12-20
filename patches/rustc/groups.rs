@@ -472,7 +472,11 @@ pub(super) fn prepare<'tcx>(
     cap: usize,
 ) -> Option<Plan> {
     let tcx = cx.tcx;
-    let mode = env::var("SKYFORGE_CGU_GROUPS").ok()?;
+    let mode = match env::var("SKYFORGE_CGU_GROUPS") {
+        Ok(mode) => mode,
+        Err(env::VarError::NotPresent) if cfg!(skyforge_partition) => "caller".to_owned(),
+        _ => return None,
+    };
     if !cfg!(windows) && matches!(mode.as_str(), "pool" | "feedback") {
         return None;
     }

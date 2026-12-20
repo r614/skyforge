@@ -57,7 +57,18 @@ def main(args):
                 [compiler, "-vV"], env=env):
             from link_runtime import prepare
             prepare(driver, pin)
+            if args[0] == "session-setup":
+                subprocess.run([sys.executable, ROOT / "tools/build_experiment.py", "--partition"],
+                               stdout=sys.stderr, check=True)
+                print(ROOT / "target/partition/release/skyforge.exe")
+                return 0
         if args[0] == "session-setup":
+            if sys.platform == "linux" and b"host: x86_64-unknown-linux-gnu" in subprocess.check_output(
+                    [compiler, "-vV"], env=env):
+                subprocess.run([sys.executable, ROOT / "tools/build_experiment.py"],
+                               stdout=sys.stderr, check=True)
+                print(ROOT / "target/experiment/release/skyforge")
+                return 0
             print(wrapper.with_name("skyforge" + SUFFIX))
             return 0
         return subprocess.call([sys.executable, ROOT / "tools/session_bench.py", *args[1:]], env=env)

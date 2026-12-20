@@ -229,7 +229,7 @@ def compiler_flags(generate, profile, native, units):
     return flags
 
 
-def build(stage, *, bitcode=False, candidates=False, owners=False, expansion=False, parser=False,
+def build(stage, *, partition=False, bitcode=False, candidates=False, owners=False, expansion=False, parser=False,
           frontend=False, lazy=False, host_generate=None, host_profile=None, host_native=False, host_units=None,
           query_view=False, sysroot_view=False, recycle_inputs=False, walks=False, lookups=False):
     if recycle_inputs and not bitcode:
@@ -248,11 +248,14 @@ def build(stage, *, bitcode=False, candidates=False, owners=False, expansion=Fal
     runtime = BIN / ("sf_test_v2_" + REV[:16])
     library = BIN / "libcargo_skyforge.rlib"
     tools = [BIN / (name + SUFFIX) for name in ("skyforge", "skyforge-cargo", "cargo-skyforge")]
-    if LINUX and any((bitcode, candidates, owners, parser, frontend, lazy, query_view,
-                      sysroot_view, recycle_inputs, walks, lookups)):
-        raise ValueError("Linux supports the partitioning and expansion experiments only")
+    portable = LINUX or partition
+    if portable and not (BIN / ("skyforge-cargo" + SUFFIX)).is_file():
+        tools.remove(BIN / ("skyforge-cargo" + SUFFIX))
+    if portable and any((bitcode, candidates, owners, parser, frontend, lazy, query_view,
+                         sysroot_view, recycle_inputs, walks, lookups, partition and expansion)):
+        raise ValueError("unsupported compiler hooks for the portable driver")
     if not compiler.is_dir() or not all(p.exists() for p in [*tools, library]) or (
-            not LINUX and not (runtime / "manifest").exists()):
+            not portable and not (runtime / "manifest").exists()):
         raise RuntimeError("install rustc-dev and run python tools/rustc.py --stable session-setup")
     if query_view:
         # The pinned Windows mmap implementation retains its deny-write
@@ -278,9 +281,9 @@ def build(stage, *, bitcode=False, candidates=False, owners=False, expansion=Fal
             raise RuntimeError(f"unknown linker object ordering in {name}")
     if bitcode:
         check_target(stage, BIN / "skyforge-cargo.exe", env)
-    overlay = LINUX and not expansion
+    overlay = portable and not expansion
     crates = list(CRATES)
-    if LINUX:
+    if portable:
         crates = ["rustc_monomorphize"]
         if not overlay:
             crates.extend(["rustc_interface", "rustc_driver_impl"])
@@ -340,7 +343,7 @@ def build(stage, *, bitcode=False, candidates=False, owners=False, expansion=Fal
     if frontend:
         # The compiler crate points straight at library/proc_macro.
         shutil.copytree(compiler.parent / "library/proc_macro/src", stage / "rustc_proc_macro/src")
-    if LINUX:
+    if portable:
         shutil.copytree(ROOT / "driver/src", stage / "driver/src")
         (stage / "src").mkdir()
         shutil.copyfile(ROOT / "src/protocol.rs", stage / "src/protocol.rs")
@@ -352,6 +355,8 @@ def build(stage, *, bitcode=False, candidates=False, owners=False, expansion=Fal
             subprocess.run(["git", "apply", "--no-index", "-"], cwd=stage, env=env, check=True,
                            input=(PATCHES / f"{name}.patch").read_text("utf-8").encode())
         mono = stage / "rustc_monomorphize/src"
+        if not LINUX:
+            shutil.copyfile(PATCHES / "layout.rs", mono / "layout.rs")
         for name in ("groups.rs", "isolation.rs"):
             shutil.copyfile(PATCHES / name, mono / name)
     else:
@@ -431,6 +436,7 @@ def build(stage, *, bitcode=False, candidates=False, owners=False, expansion=Fal
         name = "sf_" + crate
         variants[crate] = stage / f"lib{name}.rlib"
         compile_crate(name, "-Zunstable-options", "-Zcrate-attr=feature(rustc_private)",
+                      *(["--cfg", "skyforge_partition"] if overlay else []),
                       "--edition=2024", "--crate-type=rlib", "--cfg", 'feature="llvm"',
                       "--cfg", 'feature="max_level_info"', local / "src/lib.rs",
                       "-o", variants[crate], *args)
@@ -452,12 +458,33 @@ def build(stage, *, bitcode=False, candidates=False, owners=False, expansion=Fal
     for args in (["-vV"], ["--print", "sysroot"]):
         if benchmark.output(env, exe, *args) != benchmark.output(env, rustc, *args):
             raise RuntimeError(f"unexpected compiler identity for {args}")
-    if LINUX:
-        DEST.mkdir(parents=True, exist_ok=True)
+    if portable:
+        dest = ROOT / "target/partition/release" if partition else DEST
+        dest.mkdir(parents=True, exist_ok=True)
+        marker = dest / "skyforge-partition-v1"
+        marker.unlink(missing_ok=True)
+        if not LINUX and runtime.is_dir():
+            tools.extend(p for p in runtime.rglob("*") if p.is_file())
         for path in tools:
-            shutil.copy2(path, DEST / path.name)
-        exe.replace(DEST / exe.name)
-        print(DEST / exe.name)
+            # Replace a name atomically. Never overwrite a live executable.
+            output = dest / path.relative_to(BIN)
+            output.parent.mkdir(parents=True, exist_ok=True)
+            if output.is_file() and output.samefile(path):
+                continue
+            staged = stage / path.relative_to(BIN)
+            staged.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                os.link(path, staged)
+            except OSError:
+                shutil.copy2(path, staged)
+            staged.replace(output)
+        exe.replace(dest / exe.name)
+        if overlay:
+            meta = rustc.stat()
+            tmp = stage / marker.name
+            tmp.write_bytes(f"{meta.st_size} {meta.st_mtime_ns}\n{rustc}".encode())
+            tmp.replace(marker)
+        print(dest / exe.name)
         return
     launcher = stage / "skyforge.exe"
     rotation = bitcode and query_view and sysroot_view and recycle_inputs
@@ -496,6 +523,7 @@ def parse_experiment(parser):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--partition", action="store_true", help="build the portable query override only")
     parser.add_argument("--bitcode", action="store_true",
                         help="enable the build-time hook for deferred ThinLTO bitcode links")
     parser.add_argument("--candidates", action="store_true",

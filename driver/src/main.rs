@@ -134,8 +134,7 @@ impl Callbacks for Driver {
         if config.opts.test && config.opts.incremental.is_some() {
             #[cfg(skyforge_partition)]
             if config.override_queries.is_none()
-                && (env::var_os("SKYFORGE_CGU_GROUPS").is_some()
-                    || env::var_os("SKYFORGE_CGU_ISOLATION").is_some())
+                && env::var_os("SKYFORGE_CGU_GROUPS").as_deref() != Some("off".as_ref())
             {
                 // Keep the installed compiler's other providers, including
                 // any selected by the active codegen backend.

@@ -42,6 +42,13 @@ rustup toolchain install 1.100.1 --profile minimal --component rustc-dev
 python tools/rustc.py --stable session-setup
 ```
 
+On x86-64 GNU/Linux and Windows MSVC this also prepares the [automatic partitioning driver](linux-codegen.md#try-it).
+Skyforge checks the compiler and arguments Cargo actually supplies. It leaves
+explicit backend choices alone. Set `SKYFORGE_TRACE=1` to see when the driver
+is selected or `SKYFORGE_CGU_GROUPS=off` to disable automatic grouping.
+Use the printed launcher with `test` for ordinary Cargo toolchain selection.
+The explicit `session test` command needs the matching Cargo and rustc versions.
+
 Use the executable path printed by setup in a trusted project that uses
 Rust 1.100.1. Replace the example path below with that path.
 
@@ -77,6 +84,11 @@ details on native scheduling, semantic checkpoints and function-level reuse.
 
 These settings apply to `share`. Unrelated projects already share scheduling
 capacity without sharing their incremental histories.
+
+Skyforge hard-links native objects where possible. Mutable incremental
+files need separate inodes. On x86-64 and Arm64 Linux the first fork tries
+a filesystem copy-on-write clone and falls back to private copies if the
+filesystem lacks support. A warm checkout keeps using its own history.
 
 **Git worktrees** are discovered automatically. Create them before the first shared build. Skyforge remembers the initial mapping for each checkout so adding a worktree does not invalidate existing warm histories. A new path absent from that mapping may need a new baseline. To reserve future paths, set `SKYFORGE_WORKTREES` to the same absolute path list in every shell before starting.
 
@@ -116,12 +128,33 @@ they use Skyforge, for example through `RUSTC_WRAPPER=cargo-skyforge`.
 | `SKYFORGE_LINK_JOBS` | 2 for the wrapper, [session defaults vary](driver.md#execution) | Concurrent jobs building executable or test binaries |
 | `SKYFORGE_IDLE_SECS` | 10 | Time before idle shutdown |
 | `SKYFORGE_PORT` | 39627 | Loopback scheduling group |
+| `SKYFORGE_ADAPTIVE` | Off | Set to `1` to reduce admission under pressure on Windows or Linux |
 
 Shared compiler state stays on disk after the coordinator exits. For frequent edits with longer pauses, set `SKYFORGE_IDLE_SECS=60` to keep the small scheduler available between commands.
 
 The first build sets the limits until shutdown. Check `status` before comparing runs. Lower the job limits if memory is tight. These limits cover whole compiler invocations. LLVM threads, test processes, build-script subprocesses and system RAM remain outside the scheduler's control. If the coordinator cannot be reached, the wrapper warns and compiles locally.
 
 The subcommand defaults Cargo's per-build job count to `SKYFORGE_JOBS`. An explicit `-j` or `CARGO_BUILD_JOBS` overrides that default. With a direct wrapper, Cargo retains its own job and target settings.
+
+### Adaptive scheduling
+
+Start the coordinator with `SKYFORGE_ADAPTIVE=1` to try host-wide feedback.
+The coordinator samples CPU and available physical memory every half second
+while jobs run. The job settings remain upper bounds. Existing compilers
+finish normally. Only admission of new work changes.
+
+* Two consecutive samples at 95% CPU or above reduce capacity by one slot,
+  down to half the configured limit.
+* Below 10% available memory, at most half the compiler slots and one link
+  slot are available. Below 5%, only one compiler can start at a time.
+* At 15% or more available memory and below 85% CPU, capacity recovers by
+  one slot per sample. Unavailable system counters restore the fixed limits.
+
+Check `cargo skyforge status` for `effective_jobs`, `effective_link_jobs`,
+`cpu_pct` and `available_mem_pct`. These are host readings, including other
+applications. They do not enforce a memory limit or account for container
+quotas. Fixed limits are the default. To compare on your machine, build
+with `cargo build --release --locked` and run `python tools/bench_pressure.py`.
 
 ### Existing sccache installations
 

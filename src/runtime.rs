@@ -244,6 +244,79 @@ fn prepend(
     Ok(())
 }
 
+// Cargo already resolved the compiler, target and flags for this unit.
+// Match only a local installation prepared against that exact rustc.
+#[cfg(any(windows, target_os = "linux"))]
+pub fn partition_driver(compiler: &OsStr, args: &[OsString]) -> Option<Command> {
+    if !args.iter().any(|a| a == "--test") {
+        return None;
+    }
+    let name = binary("rustc");
+    let resolved;
+    let compiler = if compiler == "rustc" || compiler == OsStr::new(&name) {
+        // Direct Cargo invocations can use a bare name. Only accept the
+        // first PATH entry, never skip an earlier compiler or proxy.
+        resolved = env::split_paths(&env::var_os("PATH")?).next()?.join(&name);
+        resolved.as_path()
+    } else {
+        Path::new(compiler)
+    };
+    if !compiler.is_absolute()
+        || compiler.file_name()? != OsStr::new(&name)
+        || !args
+            .iter()
+            .any(|a| a.to_string_lossy().starts_with("-Cincremental="))
+            && !args
+                .windows(2)
+                .any(|a| a[0] == "-C" && a[1].to_string_lossy().starts_with("incremental="))
+        || args.iter().any(|a| {
+            let s = a.to_string_lossy();
+            s.starts_with('@')
+                || s.starts_with("-Z")
+                || s.starts_with("--sysroot")
+                || s.starts_with("--target")
+                || s.contains("codegen-backend")
+        })
+        || variable("SKYFORGE_SYSTEM").as_deref() == Some(OsStr::new("1"))
+        || variable("SKYFORGE_CGU_GROUPS").as_deref() == Some(OsStr::new("off"))
+    {
+        return None;
+    }
+    let exe = env::current_exe().ok()?;
+    let marker = exe.with_file_name("skyforge-partition-v1");
+    let record = fs::read_to_string(marker).ok()?;
+    let meta = compiler.metadata().ok()?;
+    let expected = format!(
+        "{} {}\n{}",
+        meta.len(),
+        meta.modified()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_nanos(),
+        compiler.to_str()?
+    );
+    let driver = exe.with_file_name(binary("skyforge-rustc"));
+    if record != expected || !driver.is_file() {
+        return None;
+    }
+    let mut cmd = Command::new(driver);
+    if cfg!(windows) {
+        prepend(&mut cmd, "PATH", [compiler.parent()?.to_owned()]).ok()?;
+    } else {
+        prepend(
+            &mut cmd,
+            "LD_LIBRARY_PATH",
+            [compiler.parent()?.parent()?.join("lib")],
+        )
+        .ok()?;
+    }
+    if variable("SKYFORGE_TRACE").is_some() {
+        eprintln!("skyforge: using prepared partition driver");
+    }
+    Some(cmd)
+}
+
 pub fn phased(compiler: &OsStr) -> bool {
     let path = Path::new(compiler);
     path.file_stem() == Some(OsStr::new("skyforge-rustc"))
