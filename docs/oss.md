@@ -1,14 +1,19 @@
 # Reproducing the benchmarks
 
+For synchronized warm builds with test execution outside the timer,
+see the [codegen comparison](linux-codegen.md#reproduce-the-comparison)
+and the [Cargo, sccache and session comparison](linux.md#reproduce).
+Both runners support Git worktrees and independent clones.
+
 ## Cargo, sccache and Skyforge
 
 Use Python 3.10+, Git, rustup, a host linker and sccache 0.18.0 on PATH.
 The [workloads](#workloads) execute upstream build scripts and tests with
-your permissions. These commands use PowerShell 7 and the prepared 1.100.1
+your permissions. These commands use the prepared Rust 1.100.1
 toolchain. Run from the Skyforge checkout on an otherwise idle machine.
 The Cargo workload builds **upstream Cargo itself** as the code under test.
 
-```powershell
+```sh
 rustup toolchain install 1.100.1 --profile minimal --component rustc-dev
 python tools/rustc.py --stable session-setup
 python tools/compare.py cargo --profile release --agents 3 --cold 1 --rounds 2 --repeats 3 > cargo-release.jsonl
@@ -19,10 +24,7 @@ python tools/latency.py --table cargo-release.jsonl cargo-incremental.jsonl
 Use `ripgrep` in place of `cargo` to run the same comparison on the rg binary.
 For a quick check use `python tools/compare.py itoa --agents 1 --rounds 1`.
 Budget space for `(cold + agents) × modes` release targets at a time, plus
-registry sources, object caches and shared incremental storage. On Windows,
-comparisons including `session-cache` put all disposable checkouts directly
-under your home directory. The shorter paths help sccache stay within the
-Windows command length limit when compiling Cargo's gix dependency. Use
+registry sources, object caches and shared incremental storage. Use
 `--scratch-dir PATH` to choose a shorter writable parent on the same volume.
 The runner removes the temporary directories on exit.
 
@@ -44,23 +46,6 @@ Keep each invocation in a separate file. The summary checks for missing
 trials. The table reports medians for time and memory, and totals for cache
 hits and misses. Omit `--table` for JSON Lines with speedups against Cargo
 within the same file, per-command percentiles and more detail.
-
-For a separate diagnostic on Windows, install `psutil==7.1.3` into a
-Python virtual environment and add `--cpu-profile`. The raw
-`observed_cpu_us` map groups sampled CPU counters by executable and
-Rust crate. Very short children can escape the sampler. It also misses
-the interval between the last sample and exit. Use Job Object totals
-for comparisons. Profiling adds overhead and is off by default.
-
-To test native caching separately, run the same comparison in an x64
-Visual Studio Developer Shell with `--msvc-cc`. This sets
-`CC_x86_64_pc_windows_msvc` and `CXX_x86_64_pc_windows_msvc` to that
-shell's absolute `cl.exe` path in **every** mode. It rejects existing
-compiler overrides. The pinned [cc crate](https://docs.rs/cc/1.4.3/src/cc/lib.rs.html#3208-3319)
-can pass an explicit compiler through the configured sccache wrapper.
-Separate `rust_cache_hits` and `nonrust_cache_hits` counters distinguish
-Rust reuse from other compiler requests. Ordinary comparisons leave
-compiler detection alone.
 
 Use `--session-jobs N` for a scheduling experiment. This sets
 `CARGO_BUILD_JOBS` inside the session modes only. It also controls
@@ -104,23 +89,19 @@ candidate, publication and wait counts. Each repeat uses a fresh Cargo home.
 
 ## Stable Cargo test sessions
 
-These commands use Python 3.10+, Git, rustup and the MSVC toolchain on Windows x64. Run from Skyforge in PowerShell 7. The suite downloads the pinned [public workloads](#workloads) and executes their code with your permissions. Reserve space for one release build per copy per mode. The projects run one at a time. The runner builds and verifies the tooling before timing.
+Use Python 3.11+, Git, rustup and a native linker. Run from the Skyforge checkout.
+The suite downloads the pinned [public workloads](#workloads) and executes
+their code with your permissions. Reserve space for one release build per
+copy per mode.
 
-```powershell
+```sh
 rustup toolchain install 1.100.1 --profile minimal --component rustc-dev
-python tools/rustc.py --stable session-bench itoa regex ripgrep --agents 3 --rounds 5 --modes cargo graph worker split scheduled link > sessions.jsonl
+python tools/rustc.py --stable session-bench itoa regex ripgrep --agents 3 --rounds 5 --modes cargo graph worker > sessions.jsonl
 python tools/latency.py sessions.jsonl
 ```
 
-To reproduce the final paired comparison use `--rounds 6 --modes cargo split scheduled` instead. The runner also verifies that the stock target's compiler probe cache exists and stays unchanged.
-
-Use `--links N` to vary the global link budget and `--cargo-jobs N` to set Cargo's per-copy job count in the scheduled arm. These switches leave the unrestricted Cargo control unchanged. For example, this runs one targeted comparison.
-
-```powershell
-python tools/rustc.py --stable session-bench ripgrep --agents 3 --rounds 6 --links 3 --cargo-jobs 4 --modes cargo scheduled
-```
-
-For a short check use `python tools/rustc.py --stable session-bench itoa --agents 1 --rounds 2 --modes cargo scheduled`. On other platforms use `--modes cargo graph worker`. The memory sampler and split runtime are Windows experiments.
+For a quick check, select only `itoa` and use `--agents 1 --rounds 2`.
+The table also describes platform-specific modes used in earlier measurements.
 
 | Mode | Repeated command |
 | --- | --- |
@@ -138,16 +119,16 @@ Each mode starts from independent disposable copies with separate targets. All u
 * Compare median wave wall time separately for `edit` and `unchanged`. The summary computes nearest-rank p50, p95 and p99 across individual commands and checks trial completeness. With 15 observations the two tail percentiles both report the maximum. The optional stage subtractions are hypothetical limits.
 * On Windows one Job Object covers each mode's Python worker and descendants from open to shutdown. CPU and I/O transfer deltas include live and exited descendants. A detached coordinator can be outside the job. I/O includes cached and non-disk transfers. The job commit high-water mark is cumulative. For per-wave memory, the harness samples summed private commit and working sets of live children about every 8 ms, excluding the Python worker. Short peaks can be missed. Working sets count shared mappings in every process. Retained values are sampled immediately after the wave, before idle shutdown. Other platforms omit live resource figures.
 
-Run `python tools/check_graph.py target/stable/release/skyforge-cargo.exe` and `python tools/check_session.py target/stable/release/skyforge.exe` after setup to exercise the invalidation and isolation rules without fetching the OSS suite.
+After setup, pass the prepared Cargo executable to `tools/check_graph.py`
+and the session launcher to `tools/check_session.py` to check invalidation
+and isolation without fetching the OSS suite.
 
 ## Unrestricted warm Cargo vs the pinned driver
 
-After the [nightly setup](driver.md#nightly-setup), run the following from the Skyforge repository. The LLD modes require Windows MSVC.
+After the [nightly setup](driver.md#nightly-setup), run the following from the Skyforge repository.
 
 ```sh
 python tools/rustc.py oss itoa regex ripgrep --agents 3 --rounds 3 --modes fresh cargo driver
-python tools/rustc.py oss itoa regex ripgrep --agents 3 --rounds 3 --modes cargo driver capped lld lld1 two
-python tools/rustc.py oss itoa regex ripgrep --agents 3 --rounds 4 --modes cargo lld-1 lld-4
 python tools/rustc.py oss itoa regex ripgrep --agents 3 --rounds 4 --modes no-run list fresh fresh-threads-1 fresh-threads-4 fresh-threads-8
 python tools/rustc.py oss itoa regex ripgrep --agents 3 --rounds 4 --modes cargo driver threads-4
 python tools/rustc.py oss itoa regex ripgrep --agents 3 --rounds 4 --modes cargo jobs-1 jobs-4 jobs-8
@@ -173,8 +154,6 @@ For modes that share a target, the runner primes Cargo's compiler probes with an
 | trace | Driver with query diagnostics, for inspection only |
 
 Windows runs each wave inside its own Job Object. `tree_cpu_us` covers the benchmark worker and descendants, including Cargo, rustc, linkers and tests. `peak_job_commit_bytes` measures simultaneous committed memory charged to the job, distinct from resident memory. On Unix the runner reports waited child CPU time using getrusage and omits memory. Compare results on the same platform. The driver is opt-in. Changing linkers can change outputs.
-
-For one unchanged checkout per project on Windows with PowerShell 7, run `python tools/rustc.py setup` then `python tools/rustc.py oss itoa regex ripgrep --agents 1 --rounds 4 --launchers`. This measures the entire command from a running shell, including the Python launcher's build and verification steps. These samples report wall time only. Compare `scheduled` (Cargo subcommand lookup) with `direct` (the prepared PowerShell `-ScheduledArgs` path). Both use scheduling. The `prepared` and `python` arms use the driver directly.
 
 ## Stable wrapper suite
 

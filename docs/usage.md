@@ -4,7 +4,7 @@
 
 ## Use your existing Rust toolchain
 
-Install both commands from this checkout with Rust 1.85 or newer. We tested Rust 1.100.1 on Windows x64.
+Install both commands from this checkout with Rust 1.85 or newer.
 
 ```sh
 cargo install --path . --locked
@@ -27,31 +27,6 @@ Use the same command in each checkout. Scheduling works in any Cargo project. Th
 
 If dependencies include generated Rust files under checkout-specific paths, you can also opt into `cargo skyforge share --remap-dependencies test --release --no-run`. This applies the same prefix list to otherwise unmapped compiler invocations, including build scripts and procedural macros. It can change the paths those programs observe. The first run uses a separate target directory and rebuilds dependencies. Existing Cargo flags and custom path maps are preserved.
 
-### Reduce copies in new checkouts on Windows
-
-For a trusted local NTFS store and x64 MSVC rustc 1.100.1, try these
-experimental settings in the shells running your builds.
-
-```powershell
-$env:SKYFORGE_BORROW_METADATA = "thin"
-$env:SKYFORGE_QUEUE_SEEDS = "1"
-cargo skyforge share test --release --no-run
-```
-
-Eligible test builds link unchanged inputs from the baseline. Only
-setup using the same donor queues. Each checkout keeps its own history
-for later edits. This needs no compiler patch or project configuration.
-The settings last for the current shell. Closing it restores the regular
-sharing behavior in a new shell.
-
-In a [three-checkout trial](tuning.md#queuing-setup-for-a-shared-donor)
-with warm dependencies, six jobs per checkout and dependency remapping,
-this cut first-build writes by about 450 MiB across the three builds.
-Median wall time fell from 11.43 to 10.27 seconds. The next private
-edit took about six seconds with either setup. [Borrowing without
-queuing](tuning.md#keeping-unchanged-bitcode-without-copying-it)
-can increase peak memory.
-
 ## Repeat tests in a session
 
 For quick edit and test cycles, the experimental Rust 1.100.1 build can keep Cargo's validated workspace and compilation units around. It also keeps up to two eligible rustc processes ready per session. Cargo still checks freshness and runs each selected test executable in a new process.
@@ -63,50 +38,42 @@ rustup toolchain install 1.100.1 --profile minimal --component rustc-dev
 python tools/rustc.py --stable session-setup
 ```
 
-In a trusted project already using that toolchain, use the executable path printed by setup. Fetch dependencies first if needed.
-
-On Linux, see the [build prerequisites](linux.md). Run the launcher from your project directory.
+Use the executable path printed by setup in a trusted project that uses
+Rust 1.100.1. Replace the example path below with that path.
 
 ```sh
 cargo fetch --locked
 /path/to/skyforge/target/stable/release/skyforge session test --frozen --release
 ```
 
-On Windows, use PowerShell.
-
-```powershell
-cargo fetch --locked
-& C:/path/to/skyforge/target/stable/release/skyforge.exe session test --frozen --release
-```
-
 Press **Enter** after each edit. Type **q** to stop. EOF, a failed run or ten idle seconds also end the session. Set `SKYFORGE_SESSION_IDLE` to change the timeout. Restart after changing the command, toolchain or environment. The first run uses a private target directory, so it may build from scratch. Use `--frozen` or `--offline --locked` to allow graph reuse. Unsupported configurations go through fresh Cargo resolution.
 
 Locked, offline sessions can also [reuse registry libraries](driver.md#reusing-registry-libraries) between checkouts. Skyforge uses your configured sccache or keeps eligible release libraries in your Cargo home. It checks source and dependency contents and gives each checkout private outputs. Local builds, build scripts and tests still run under Cargo's control.
 
-**Sessions are for development.** They enable incremental compilation by default. Eligible Windows x64 MSVC harnesses can load a prelinked test runtime. Set `SKYFORGE_TEST_RUNTIME=0` for ordinary linkage or `SKYFORGE_RUSTC_WORKERS=0` to release compiler memory between edits. Use ordinary `cargo test --release` for final validation. See [how sessions work](driver.md#cargo-test-sessions).
+**Sessions are for development.** They enable incremental compilation by default.
+Set `SKYFORGE_RUSTC_WORKERS=0` to release compiler memory between edits.
+Use ordinary `cargo test --release` for final validation.
 
-In [three-copy Windows tests](benchmarks.md#final-paired-comparison), the default session used 10–36% less CPU on warm edits. The wave finished 33% sooner for itoa and 9% sooner for regex. Ripgrep took 11% longer. Sessions retain memory between requests. Use `SKYFORGE_NATIVE_SCHEDULE=0` to try unrestricted compilation in a session.
-
-For ripgrep, [three link slots and four Cargo jobs per copy](benchmarks.md#ripgrep-link-budget) finished warm edits 16% sooner than Cargo and used 1% more peak private memory. Limiting jobs slowed the first build. Starting with Cargo's default job count and reopening the session with `-j 4` ran all 115 tests without recompiling.
+See [how sessions work](driver.md#cargo-test-sessions), the
+[session benchmarks](linux.md), and the [experimental codegen setup](linux-codegen.md#try-it).
 
 ## Optional native scheduling on Rust 1.100.1
 
-To use the experimental driver with regular Cargo, install the same Rust components and run `python tools/rustc.py --stable setup`. On Windows run `& ./tools/skyforge.ps1 -StableNative { cargo test --release }`. On Unix run `sh tools/skyforge.sh --stable-native cargo test --release`. These launchers explicitly select Rust 1.100.1. Run setup again after rebuilding the driver or replacing the toolchain.
+To schedule compilation and linking separately with regular Cargo, run
+this command from the Skyforge checkout with the components above installed.
 
-This takes scheduling slots inside rustc. In a [three-copy itoa test](benchmarks.md#stable-rust-on-windows-x64), this mode reduced peak job commit by 29% and increased wall time by 15% versus unrestricted Cargo.
+```sh
+python tools/rustc.py --stable native test --release
+```
 
-See the [driver notes](driver.md) for semantic checkpoints, function-level reuse and the [nightly experiments](driver.md#nightly-setup). The separate [Windows standalone preview](standalone.md) bundles a pinned nightly compiler.
+The launcher selects Rust 1.100.1. See the [driver notes](driver.md) for
+details on native scheduling, semantic checkpoints and function-level reuse.
 
 ## Choose which checkouts can share
 
 **Git worktrees** are discovered automatically. Create them before the first shared build. Skyforge remembers the initial mapping for each checkout so adding a worktree does not invalidate existing warm histories. A new path absent from that mapping may need a new baseline. To reserve future paths, set `SKYFORGE_WORKTREES` to the same absolute path list in every shell before starting.
 
-**Separate clones and plain directories** can share without Git. Set one environment variable in the parent shell. The sorted paths form the project key, so no registration or project file is needed. You can include future directories.
-
-```powershell
-$env:SKYFORGE_COPIES = 'D:\work\app;D:\work\copy-a;D:\work\copy-b'
-cargo skyforge share test --release
-```
+**Separate clones and plain directories** can share without Git. Set `SKYFORGE_COPIES` in the parent shell using your platform’s PATH separator. The sorted paths form the project key, so no registration or project file is needed. You can include future directories.
 
 ```sh
 export SKYFORGE_COPIES="$HOME/work/app:$HOME/work/copy-a:$HOME/work/copy-b"
@@ -120,7 +87,7 @@ Run inside a listed root. Use absolute, non-overlapping UTF-8 paths without equa
 | Variable | Default | What it controls |
 | --- | --- | --- |
 | `SKYFORGE_JOBS` | Half the logical CPUs, rounded up | Total active compiler wrappers |
-| `SKYFORGE_LINK_JOBS` | 2, or 2–5 for a [prepared Windows session](driver.md#execution), capped at the total | Concurrent jobs building executable or test binaries |
+| `SKYFORGE_LINK_JOBS` | 2 for the wrapper, [session defaults vary](driver.md#execution) | Concurrent jobs building executable or test binaries |
 | `SKYFORGE_IDLE_SECS` | 10 | Time before idle shutdown |
 | `SKYFORGE_PORT` | 39627 | Loopback scheduling group |
 

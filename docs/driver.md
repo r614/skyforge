@@ -2,6 +2,11 @@
 
 The [launcher](../tools/rustc.py) builds both executables in a separate target directory and verifies the driver version and sysroot. Use `--stable` for Rust 1.100.1. Omitting it selects nightly-2026-09-28. Both developer modes intentionally select an exact toolchain even in projects with a toolchain override. See the [stable setup commands](usage.md#optional-native-scheduling-on-rust-11001). Use Python 3.9+ and rustup.
 
+For the [Linux codegen experiment](linux-codegen.md), the driver overrides
+one rustc query to keep codegen units stable across module changes.
+The [session setup](usage.md#repeat-tests-in-a-session) works independently
+of this optimization.
+
 ## Execution
 
 In wrapped mode Cargo uses the driver as `RUSTC` and the ordinary Skyforge wrapper for scheduling. The wrapper still owns baseline publication, cleanup and the compiler lease. It adds a private argument for direct test and executable invocations. The driver consumes it before calling rustc. Jobs routed through an external wrapper retain whole-job admission.
