@@ -3,7 +3,7 @@
 For Linux results, setup and cgroup measurements, see the
 [Linux benchmark report](linux.md).
 
-How long does it take for the **last linked test executable** to be ready after a source edit in every worktree? This benchmark runs the same command concurrently in 3, 5 and 10 detached Git worktrees of [Cargo at 3acc79c](https://github.com/rust-lang/cargo/tree/3acc79c0c841844675bc53a605922dbfc441e750).
+How long does it take for the **last linked test executable** to be ready when several builds start together? This benchmark runs 3, 5 and 10 concurrent builds of [Cargo at 3acc79c](https://github.com/rust-lang/cargo/tree/3acc79c0c841844675bc53a605922dbfc441e750). Each build gets a separate Git worktree and a distinct source edit.
 
 ```text
 cargo test --release --offline --locked -p cargo --lib --no-run

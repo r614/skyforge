@@ -1,8 +1,12 @@
 # Skyforge
 
-A Cargo extension for faster Rust builds across parallel worktrees.
+A shared compilation engine for Rust.
 
 [Quick start](#quick-start) · [Usage](docs/usage.md) · [Benchmarks](docs/oss.md)
+
+Skyforge limits how many compiler jobs run at once across concurrent Cargo
+builds, even in unrelated projects. Copies of the same project can also reuse
+compiler work. No changes to your project’s Cargo configuration are required.
 
 Skyforge’s experimental compiler finished warm module edits **2.61× faster**
 and used **91.9% less CPU time** across three concurrent copies of Cargo
@@ -26,45 +30,44 @@ Install on Linux, macOS or Windows with Rust 1.85 or later.
 cargo install --git https://github.com/r614/skyforge --locked cargo-skyforge
 ```
 
-Run this in each worktree, from the directory where you normally run Cargo.
+Run this wherever you normally run Cargo.
 
 ```sh
 cargo skyforge test --release
 ```
 
-Skyforge coordinates compiler and linker jobs across builds on the same
-machine. The coordinator starts on demand and exits after ten idle seconds.
-Your project keeps its Cargo configuration, lockfile and test runner.
+By default, the [coordinator](docs/usage.md#tune-contention) allows one compiler job per two logical CPUs,
+rounded up. It starts on demand and exits after ten idle seconds.
+Run `cargo skyforge status` to see active and queued jobs.
 
 For repeated builds, try [persistent sessions](docs/usage.md#repeat-tests-in-a-session).
 To use the compiler measured above, follow the [experimental setup](docs/linux-codegen.md#try-it).
 
-## Sharing incremental builds
+## Reuse compilation across builds
 
 When several coding agents work on the same Rust project, each fresh
 checkout can spend minutes compiling code the others have already built.
 
-Use `share` in your main checkout, then run the same command in a sibling
-worktree.
+Run the same command in each checkout.
 
 ```sh
 cargo skyforge share test --release
 ```
 
-Skyforge discovers Git worktrees automatically. Each worktree starts from
-a compatible build when one is available, then keeps its own incremental
-history. Editing one checkout leaves the others’ binaries and generated
-files alone. Rustc validates what it can reuse.
+Skyforge discovers Git worktrees automatically. For
+[independent clones and copies](docs/usage.md#choose-which-checkouts-can-share), set
+`SKYFORGE_COPIES` to their paths. Each checkout can start from a compatible
+build and keeps its own incremental history, binaries and generated files.
+Rustc validates what it can reuse.
 
 Sharing enables incremental release builds and remaps source paths, which
 can affect diagnostics and `file!()`. Use ordinary Cargo for final release
 validation.
 
-[Separate clones and copies](docs/usage.md#choose-which-checkouts-can-share) ·
 [Using sccache](docs/usage.md#existing-sccache-installations) ·
 [Concurrency limits](docs/usage.md#tune-contention)
 
-## How it works
+## How the experimental compiler reuses native code
 
 A small edit can change how rustc groups modules for code generation.
 Skyforge remembers the previous grouping and tries to keep unchanged
@@ -73,9 +76,9 @@ rustc reused **252 of 256** native objects after a module edit, up from 41.
 
 ## More benchmarks
 
-[![Warm builds across ten concurrent Cargo worktrees on Windows 11.](docs/benchmark.svg)](docs/scaling.md)
+[![Ten concurrent warm builds of Cargo on Windows 11.](docs/benchmark.svg)](docs/scaling.md)
 
-In a separate [ten-worktree experiment](docs/scaling.md) on Windows 11,
+In a separate [ten-build experiment](docs/scaling.md) on Windows 11,
 Skyforge finished function edits **1.80× faster** and module edits
 **4.57× faster** over six warm rounds. That experiment used a different
 development linker and larger test executables.

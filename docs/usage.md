@@ -2,6 +2,10 @@
 
 [Back to Skyforge](../README.md)
 
+Skyforge is a shared compilation engine for Rust. Use the scheduler to
+limit contention across projects, `share` to reuse incremental state across
+compatible checkouts, or a session to repeat a command after each edit.
+
 ## Use your existing Rust toolchain
 
 Install both commands from this checkout with Rust 1.85 or newer.
@@ -71,6 +75,9 @@ details on native scheduling, semantic checkpoints and function-level reuse.
 
 ## Choose which checkouts can share
 
+These settings apply to `share`. Unrelated projects already share scheduling
+capacity without sharing their incremental histories.
+
 **Git worktrees** are discovered automatically. Create them before the first shared build. Skyforge remembers the initial mapping for each checkout so adding a worktree does not invalidate existing warm histories. A new path absent from that mapping may need a new baseline. To reserve future paths, set `SKYFORGE_WORKTREES` to the same absolute path list in every shell before starting.
 
 **Separate clones and plain directories** can share without Git. Set `SKYFORGE_COPIES` in the parent shell using your platform’s PATH separator. The sorted paths form the project key, so no registration or project file is needed. You can include future directories.
@@ -84,6 +91,25 @@ Run inside a listed root. Use absolute, non-overlapping UTF-8 paths without equa
 
 ## Tune contention
 
+All builds connected to the same local coordinator share one budget,
+regardless of repository, directory or Cargo workspace. On a machine with
+24 available logical CPUs, three projects using the default wrapper share
+12 compiler slots in total. Up to two of those jobs can be link-heavy.
+When several builds are waiting, Skyforge favors the build with fewer
+running jobs.
+
+Run `cargo skyforge status` from any project to see the coordinator’s
+limits, active jobs and queue. To set a smaller budget, start the first
+build with these settings after the previous coordinator exits.
+
+```sh
+SKYFORGE_JOBS=8 SKYFORGE_LINK_JOBS=2 cargo skyforge test --release
+```
+
+Other builds using the same port join that budget automatically. Different
+ports create independent budgets. Plain Cargo builds participate only if
+they use Skyforge, for example through `RUSTC_WRAPPER=cargo-skyforge`.
+
 | Variable | Default | What it controls |
 | --- | --- | --- |
 | `SKYFORGE_JOBS` | Half the logical CPUs, rounded up | Total active compiler wrappers |
@@ -91,7 +117,7 @@ Run inside a listed root. Use absolute, non-overlapping UTF-8 paths without equa
 | `SKYFORGE_IDLE_SECS` | 10 | Time before idle shutdown |
 | `SKYFORGE_PORT` | 39627 | Loopback scheduling group |
 
-The first successful build supplies the baseline automatically. Compiler state stays on disk after the coordinator exits. For frequent edits with longer pauses, set `SKYFORGE_IDLE_SECS=60` to keep the small scheduler available between commands.
+Shared compiler state stays on disk after the coordinator exits. For frequent edits with longer pauses, set `SKYFORGE_IDLE_SECS=60` to keep the small scheduler available between commands.
 
 The first build sets the limits until shutdown. Check `status` before comparing runs. Lower the job limits if memory is tight. These limits cover whole compiler invocations. LLVM threads, test processes, build-script subprocesses and system RAM remain outside the scheduler's control. If the coordinator cannot be reached, the wrapper warns and compiles locally.
 
