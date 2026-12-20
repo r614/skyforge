@@ -41,9 +41,10 @@ rounded up. It starts on demand and exits after ten idle seconds.
 Run `cargo skyforge status` to see active and queued jobs.
 
 For repeated builds, try [persistent sessions](docs/usage.md#repeat-tests-in-a-session).
-On x86-64 GNU/Linux and Windows MSVC the [prepared launcher](docs/linux-codegen.md#try-it)
-automatically uses the compiler optimization measured above for compatible
-incremental tests. Cargo and rustup still select the project's toolchain.
+On x86-64 GNU/Linux and Windows MSVC, the [prepared launcher](docs/usage.md#repeat-tests-in-a-session)
+automatically groups code for compatible incremental tests with Rust 1.100.1.
+Cargo and rustup still select the project's toolchain. Other Rust versions
+and custom backends keep their configured compiler.
 
 ## Reuse compilation across builds
 

@@ -49,12 +49,14 @@ is selected or `SKYFORGE_CGU_GROUPS=off` to disable automatic grouping.
 Use the printed launcher with `test` for ordinary Cargo toolchain selection.
 The explicit `session test` command needs the matching Cargo and rustc versions.
 
-Use the executable path printed by setup in a trusted project that uses
-Rust 1.100.1. Replace the example path below with that path.
+In a trusted project using Rust 1.100.1, replace `/path/to/skyforge` below
+with the full executable path printed by setup. On x86-64 GNU/Linux it ends
+in `target/experiment/release/skyforge`. On x86-64 Windows MSVC it ends in
+`target/partition/release/skyforge.exe`.
 
 ```sh
 cargo fetch --locked
-/path/to/skyforge/target/stable/release/skyforge session test --frozen --release
+/path/to/skyforge session test --frozen --release
 ```
 
 Press **Enter** after each edit. Type **q** to stop. EOF, a failed run or ten idle seconds also end the session. Set `SKYFORGE_SESSION_IDLE` to change the timeout. Restart after changing the command, toolchain or environment. The first run uses a private target directory, so it may build from scratch. Use `--frozen` or `--offline --locked` to allow graph reuse. Unsupported configurations go through fresh Cargo resolution.
