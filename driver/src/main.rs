@@ -13,6 +13,8 @@ extern crate rustc_span;
 extern crate rustc_structures;
 extern crate rustc_symbol_mangling;
 extern crate rustc_target;
+#[cfg(skyforge_partition)]
+extern crate sf_rustc_monomorphize;
 
 use rustc_codegen_ssa::{traits::CodegenBackend, CompiledModules, CrateInfo, TargetConfig};
 use rustc_driver::{Callbacks, Compilation};
@@ -130,6 +132,20 @@ impl Callbacks for Driver {
             return;
         }
         if config.opts.test && config.opts.incremental.is_some() {
+            #[cfg(skyforge_partition)]
+            if config.override_queries.is_none()
+                && (env::var_os("SKYFORGE_CGU_GROUPS").is_some()
+                    || env::var_os("SKYFORGE_CGU_ISOLATION").is_some())
+            {
+                // Keep the installed compiler's other providers, including
+                // any selected by the active codegen backend.
+                config.override_queries = Some(|_, providers| {
+                    let mut local = *providers;
+                    sf_rustc_monomorphize::provide(&mut local);
+                    providers.queries.collect_and_partition_mono_items =
+                        local.queries.collect_and_partition_mono_items;
+                });
+            }
             if env::var_os("SKYFORGE_TIME_PASSES").as_deref() == Some("1".as_ref()) {
                 config.opts.unstable_opts.time_passes = true;
                 config.opts.unstable_opts.time_passes_format =
@@ -176,6 +192,22 @@ impl Callbacks for Driver {
         let incremental_link = link::configure(config, self.trace, select_lld);
         if select_lld {
             config.opts.cg.linker = Some("rust-lld".into());
+        }
+        // Linux already uses the compiler's ELF LLD through cc. Keep that
+        // driver for CRT selection, native libraries and target arguments.
+        let elf = cfg!(target_os = "linux")
+            && config.opts.target_triple.to_string() == "x86_64-unknown-linux-gnu"
+            && config.opts.test
+            && config.opts.incremental.is_some()
+            && config.opts.cg.linker.is_none()
+            && config.opts.cg.linker_flavor.is_none()
+            && config.opts.cg.linker_features == Default::default()
+            && config.opts.cg.link_args.is_empty()
+            && config.opts.unstable_opts.pre_link_args.is_empty();
+        if elf && env::var_os("SKYFORGE_MOLD").as_deref() == Some("1".as_ref()) {
+            // The user link args follow rustc's default -fuse-ld=lld.
+            config.opts.cg.link_args.push("-fuse-ld=mold".into());
+        } else if select_lld || elf {
             if let Some(cap) = job_cap("SKYFORGE_LLD_JOBS", config) {
                 use rustc_session::config::LinkerJobs;
                 let jobs = &mut config.opts.jobs.linker;

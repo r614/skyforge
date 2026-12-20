@@ -1,12 +1,13 @@
 diff --git a/rustc_monomorphize/src/lib.rs b/rustc_monomorphize/src/lib.rs
 --- a/rustc_monomorphize/src/lib.rs
 +++ b/rustc_monomorphize/src/lib.rs
-@@ -11,6 +11,9 @@
+@@ -11,6 +11,10 @@
  use rustc_middle::ty::{self, Ty};
  use rustc_middle::util::Providers;
  use rustc_span::{ErrorGuaranteed, bug};
 +
 +extern crate rustc_driver as _;
++#[cfg(windows)]
 +pub mod layout;
  
  mod collector;

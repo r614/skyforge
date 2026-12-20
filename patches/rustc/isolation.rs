@@ -123,7 +123,7 @@ pub(super) fn supported(tcx: TyCtxt<'_>) -> bool {
     let opts = &tcx.sess.opts;
     opts.test
         && opts.incremental.is_some()
-        && opts.target_triple.to_string() == "x86_64-pc-windows-msvc"
+        && opts.target_triple.to_string() == env!("SKYFORGE_HOST")
         && tcx.dep_graph.is_fully_enabled()
         && env::var("SKYFORGE_FUNCTIONS").as_deref() != Ok("1")
         && !tcx.sess.instrument_coverage()

@@ -1,4 +1,4 @@
-"""Build an isolated Windows test driver from the pinned rustc-dev sources.
+"""Build an isolated test driver from the pinned rustc-dev sources.
 
 Run tools/rustc.py --stable session-setup first. No sysroot files change.
 This is a local compiler experiment, excluded from the distributed bundle.
@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import tomllib
 
@@ -17,7 +18,9 @@ from rustc import ROOT, STABLE
 from session_bench import BIN
 
 
-HOST = "x86_64-pc-windows-msvc"
+LINUX = sys.platform == "linux"
+HOST = "x86_64-unknown-linux-gnu" if LINUX else "x86_64-pc-windows-msvc"
+SUFFIX = "" if LINUX else ".exe"
 REV = "20ddd01716a87c0fcf06ae4752d85a4abc15bcdf"
 LLVM_BACKEND = "db5a883cf038c30af18de09151c86e295bfca022434f0f9c8f87c2d7bd005646"
 METADATA_LOADER = "cb11be9978528bdd6950b7c07c61a9ad914569cc0a20281cb7a564a7bae1881b"
@@ -244,8 +247,12 @@ def build(stage, *, bitcode=False, candidates=False, owners=False, expansion=Fal
     compiler = rustc.parent.parent / "lib/rustlib/rustc-src/rust/compiler"
     runtime = BIN / ("sf_test_v2_" + REV[:16])
     library = BIN / "libcargo_skyforge.rlib"
-    tools = [BIN / (name + ".exe") for name in ("skyforge", "skyforge-cargo", "cargo-skyforge")]
-    if not compiler.is_dir() or not all(p.exists() for p in [*tools, library, runtime / "manifest"]):
+    tools = [BIN / (name + SUFFIX) for name in ("skyforge", "skyforge-cargo", "cargo-skyforge")]
+    if LINUX and any((bitcode, candidates, owners, parser, frontend, lazy, query_view,
+                      sysroot_view, recycle_inputs, walks, lookups)):
+        raise ValueError("Linux supports the partitioning and expansion experiments only")
+    if not compiler.is_dir() or not all(p.exists() for p in [*tools, library]) or (
+            not LINUX and not (runtime / "manifest").exists()):
         raise RuntimeError("install rustc-dev and run python tools/rustc.py --stable session-setup")
     if query_view:
         # The pinned Windows mmap implementation retains its deny-write
@@ -271,7 +278,12 @@ def build(stage, *, bitcode=False, candidates=False, owners=False, expansion=Fal
             raise RuntimeError(f"unknown linker object ordering in {name}")
     if bitcode:
         check_target(stage, BIN / "skyforge-cargo.exe", env)
+    overlay = LINUX and not expansion
     crates = list(CRATES)
+    if LINUX:
+        crates = ["rustc_monomorphize"]
+        if not overlay:
+            crates.extend(["rustc_interface", "rustc_driver_impl"])
     parser = parser or lazy
     if frontend:
         parser = True
@@ -328,13 +340,31 @@ def build(stage, *, bitcode=False, candidates=False, owners=False, expansion=Fal
     if frontend:
         # The compiler crate points straight at library/proc_macro.
         shutil.copytree(compiler.parent / "library/proc_macro/src", stage / "rustc_proc_macro/src")
-    patch(stage, env, owners=owners, candidates=candidates, expansion=expansion, parser=parser,
-          frontend=frontend, lazy=lazy, sysroot_view=sysroot_view, recycle_inputs=recycle_inputs, walks=walks,
-          lookups=lookups)
+    if LINUX:
+        shutil.copytree(ROOT / "driver/src", stage / "driver/src")
+        (stage / "src").mkdir()
+        shutil.copyfile(ROOT / "src/protocol.rs", stage / "src/protocol.rs")
+        patches = ["partition"]
+        if expansion:
+            patches.extend(["expansion", "expansion_metadata"])
+            shutil.copyfile(PATCHES / "expansion.rs", stage / "rustc_expand/src/expansion.rs")
+        for name in patches:
+            subprocess.run(["git", "apply", "--no-index", "-"], cwd=stage, env=env, check=True,
+                           input=(PATCHES / f"{name}.patch").read_text("utf-8").encode())
+        mono = stage / "rustc_monomorphize/src"
+        for name in ("groups.rs", "isolation.rs"):
+            shutil.copyfile(PATCHES / name, mono / name)
+    else:
+        patch(stage, env, owners=owners, candidates=candidates, expansion=expansion, parser=parser,
+              frontend=frontend, lazy=lazy, sysroot_view=sysroot_view, recycle_inputs=recycle_inputs,
+              walks=walks, lookups=lookups)
     cfg = dict(env, CFG_RELEASE=STABLE, CFG_VERSION=version.splitlines()[0].removeprefix("rustc "),
                CFG_VER_DATE=fields["commit-date"], CFG_VER_HASH=REV, CFG_RELEASE_CHANNEL="stable",
                RUSTC_INSTALL_BINDIR="bin", CFG_DEFAULT_CODEGEN_BACKEND="llvm",
-               SKYFORGE_COMPILER_ID=REV + "-" + HOST)
+               SKYFORGE_COMPILER_ID=REV + "-" + HOST, SKYFORGE_HOST=HOST)
+    if LINUX:
+        cfg["LIBRARY_PATH"] = os.pathsep.join(filter(None, [str(rustc.parent.parent / "lib"),
+                                                            env.get("LIBRARY_PATH")]))
     if expansion or sysroot_view:
         cfg.update(CFG_VIRTUAL_RUST_SOURCE_BASE_DIR="/rustc/" + REV,
                    CFG_VIRTUAL_RUSTC_DEV_SOURCE_BASE_DIR="/rustc/" + REV)
@@ -365,6 +395,9 @@ def build(stage, *, bitcode=False, candidates=False, owners=False, expansion=Fal
                         *args], cwd=stage, check=True, env=settings)
 
     variants = {}
+    if LINUX:
+        libdir = rustc.parent.parent / "lib/rustlib" / HOST / "lib"
+        variants["libc"], = [p for p in libdir.glob("liblibc-*.rmeta") if not p.with_suffix(".rlib").exists()]
     if query_view:
         adapter = stage / "view_adapter.rs"
         shutil.copyfile(PATCHES / adapter.name, adapter)
@@ -376,7 +409,8 @@ def build(stage, *, bitcode=False, candidates=False, owners=False, expansion=Fal
         # The sysroot contains two builds of each crate. Select the
         # compiler-side ones reported by -Zls=root on the pinned rustc.
         libdir = rustc.parent.parent / "lib/rustlib" / HOST / "lib"
-        variants["twox_hash"] = (libdir / "libtwox_hash-019f0ded56ea7536.rmeta").resolve(strict=True)
+        twox = "1e9669bf0d542073" if LINUX else "019f0ded56ea7536"
+        variants["twox_hash"] = (libdir / f"libtwox_hash-{twox}.rmeta").resolve(strict=True)
         if parser:
             name = "librustc_literal_escaper-15efa473a0fb6191.rmeta"
             variants["rustc_literal_escaper"] = (libdir / name).resolve(strict=True)
@@ -385,8 +419,8 @@ def build(stage, *, bitcode=False, candidates=False, owners=False, expansion=Fal
         manifest = tomllib.loads((local / "Cargo.toml").read_text("utf-8"))
         deps = [name.replace("-", "_") for name in manifest["dependencies"]]
         if crate == "rustc_driver_impl":
-            deps.extend(["windows", "ctrlc"])
-        if crate in ("rustc_interface", "rustc_incremental") or (sysroot_view and crate == "rustc_metadata"):
+            deps.extend(["libc" if LINUX else "windows", "ctrlc"])
+        if not LINUX and (crate in ("rustc_interface", "rustc_incremental") or (sysroot_view and crate == "rustc_metadata")):
             deps.append("windows")
         args = []
         if query_view and crate == "rustc_incremental":
@@ -401,19 +435,30 @@ def build(stage, *, bitcode=False, candidates=False, owners=False, expansion=Fal
                       "--cfg", 'feature="max_level_info"', local / "src/lib.rs",
                       "-o", variants[crate], *args)
 
-    exe = stage / "skyforge-rustc.exe"
+    exe = stage / ("skyforge-rustc" + SUFFIX)
     if bitcode:
         compile_crate("skyforge_bitcode_host", "--edition=2021", PATCHES / "bitcode_host.rs",
                       "-o", host)
+    providers = (["--cfg", "skyforge_partition",
+                  "--extern", f"sf_rustc_monomorphize={variants['rustc_monomorphize']}"]
+                 if overlay else ["--extern", f"rustc_interface={variants['rustc_interface']}",
+                                  "--extern", f"rustc_driver={variants['rustc_driver_impl']}"])
     compile_crate("skyforge_rustc", "--edition=2021", stage / "driver/src/main.rs",
                   "--extern", f"cargo_skyforge={library}",
-                  "--extern", f"rustc_interface={variants['rustc_interface']}",
-                  "--extern", f"rustc_driver={variants['rustc_driver_impl']}",
-                  "-Clink-arg=/MANIFEST:EMBED", f"-Clink-arg=/MANIFESTINPUT:{ROOT / 'driver/windows.manifest.xml'}",
+                  *providers,
+                  *(["--extern", f"libc={variants['libc']}"] if LINUX else
+                    ["-Clink-arg=/MANIFEST:EMBED", f"-Clink-arg=/MANIFESTINPUT:{ROOT / 'driver/windows.manifest.xml'}"]),
                   "-o", exe)
     for args in (["-vV"], ["--print", "sysroot"]):
         if benchmark.output(env, exe, *args) != benchmark.output(env, rustc, *args):
             raise RuntimeError(f"unexpected compiler identity for {args}")
+    if LINUX:
+        DEST.mkdir(parents=True, exist_ok=True)
+        for path in tools:
+            shutil.copy2(path, DEST / path.name)
+        exe.replace(DEST / exe.name)
+        print(DEST / exe.name)
+        return
     launcher = stage / "skyforge.exe"
     rotation = bitcode and query_view and sysroot_view and recycle_inputs
     compile_crate("skyforge", "--edition=2021", PATCHES / "session.rs",

@@ -11,6 +11,7 @@ const SUPPORTED: &[(&str, &str)] = &[
 ];
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(skyforge_partition)");
     println!("cargo:rerun-if-changed=build.rs");
     let output = Command::new(env::var_os("RUSTC").unwrap())
         .arg("-vV")

@@ -81,8 +81,9 @@ jobs:
         run: python tools/rustc.py --stable codegen
       - if: runner.os == 'Windows'
         run: python tools/link_checks.py --driver target/stable/release/skyforge-rustc.exe --incremental --rounds 1
-      - if: runner.os == 'Windows'
-        run: python tools/build_experiment.py
+      - run: python tools/build_experiment.py
+      - if: runner.os == 'Linux'
+        run: python tools/check_linux_codegen.py
       - if: runner.os == 'Windows'
         run: python tools/check_experiment.py
 

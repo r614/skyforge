@@ -214,8 +214,12 @@ def launcher(options):
         return LAUNCHER
     from build_experiment import DEST
     path = DEST / LAUNCHER.name
-    if os.name != "nt" or not all((DEST / p.name).is_file() for p in (LAUNCHER, DRIVER, CARGO)):
-        raise RuntimeError("run python tools/build_experiment.py on Windows x64 first")
+    if sys.platform == "linux" and (switches.intersection(options) - {
+            "SKYFORGE_CGU_GROUPS", "SKYFORGE_CGU_ISOLATION", "SKYFORGE_EXPANSION"} or
+            options.get("SKYFORGE_CGU_GROUPS") in FEEDBACK_LAYOUTS):
+        raise ValueError("Linux supports local partitioning without Windows feedback or pooling")
+    if not all((DEST / p.name).is_file() for p in (LAUNCHER, DRIVER, CARGO)):
+        raise RuntimeError("run python tools/build_experiment.py first")
     return path
 
 
@@ -515,6 +519,10 @@ def worker(cfg):
             paths = {}
             for tree, out, event in zip(trees, outputs, usage["events_us"]):
                 paths[tree] = image(tree, env["CARGO_TARGET_DIR"], out)
+                if sessions and cfg["options"].get("SKYFORGE_MOLD") and case != "unchanged":
+                    comments = benchmark.output(env, "readelf", "-p", ".comment", str(paths[tree]))
+                    if not re.search(r"\]\s+mold [0-9]", comments):
+                        raise RuntimeError(f"missing mold linker identification in {tree}")
                 if (("compile" in event) != (case != "unchanged") or "executable" not in event
                         or set(event).intersection(("harness", "run", "result"))):
                     raise RuntimeError(f"unexpected {case} build in {tree}\n{out}")
@@ -1134,6 +1142,10 @@ def run(args):
             options["SKYFORGE_" + key.upper()] = str(value)
     if args.lld_jobs:
         options["SKYFORGE_RUST_LLD"] = "1"
+    if args.mold:
+        if sys.platform != "linux" or args.lld_jobs or not shutil.which("ld.mold"):
+            raise ValueError("--mold needs Linux, ld.mold on PATH and no --lld-jobs")
+        options["SKYFORGE_MOLD"] = "1"
     if args.incremental_link:
         if os.name != "nt" or args.lld_jobs:
             raise ValueError("incremental links require native Windows MSVC")
@@ -1194,6 +1206,8 @@ def run(args):
         data.update(psutil=psutil.__version__, memory_bytes=psutil.virtual_memory().total)
     if "sccache" in args.modes:
         data["sccache"] = benchmark.output(env, "sccache", "--version")
+    if args.mold:
+        data["mold"] = benchmark.output(env, "ld.mold", "--version")
     if "session" in args.modes:
         start = launcher(options)
         broker = start.with_name("cargo-skyforge" + start.suffix)
@@ -1860,6 +1874,7 @@ def main():
     measure.add_argument("--phase-limit", choices=PHASE_LIMITS,
                          help="also use the link budget for the selected part of warm test compilation")
     measure.add_argument("--link-jobs", type=int)
+    measure.add_argument("--mold", action="store_true", help="try mold on Linux session test links")
     measure.add_argument("--frontend-jobs", type=int)
     measure.add_argument("--backend-jobs", type=int)
     measure.add_argument("--lld-jobs", type=int, help="use rust-lld at this thread budget")

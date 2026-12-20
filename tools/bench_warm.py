@@ -14,6 +14,17 @@ def bench(args):
     cgroup = getattr(args, "linux_cgroup", False)
     links = getattr(args, "link_jobs", None)
     pattern = getattr(args, "edit_pattern", "single")
+    groups = getattr(args, "cgu_groups", None)
+    mold = getattr(args, "mold", False)
+    lld_jobs = getattr(args, "lld_jobs", None)
+    if groups:
+        if args.study != "local":
+            raise ValueError("--cgu-groups requires the local study")
+        scaling.launcher({"SKYFORGE_CGU_GROUPS": groups})
+    if mold and (sys.platform != "linux" or not shutil.which("ld.mold")):
+        raise ValueError("--mold needs Linux with ld.mold on PATH")
+    if lld_jobs is not None and not 1 <= lld_jobs <= 255:
+        raise ValueError("expected 1..255 LLD threads")
     if pattern != "single" and (args.project != "cargo" or args.study != "local"):
         raise ValueError("--edit-pattern requires the local Cargo study")
     if links is not None and not 1 <= links <= 255:
@@ -134,6 +145,9 @@ def bench(args):
                  *(["--linux-cgroup"] if cgroup else []),
                  *(["--link-jobs", str(links)] if links is not None else []),
                  *(["--edit-pattern", pattern] if pattern != "single" else []),
+                 *(["--cgu-groups", groups] if groups else []),
+                 *(["--mold"] if mold else []),
+                 *(["--lld-jobs", str(lld_jobs)] if lld_jobs else []),
                  *(["--timeline"] if args.timeline else []),
                  *(["--disk-profile"] if args.disk_profile else []), *modes, *profile, *changes, *link, output=out)
         for row in scaling.summaries(path):
@@ -156,6 +170,11 @@ if __name__ == "__main__":
     parser.add_argument("--copies", action="store_true", help="prepare independent local Git clones")
     parser.add_argument("--linux-cgroup", action="store_true", help="measure CPU and charged memory via systemd")
     parser.add_argument("--link-jobs", type=int, help="override the session link limit for timed waves")
+    parser.add_argument("--cgu-groups", choices=("keep", "adapt", "focus", "caller"),
+                        help="use the experimental rustc to stabilize codegen unit placement")
+    linker = parser.add_mutually_exclusive_group()
+    linker.add_argument("--mold", action="store_true", help="link Linux session tests with mold")
+    linker.add_argument("--lld-jobs", type=int, help="limit LLD threads per session link")
     parser.add_argument("--edit-pattern", choices=scaling.rotating.PATTERNS, default="single",
                         help="vary Cargo edits without changing compilers")
     parser.add_argument("--widths", nargs="+", type=int, default=[3, 5, 10])

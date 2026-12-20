@@ -1,13 +1,20 @@
 //! Preserve a prior grouping of current modules across changes in MIR size.
 //! Never substitutes a previous item, query result, or native object.
 use super::*;
+#[cfg(windows)]
 use crate::layout::{self, NAMED};
+#[cfg(target_os = "linux")]
+const NAMED: &str = "skyforge-groups-v2.bin";
 use rustc_middle::dep_graph::{DepNode, WorkProductId, WorkProductMap};
+#[cfg(windows)]
 use std::collections::BTreeMap;
 use std::env;
 use std::fs::File;
 use std::io::{Read, Write};
+#[cfg(windows)]
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::OpenOptionsExt;
 
 const FILE: &str = "skyforge-groups-v1.bin";
 const MAGIC: &[u8; 8] = b"SFGROUP1";
@@ -17,8 +24,21 @@ const COST: &str = "skyforge-lto-v1.bin";
 // The pinned compiler uses base-36 fixed-width names for its 128-bit hashes.
 const NAME: usize = 25;
 const MAX_INPUTS: usize = 8192;
-const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-const REPARSE_POINT: u32 = 0x400;
+fn hint(path: std::path::PathBuf) -> std::io::Result<File> {
+    let mut opts = File::options();
+    opts.read(true);
+    #[cfg(windows)]
+    opts.custom_flags(0x0020_0000); // OPEN_REPARSE_POINT
+    // x86_64 Linux O_NOFOLLOW | O_NONBLOCK. A FIFO must never stall rustc.
+    #[cfg(target_os = "linux")]
+    opts.custom_flags(0o400000 | 0o4000);
+    let file = opts.open(path)?;
+    #[cfg(windows)]
+    if file.metadata()?.file_attributes() & 0x400 != 0 {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    Ok(file)
+}
 
 pub(super) struct Plan {
     // Positions in rustc's sorted, pre-merge list. Only used for encoding.
@@ -49,7 +69,7 @@ fn read<'tcx>(
     units: &[CodegenUnit<'tcx>],
     cap: usize,
     named: bool,
-    pool: bool,
+    _pool: bool,
     callers: Option<&UsageMap<'tcx>>,
 ) -> Option<(Vec<Vec<u16>>, Changes)> {
     let old = tcx.incr_comp_session?.old_session_directory.as_ref()?;
@@ -57,16 +77,12 @@ fn read<'tcx>(
     if products.len() != cap {
         return None;
     }
-    let local = File::options()
-        .read(true)
-        .custom_flags(OPEN_REPARSE_POINT)
-        .open(old.join(if named { NAMED } else { FILE }));
+    let local = hint(old.join(if named { NAMED } else { FILE }));
     let (bytes, shared) = match local {
         Ok(mut file) => {
             let meta = file.metadata().ok()?;
             let len = usize::try_from(meta.len()).ok()?;
             if !meta.is_file()
-                || meta.file_attributes() & REPARSE_POINT != 0
                 || len < 12
                 || len > byte_len(MAX_INPUTS, cap, named)
             {
@@ -76,7 +92,8 @@ fn read<'tcx>(
             file.read_exact(&mut bytes).ok()?;
             (bytes, false)
         }
-        Err(e) if pool && e.kind() == std::io::ErrorKind::NotFound => {
+        #[cfg(windows)]
+        Err(e) if _pool && e.kind() == std::io::ErrorKind::NotFound => {
             (layout::lookup(products)?, true)
         }
         Err(_) => return None,
@@ -94,6 +111,7 @@ fn read<'tcx>(
 
 /// Recover the first constituent of each current group. Its name can
 /// remain stable even when rustc's hash of all group members changes.
+#[cfg(windows)]
 pub(crate) fn anchors(bytes: &[u8], products: &WorkProductMap) -> Option<BTreeMap<String, String>> {
     let mut result = BTreeMap::new();
     decode(bytes, &[], true, products, |key, first| {
@@ -102,6 +120,7 @@ pub(crate) fn anchors(bytes: &[u8], products: &WorkProductMap) -> Option<BTreeMa
     Some(result)
 }
 
+#[cfg(windows)]
 pub(crate) fn original_names(
     bytes: &[u8],
     units: usize,
@@ -117,6 +136,7 @@ pub(crate) fn original_names(
 /// The original layout can only suggest temporary filenames. Its
 /// entire set of roots must agree with the verified current partition.
 /// Refuse aliases that would collide with a different current object.
+#[cfg(windows)]
 pub(crate) fn link_names(
     baseline: &[u8],
     current: &BTreeMap<String, String>,
@@ -381,13 +401,9 @@ fn changed_module(tcx: TyCtxt<'_>, units: &[CodegenUnit<'_>]) -> Option<u16> {
 // Both observations belong to the same finalized rustc session. They
 // only inform placement. Neither can make a query or an object reusable.
 fn observation<const N: usize>(path: std::path::PathBuf) -> Option<[u8; N]> {
-    let mut file = File::options()
-        .read(true)
-        .custom_flags(OPEN_REPARSE_POINT)
-        .open(path)
-        .ok()?;
+    let mut file = hint(path).ok()?;
     let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.file_attributes() & REPARSE_POINT != 0 || meta.len() != N as u64 {
+    if !meta.is_file() || meta.len() != N as u64 {
         return None;
     }
     let mut bytes = [0; N];
@@ -457,6 +473,9 @@ pub(super) fn prepare<'tcx>(
 ) -> Option<Plan> {
     let tcx = cx.tcx;
     let mode = env::var("SKYFORGE_CGU_GROUPS").ok()?;
+    if !cfg!(windows) && matches!(mode.as_str(), "pool" | "feedback") {
+        return None;
+    }
     let named = match mode.as_str() {
         "keep" | "record" => false,
         "adapt" | "focus" | "caller" | "feedback" | "pool" => true,

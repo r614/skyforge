@@ -27,11 +27,13 @@ class LinuxAccounting(unittest.TestCase):
                                    widths=[3], rounds=6, first_edit=100, prepared=False,
                                    incremental_link=False, timeline=False, disk_profile=False,
                                    worktrees_root=None, control="cargo", copies=True,
-                                   linux_cgroup=True, edit_pattern="module", link_jobs=5)
+                                   linux_cgroup=True, edit_pattern="module", link_jobs=5,
+                                   cgu_groups="caller", lld_jobs=4)
             with (patch.object(bench_warm, "sys", SimpleNamespace(platform="linux", executable="python",
                                                                    stderr=StringIO())),
                   patch("bench_warm.shutil.which", return_value="/usr/bin/systemd-run"),
                   patch("bench_warm.subprocess.run") as run, patch("scaling.summaries", return_value=()),
+                  patch("scaling.launcher"),
                   patch.object(Path, "is_file", return_value=True)):
                 bench_warm.bench(args)
             prepare, prime, timed, storage = [call.args[0][3:] for call in run.call_args_list]
@@ -39,6 +41,8 @@ class LinuxAccounting(unittest.TestCase):
             self.assertIn("--linux-cgroup", timed)
             self.assertNotIn("--cpu-profile", timed)
             self.assertEqual(timed[timed.index("--link-jobs") + 1], "5")
+            self.assertEqual(timed[timed.index("--lld-jobs") + 1], "4")
+            self.assertEqual(timed[timed.index("--cgu-groups") + 1], "caller")
             self.assertEqual(timed[timed.index("--edit-pattern") + 1], "module")
             for step in (prepare, prime, storage):
                 self.assertNotIn("--linux-cgroup", step)

@@ -6,6 +6,13 @@ It keeps Cargo's validated build graph and eligible rustc workers alive between
 edits. It uses ordinary Linux linking. The Windows compiler and MSVC linker
 experiments in the README are separate.
 
+## Experimental Linux compiler
+
+On x86-64 GNU/Linux the [partitioning experiment](linux-codegen.md) can
+keep unrelated modules in their existing codegen units. It uses the same
+LLVM backend and a full ELF link. The measurements below use the original
+session driver without that optimization.
+
 ## Measurements
 
 Ubuntu 26.04 on WSL2, x86-64 Linux 6.18, Core i9-12900K, 24 logical CPUs,
