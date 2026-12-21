@@ -56,7 +56,7 @@ def cargo(env):
     return Path(path)
 
 
-def run(cmd, cwd, env, success=True):
+def run(cmd, cwd, env, success=True, required_stdout=None):
     if cmd[0] == "cargo":
         cmd = [cargo(env), *cmd[1:]]
     start = time.monotonic()
@@ -65,6 +65,8 @@ def run(cmd, cwd, env, success=True):
     ms = round(1000 * (time.monotonic() - start))
     if (result.returncode == 0) != success:
         raise RuntimeError(f"{cmd}: {result.stdout[-500:]} {result.stderr[-1800:]}")
+    if required_stdout is not None and result.stdout.count(required_stdout) != 1:
+        raise RuntimeError(f"unexpected test output: {result.stdout[-600:]}")
     return ms, result.stderr
 
 

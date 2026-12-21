@@ -119,9 +119,10 @@ struct Driver {
     #[cfg(skyforge_partition)]
     remap_cwd: bool,
     inputs: Option<Arc<inputs::Stats>>,
-    checkpoint: Option<semantic::Checkpoint>,
+    checkpoint: Option<Arc<semantic::Checkpoint>>,
     reusable: bool,
     link: Option<String>,
+    frontend_leader: Option<Arc<std::fs::File>>,
     custom_slot: Option<TcpStream>,
     start: Instant,
     expanded: Option<Instant>,
@@ -244,7 +245,18 @@ impl Callbacks for Driver {
                 }
             }
         }
-        self.checkpoint = semantic::Checkpoint::prepare(config, self.trace);
+        self.checkpoint = semantic::Checkpoint::prepare(config, self.trace).map(Arc::new);
+        if self.checkpoint.is_none() {
+            self.frontend_leader.take();
+        }
+        let handoff = self
+            .frontend_leader
+            .as_ref()
+            .zip(self.checkpoint.as_ref())
+            .filter(|_| {
+                env::var_os("SKYFORGE_FRONTEND_HANDOFF").as_deref() != Some("late".as_ref())
+            })
+            .map(|(lock, checkpoint)| (lock.clone(), checkpoint.clone()));
         let trace = self.trace;
         if trace {
             eprintln!(
@@ -276,6 +288,7 @@ impl Callbacks for Driver {
                 trace,
                 link,
                 incremental_link,
+                handoff,
             })
         }));
     }
@@ -298,7 +311,7 @@ impl Callbacks for Driver {
                 .iter()
                 .any(|&krate| tcx.crate_dep_kind(krate).macros_only());
         }
-        if let Some(state) = &mut self.checkpoint {
+        if let Some(state) = &self.checkpoint {
             state.observe(tcx);
         }
         if self.trace {
@@ -329,6 +342,7 @@ struct Backend {
     link: Option<String>,
     inner: Box<dyn CodegenBackend>,
     trace: bool,
+    handoff: Option<(Arc<std::fs::File>, Arc<semantic::Checkpoint>)>,
 }
 
 impl CodegenBackend for Backend {
@@ -452,6 +466,19 @@ impl CodegenBackend for Backend {
         if self.trace {
             cpu::report("prelink");
         }
+        // The pinned rustc_interface::queries::Linker finalizes the
+        // incremental directory *before* entering this method. No working
+        // directory or native product is visible to a waiting compiler.
+        if let Some((lock, state)) = &self.handoff {
+            if sess.dcx().has_errors_or_delayed_bugs().is_none() {
+                if let Err(e) = state.publish(self.trace) {
+                    eprintln!("skyforge: semantic handoff failed: {e}");
+                } else if self.trace {
+                    eprintln!("skyforge: frontend handoff=prelink");
+                }
+            }
+            let _ = lock.unlock();
+        }
         let start = Instant::now();
         let slot = acquire_link(self.link.as_deref());
         let linking = Instant::now();
@@ -519,6 +546,13 @@ fn compile(
 ) -> (ExitCode, bool) {
     // A wrapper-managed invocation already owns a lease. Never queue it twice.
     let trace = env::var_os("SKYFORGE_TRACE").is_some();
+    // Wait before acquiring a scheduling lease. A waiting compiler must
+    // never consume a slot needed by the producer or its final link.
+    let frontend_leader = if link.is_none() {
+        semantic::elect(args, trace).map(Arc::new)
+    } else {
+        None
+    };
     let mut lease = None;
     if native && link.is_none() {
         let admission = trace.then(Instant::now);
@@ -558,6 +592,7 @@ fn compile(
         inputs: trace.then(Arc::default),
         checkpoint: None,
         reusable,
+        frontend_leader,
         link,
         start: Instant::now(),
         custom_slot: None,

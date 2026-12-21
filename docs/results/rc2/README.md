@@ -1,5 +1,67 @@
 # Windows 0.0.2 follow-up
 
+## Two simultaneous itoa edits with the prepared compiler
+
+Two disposable copies, one Cargo job per copy, logical CPUs 4, 6, 10 and
+12 on the Windows host. Both modes used Rust 1.100.1 MSVC and release
+incremental builds. The Skyforge arm used the experimental native driver
+and a shared frontend directory. Both arms had private Cargo output
+directories. We primed serially, then launched different edits concurrently
+in four alternating rounds. Each sample includes both CLI processes.
+Each copy has its own expected result. Test commands ran all 11 tests on
+one test thread per copy. For compile-only commands the harness verified
+the same binaries outside the timed wave.
+
+| Median, Cargo → Skyforge | Wall ms | Job CPU ms | Compiler CPU ms | Linker CPU ms | Peak private WS MiB | Peak private commit MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| [Compile only](copies-native.jsonl) | 546 → 316 | 969 → 594 | 531 → 438 | 195 → 102 | 130 → 92 | 369 → 385 |
+| [With tests](copies-test.jsonl) | 627 → 368 | 1047 → 633 | 555 → 469 | 219 → 94 | 137 → 95 | 375 → 387 |
+| [Compile only, one worker](copies-one.jsonl) | 511 → 325 | 977 → 648 | 508 → 508 | 219 → 70 | 137 → 77 | 378 → 363 |
+| [Compile only, periodic saves](copies-checkpoint.jsonl) | 537 → 315 | 1031 → 586 | 586 → 445 | 188 → 94 | 137 → 90 | 373 → 377 |
+
+Compile-only logical transfers were 43.0 → 8.4 MiB read and 8.3 → 4.1 MiB
+written. The two-worker run retained 45 MiB of private resident pages after
+an edit (one worker per copy retained 31 MiB). Summed peak working sets,
+including potentially duplicated shared pages, increased from 281 to 379 MiB.
+The controls vary between trials. These numbers measure the combined path.
+They cannot isolate the effect of sharing individual queries. See below for
+Job methodology, the fixture revision and the setup for LAUNCHER.
+
+```sh
+python tools/profile_processes.py --itoa target/probe-itoa --launcher LAUNCHER --frontend --copies 2 --cpus 4 6 10 12
+```
+
+Append `--run-tests`, `--one` or `--checkpoint` separately for the other rows.
+
+## Handing off finalized frontend state before linking
+
+Two cold compilers, 128 shared functions with closures, different function
+bodies and compile-time environment variables. Each executable was run and
+checked independently. A subsequent invalid edit had to fail with E0308.
+Each row uses two alternating trials per policy. CPU is the sum of the
+compiler process deltas around rustc, excluding linker children. The
+experiment bypasses scheduler admission to isolate the handoff.
+
+| Host | Control | Control → handoff wall ms | Control → handoff compiler CPU ms |
+| --- | --- | ---: | ---: |
+| [Windows, two CPUs](offer-early.jsonl) | Independent | 297.6 → 353.9 | 312.5 → 210.9 |
+| [Windows, one CPU](offer-contended.jsonl) | Independent | 551.3 → 488.1 | 265.6 → 242.2 |
+| [Windows, two CPUs](offer-late.jsonl) | Wait through link | 442.7 → 345.5 | 257.8 → 242.2 |
+| [Linux WSL, two CPUs](offer-linux-early.jsonl) | Independent | 172.4 → 251.4 | 170.2 → 115.2 |
+| [Linux WSL, two CPUs](offer-linux-late.jsonl) | Wait through link | 336.4 → 227.8 | 112.8 → 114.2 |
+
+The independent arms ran 264 type-check and 264 borrow-check providers.
+Both waiting policies ran 134 of each. Local optimized MIR providers
+went from 14 to 9. The handoff reduced elapsed time compared with
+waiting for the full link. On two CPUs it still delayed the wave compared
+with immediate independent compilation. Waiting remains opt-in.
+
+```sh
+python tools/check_frontend_flight.py --link --rounds 2 --cpus 6 12
+python tools/check_frontend_flight.py --link --rounds 2 --cpus 6 12 --late-control
+python tools/check_frontend_flight.py --link --rounds 2 --cpus 6
+```
+
 ## Repeated edits to a second generic function
 
 The fixture first changes a function with two concrete instantiations.

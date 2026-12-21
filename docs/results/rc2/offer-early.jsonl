@@ -1,0 +1,6 @@
+{"mode": "off", "iteration": 0, "link": true, "functions": 128, "wait_ms": 0, "wall_ms": 306.38, "processes_ms": [306, 299], "compiler_cpu_ms": 312.5, "waits_us": [], "restores": 0, "typeck": 264, "borrowck": 264, "local_mir": 14}
+{"mode": "join", "iteration": 0, "link": true, "functions": 128, "wait_ms": 2000, "wall_ms": 357.6, "processes_ms": [272, 357], "compiler_cpu_ms": 203.125, "waits_us": [142672], "restores": 1, "typeck": 134, "borrowck": 134, "local_mir": 9}
+{"mode": "join", "iteration": 1, "link": true, "functions": 128, "wait_ms": 2000, "wall_ms": 350.24, "processes_ms": [350, 277], "compiler_cpu_ms": 218.75, "waits_us": [145417], "restores": 1, "typeck": 134, "borrowck": 134, "local_mir": 9}
+{"mode": "off", "iteration": 1, "link": true, "functions": 128, "wait_ms": 0, "wall_ms": 288.79, "processes_ms": [289, 278], "compiler_cpu_ms": 312.5, "waits_us": [], "restores": 0, "typeck": 264, "borrowck": 264, "local_mir": 14}
+{"mode": "off", "median": {"wall_ms": 297.58500000000004, "compiler_cpu_ms": 312.5, "typeck": 264.0, "borrowck": 264.0, "local_mir": 14.0}}
+{"mode": "join", "median": {"wall_ms": 353.92, "compiler_cpu_ms": 210.9375, "typeck": 134.0, "borrowck": 134.0, "local_mir": 9.0}}

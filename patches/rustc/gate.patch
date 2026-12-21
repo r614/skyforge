@@ -15,7 +15,7 @@ diff --git a/driver/src/main.rs b/driver/src/main.rs
      remap_cwd: bool,
 +    early_slot: Option<gate::Slot>,
      inputs: Option<Arc<inputs::Stats>>,
-     checkpoint: Option<semantic::Checkpoint>,
+     checkpoint: Option<Arc<semantic::Checkpoint>>,
      reusable: bool,
 @@ -201,6 +203,10 @@
                  warm.unwrap_or_default()

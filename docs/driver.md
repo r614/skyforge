@@ -247,6 +247,31 @@ Run `python tools/rustc.py checkpoint` to race two publishers, restore into thre
 
 On Windows MSVC, `SKYFORGE_RUST_LLD=1` requests the bundled rust-lld when the project has no explicit linker or flavor. `SKYFORGE_LLD_JOBS` optionally caps its parallelism at 1 through 255. Both are experimental. A different linker can change output and compatibility. Use the ordinary toolchain for final validation.
 
+### Two cold frontend requests
+
+In the prepared component, `SKYFORGE_FRONTEND=1` or an explicit
+`SKYFORGE_FRONTEND_DIR` selects [query sharing](usage.md#reuse-a-prepared-session-across-commands).
+For simultaneous cold compilers, `SKYFORGE_FRONTEND_WAIT_MS` sets an optional
+1–2000 ms wait before requesting a scheduler slot. With no setting the
+compiler proceeds immediately. On a busy machine, a short wait can save
+frontend CPU. On idle cores, independent compilation can finish earlier.
+
+An OS file lock elects a potential producer in one of 64 empty lock files
+under the trusted project cache. This is just a scheduling hint. A collision
+can delay a cold start. The actual lookup still requires the matching
+compiler and options key. Every consumer runs rustc with its own inputs.
+Warm private histories take precedence. There is no cross-process sharing
+of compiler pointers or arenas.
+
+The pinned [rustc linker](https://github.com/rust-lang/rust/blob/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/compiler/rustc_interface/src/queries.rs#L102-L178)
+finalizes its incremental directory before calling the codegen backend's
+link method. With the wait enabled, Skyforge can publish the finalized
+graph and query cache at that point and release all readers before
+acquiring the link slot. The native link may still fail. Its exit code
+and artifacts remain independent. Only the two frontend files cross this
+boundary. With `SKYFORGE_FRONTEND_HANDOFF=late`, the publisher waits for
+a successful compiler exit. See the [paired measurements](results/rc2/README.md).
+
 ## Function-level reuse and incremental linking
 
 ### Isolating an edited function

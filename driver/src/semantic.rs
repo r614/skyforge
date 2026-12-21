@@ -10,6 +10,93 @@ use std::{
 
 const FILES: [&str; 2] = ["dep-graph.bin", "query-cache.bin"];
 
+/// Coordinate an explicitly requested cold start before rustc admission.
+/// This hash decides only who briefly waits. It never identifies artifacts.
+/// Readers still use the compiler's actual options hash and dependency graph.
+pub fn elect(args: &[String], trace: bool) -> Option<fs::File> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    use std::time::{Duration, Instant};
+
+    let root = PathBuf::from(env::var_os("SKYFORGE_FRONTEND_DIR")?);
+    let limit = env::var("SKYFORGE_FRONTEND_WAIT_MS")
+        .ok()?
+        .parse::<u64>()
+        .ok()
+        .filter(|n| (1..=2000).contains(n))?;
+    if !root.is_absolute()
+        || env::var_os("SKYFORGE_SESSION_DRIVER").as_deref() != Some("1".as_ref())
+        || !args.iter().any(|a| a == "--test")
+        || args.iter().any(|a| a.starts_with("--remap-path-prefix"))
+    {
+        return None;
+    }
+    let local = Path::new(args.iter().find_map(|s| {
+        s.strip_prefix("-C")
+            .unwrap_or(s)
+            .strip_prefix("incremental=")
+    })?);
+    if !local
+        .components()
+        .any(|part| part == std::path::Component::Normal("frontend-v1".as_ref()))
+        || fs::read_dir(local).is_ok_and(|mut entries| entries.next().is_some())
+    {
+        return None;
+    }
+    let name = args.windows(2).find(|pair| pair[0] == "--crate-name")?;
+    let mut hash = DefaultHasher::new();
+    (
+        env!("SKYFORGE_COMPILER_ID"),
+        &name[1],
+        args.iter()
+            .find(|s| s.starts_with("metadata=") || s.starts_with("-Cmetadata=")),
+    )
+        .hash(&mut hash);
+    // Bounded stripe count. Never unlink a lock file under open handles.
+    // An exited process releases ownership even after panic or termination.
+    let locks = root.join("flights-v1");
+    fs::create_dir_all(&locks).ok()?;
+    let path = locks.join(format!("{:02x}.lock", hash.finish() % 64));
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)
+        .ok()?;
+    match file.try_lock() {
+        Ok(()) => {
+            if trace {
+                eprintln!("skyforge: frontend flight=producer");
+            }
+            return Some(file);
+        }
+        Err(fs::TryLockError::WouldBlock) => {}
+        Err(_) => return None,
+    }
+    // All followers can proceed together on publication. Slow or failed
+    // producers only cost a bounded wait, followed by normal compilation.
+    let start = Instant::now();
+    let budget = Duration::from_millis(limit);
+    let outcome = loop {
+        match file.try_lock_shared() {
+            Ok(()) => break "released",
+            Err(fs::TryLockError::WouldBlock) => {}
+            Err(_) => return None,
+        }
+        let Some(left) = budget.checked_sub(start.elapsed()) else {
+            break "timeout";
+        };
+        std::thread::sleep(left.min(Duration::from_millis(2)));
+    };
+    if trace {
+        eprintln!(
+            "skyforge: frontend flight={outcome} wait_us={}",
+            start.elapsed().as_micros()
+        );
+    }
+    None
+}
+
 // Cargo selects a separate output namespace for this opt-in session mode.
 // Do not change path semantics in normal targets or for custom mappings.
 // This happens after rustc's option parser, but before building the SourceMap
@@ -56,7 +143,7 @@ fn frontend_store(config: &mut Config) -> Option<PathBuf> {
 
 pub struct Checkpoint {
     slot: PathBuf,
-    working: Option<PathBuf>,
+    working: std::sync::OnceLock<PathBuf>,
 }
 
 impl Checkpoint {
@@ -83,23 +170,28 @@ impl Checkpoint {
         } else {
             Some(Self {
                 slot,
-                working: None,
+                working: Default::default(),
             })
         }
     }
 
-    pub fn observe(&mut self, tcx: TyCtxt<'_>) {
+    pub fn observe(&self, tcx: TyCtxt<'_>) {
         if let Some(session) = tcx.incr_comp_session {
-            self.working = Some(session.new_session_directory.to_path_buf());
+            let _ = self
+                .working
+                .set(session.new_session_directory.to_path_buf());
         }
     }
 
     // The compiler has exited its global context and finalized the session.
     // Match the unique timestamp/random pair, never the newest directory.
     pub fn publish(&self, trace: bool) -> io::Result<()> {
-        let Some(work) = &self.working else {
+        let Some(work) = self.working.get() else {
             return Ok(());
         };
+        if self.slot.is_dir() {
+            return Ok(());
+        }
         let unit = work.parent().ok_or_else(invalid)?;
         let prefix = name(work)?.strip_suffix("working").ok_or_else(invalid)?;
         for entry in fs::read_dir(unit)? {

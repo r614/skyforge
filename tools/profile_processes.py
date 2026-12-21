@@ -1,5 +1,6 @@
-"""One checkout, one job, two Windows Jobs. Time separate CLI processes on itoa."""
+"""One or two itoa checkouts, one job each. Separate Windows Jobs per arm."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import multiprocessing
 import os
@@ -13,16 +14,27 @@ from profile_edit import limit_cpus
 from session_bench import Meter
 
 
-def measure(channel, command, tree, env):
+def measure(channel, command, trees, env):
     # Each observer owns its Job for the whole trial. This includes persistent
     # children but excludes the other arm, even during the host's idle window.
     from cpu_profile import CpuProfile
     meter = Meter(CpuProfile())
-    with channel:
-        while channel.recv():
+    def invoke(tree):
+        expected = None if "--no-run" in command else "test result: ok. 11 passed"
+        return run(command, tree, env, required_stdout=expected)[0]
+
+    with channel, ThreadPoolExecutor(max_workers=len(trees)) as pool:
+        while request := channel.recv():
             meter.start()
             try:
-                wall, _ = run(command, tree, env)
+                if len(trees) == 1 or request == "prime":
+                    # Keep cold setup serial. Its measurements are discarded.
+                    latencies = [invoke(tree) for tree in trees]
+                    wall = sum(latencies)
+                else:
+                    before = time.monotonic_ns()
+                    latencies = list(pool.map(invoke, trees))
+                    wall = (time.monotonic_ns() - before) / 1_000_000
             finally:
                 usage = meter.finish()
             cpu = usage["observed_cpu_us"]
@@ -36,7 +48,7 @@ def measure(channel, command, tree, env):
                           "retained_private", "retained_ws", "retained_private_ws"):
                 if field + "_bytes" in usage:
                     row[field + "_mib"] = usage[field + "_bytes"] / 2**20
-            channel.send((row, procs))
+            channel.send((row, procs, latencies))
 
 
 def profile(root, args):
@@ -48,7 +60,12 @@ def profile(root, args):
         env["PATH"] = os.environ["PATH"]
     if not args.one:
         env.pop("SKYFORGE_RUSTC_WORKERS")
-    edit = itoa(root, args.itoa.resolve())
+    trees = [root / f"copy-{i}" for i in range(args.copies)]
+    edits = []
+    for tree in trees:
+        tree.mkdir()
+        edits.append(itoa(tree, args.itoa.resolve()))
+    env.update(SKYFORGE_JOBS=str(args.copies), RUST_TEST_THREADS="1")
     observers = {}
     samples = {}
     try:
@@ -56,38 +73,48 @@ def profile(root, args):
             settings = dict(env)
             if name == "skyforge":
                 settings["SKYFORGE_PORT"] = str(compare.port())
+                if args.frontend:
+                    settings["SKYFORGE_FRONTEND_DIR"] = str(root / "queries")
             if name == "skyforge" and args.checkpoint:
                 settings.update(SKYFORGE_GRAPH_WRITES="checkpoint", SKYFORGE_CHECKPOINT_INTERVAL="3")
             if name == "skyforge" and args.hash_driver:
                 settings["SKYFORGE_PIN_DRIVER"] = "0"
             exe = cargo(settings) if name == "cargo" else args.launcher.resolve()
-            command = [exe, "test", "--release", "--frozen", "--test", "test", "--no-run"]
+            command = [exe, "test", "--release", "--frozen", "--test", "test"]
+            if not args.run_tests:
+                command.append("--no-run")
             caller, child = ctx.Pipe()
-            proc = ctx.Process(target=measure, args=(child, command, root, settings))
+            proc = ctx.Process(target=measure, args=(child, command, trees, settings))
             proc.start()
             child.close()
             observers[name] = (caller, proc)
         for n in range(5):
-            edit(n)
+            for i, edit in enumerate(edits):
+                edit(n + 100 * i)
             for name in list(observers) if n % 2 else reversed(observers):
                 for kind in ("edit", "unchanged"):
                     caller, _ = observers[name]
-                    caller.send(True)
+                    caller.send("wave" if n else "prime")
                     if not caller.poll(75):
                         raise TimeoutError(f"{name} observer did not report")
-                    row, procs = caller.recv()
+                    row, procs, latencies = caller.recv()
                     if not n:
                         continue
-                    if name == "skyforge" and not procs.get("skyforge-cargo"):
-                        raise RuntimeError("prepared Cargo missing from the Job")
-                    if name == "cargo" and not args.proxy and procs.get("cargo", 0) > 1:
+                    if name == "skyforge" and procs.get("skyforge-cargo", 0) < len(trees):
+                        raise RuntimeError(f"prepared Cargo missing from the Job: {procs}")
+                    if name == "cargo" and not args.proxy and procs.get("cargo", 0) > len(trees):
                         raise RuntimeError("unexpected second Cargo process on the direct path")
-                    if kind == "edit" and not any(k.startswith("rustc/") for k in procs):
+                    if kind == "edit" and sum(v for k, v in procs.items() if k.startswith("rustc/")) < len(trees):
                         raise RuntimeError(f"no compiler observed in {procs}")
                     samples.setdefault((name, kind), []).append(row)
                     print(json.dumps(dict(mode=name, kind=kind, round=n, processes=procs,
+                                          copies=len(trees), run_tests=args.run_tests, calls_ms=latencies,
+                                          cpus=args.cpus, frontend=args.frontend and name == "skyforge",
+                                          checkpoint=args.checkpoint and name == "skyforge",
                                           **{k: round(v, 3) for k, v in row.items()})), flush=True)
-                verify_itoa(root, env, name == "skyforge")
+                if not args.run_tests:
+                    for tree in trees:
+                        verify_itoa(tree, env, name == "skyforge")
         for (name, kind), rows in samples.items():
             result = {k: round(median(r[k] for r in rows), 3) for k in rows[0]}
             print(json.dumps(dict(mode=name, kind=kind, median=result)), flush=True)
@@ -105,6 +132,10 @@ if __name__ == "__main__":
     parser.add_argument("--itoa", type=Path, required=True)
     parser.add_argument("--proxy", action="store_true")
     parser.add_argument("--one", action="store_true", help="retain just one rustc worker")
+    parser.add_argument("--copies", type=int, choices=[1, 2], default=1,
+                        help="prime separately, then measure simultaneous divergent edits")
+    parser.add_argument("--run-tests", action="store_true", help="include the 11 tests in every timed command")
+    parser.add_argument("--frontend", action="store_true", help="seed from a shared rustc query store")
     parser.add_argument("--cpus", type=int, nargs="+", help="limit both arms to the same logical CPUs")
     parser.add_argument("--launcher", type=Path, default=FOLDER / ("skyforge" + SUFFIX))
     parser.add_argument("--checkpoint", action="store_true", help="use every third full save on the native driver")
