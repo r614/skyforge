@@ -33,9 +33,10 @@ pub(in super::super) fn reserve<'tcx>(
     if !supported(tcx) || env::var("SKYFORGE_CGU_ISOLATION").as_deref() == Ok("one") {
         return Vec::new();
     }
-    let automatic = match env::var("SKYFORGE_FUNCTIONS").as_deref() {
+    let mode = env::var("SKYFORGE_FUNCTIONS");
+    let automatic = match mode.as_deref() {
         Ok("1") => false,
-        Ok("auto") => true,
+        Ok("auto" | "single") => true,
         Err(env::VarError::NotPresent) if cfg!(skyforge_partition) => true,
         _ => return Vec::new(),
     };
@@ -46,30 +47,44 @@ pub(in super::super) fn reserve<'tcx>(
         return Vec::new();
     }
     let old = tcx.dep_graph.previous_work_products();
-    if old.is_empty() || (automatic && !units.iter().any(|unit| unit.items().len() >= MIN_ROOTS)) {
+    if old.is_empty() {
         return Vec::new();
     }
-    // At capacity let rustc choose one additional merge, using its normal
-    // inlining overlap heuristic. Leave very small explicit budgets alone.
-    let budget = if units.len() >= cap {
-        if cap < 4 {
-            return Vec::new();
-        }
-        1
-    } else {
-        (cap - units.len()).min(LIMIT)
-    };
     let previous = old
         .items()
         .filter_map(|(_, product)| family_key(&product.cgu_name))
         .into_sorted_stable_ord();
+    if automatic && previous.is_empty() && !units.iter().any(|unit| unit.items().len() > MIN_ROOTS)
+    {
+        return Vec::new();
+    }
+    // Limit displacement at a full partition. Grow by at most one merge
+    // per edit and leave at least three quarters of the budget to rustc.
+    let single = mode.as_deref() == Ok("single");
+    let budget = if units.len() >= cap {
+        if cap < 4 {
+            return Vec::new();
+        }
+        (cap / 4).min(LIMIT).min(previous.len() + 1)
+    } else {
+        (cap - units.len()).min(LIMIT)
+    };
+    let budget = if single { 1 } else { budget };
     let entry = tcx.entry_fn(()).map(|(id, _)| id);
     let mut candidates = Vec::new();
     for (index, unit) in units.iter().enumerate() {
         if unit.items().len() < 2 {
             continue;
         }
+        // A retained placement and a new red definition can belong to
+        // the same original unit. Keep both without collecting every
+        // dirty monomorphization in large builds.
         let mut best: Option<Candidate> = None;
+        let start = candidates.len();
+        let can_split = !automatic || unit.items().len() > MIN_ROOTS;
+        if !can_split && previous.is_empty() {
+            continue;
+        }
         for (&item, data) in unit.items() {
             let MonoItem::Fn(instance) = item else {
                 continue;
@@ -82,13 +97,13 @@ pub(in super::super) fn reserve<'tcx>(
             }
             let key = u128::from_le_bytes(tcx.def_path_hash(id).0.to_le_bytes());
             let retained = previous.binary_search(&key).is_ok();
-            if best
-                .as_ref()
-                .is_some_and(|b| (!b.retained, b.key) <= (!retained, key))
-            {
-                continue;
-            }
             if !retained {
+                if !can_split
+                    || candidates.len() - start >= budget
+                    || best.as_ref().is_some_and(|b| b.key <= key)
+                {
+                    continue;
+                }
                 let node = DepNode::construct(
                     tcx,
                     tcx.query_system.query_vtables.optimized_mir.dep_kind,
@@ -106,14 +121,21 @@ pub(in super::super) fn reserve<'tcx>(
             {
                 continue;
             }
-            best = Some(Candidate {
+            let candidate = Candidate {
                 index,
                 id,
                 key,
                 retained,
-            });
+            };
+            if !retained {
+                best = Some(candidate);
+            } else if !candidates[start..].iter().any(|c: &Candidate| c.key == key) {
+                candidates.push(candidate);
+            }
         }
-        candidates.extend(best);
+        if candidates.len() - start < budget {
+            candidates.extend(best);
+        }
     }
     candidates.sort_unstable_by_key(|c| (!c.retained, c.key, c.index));
     let mut reserved = Vec::new();

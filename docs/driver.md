@@ -251,15 +251,19 @@ On Windows MSVC, `SKYFORGE_RUST_LLD=1` requests the bundled rust-lld when the pr
 
 ### Isolating an edited function
 
-In optimized incremental test sessions the prepared driver can split
-one ordinary function per large home unit into a dedicated codegen unit
-before rustc internalizes symbols. Its generic instances move together.
+In optimized incremental test sessions the prepared driver can give edited
+functions dedicated codegen units before rustc internalizes symbols. Each
+definition's generic instances move together. A second edit in the same
+original unit can earn a separate slot without evicting the first.
 The [partition hook](../patches/rustc/families.rs) checks for a changed
 optimized MIR node, follows rustc's inline edges on both sides of the
 split and preserves the unit name across edits using the definition hash.
-The default threshold is 64 other roots. Up to four spare units can be
-used. With a full budget of at least four units, one slot can be reclaimed
-by merging two groups. The total stays within rustc's requested limit.
+The default threshold for a new placement is 64 other roots. The driver
+considers one new definition per original unit per revision, retaining
+existing placements first. It uses up to four spare units. When full,
+it can merge one additional pair of groups per revision, reserving at
+most a quarter of the total budget and at most four units. The total
+stays within rustc's requested limit.
 
 The previous name is only a placement hint. Rustc validates the current
 dependencies and LLVM checks ThinLTO imports. The first split costs extra
@@ -268,6 +272,8 @@ work and edits to inlined code can still invalidate consumers. Use
 Run `python tools/check_functions.py --units 8` for the saturated case and
 `--units 32` for the spare case. Each test runs the resulting executable,
 edits a neighbor and checks object identity, timestamps and contents.
+Add `--neighbors` to compare repeated edits in a second function with
+the one-slot control (`SKYFORGE_FUNCTIONS=single`).
 
 ### Other driver experiments
 

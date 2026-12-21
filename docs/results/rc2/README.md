@@ -1,5 +1,38 @@
 # Windows 0.0.2 follow-up
 
+## Repeated edits to a second generic function
+
+The fixture first changes a function with two concrete instantiations.
+It then edits a second function in the same original codegen unit five
+times. The table compares keeping one isolated definition to keeping both.
+Each cell shows median ms for four warm follow-up edits. All outputs ran
+against independent oracles. Both arms use rustc's normal optimization
+settings and the same prepared driver. These are direct compiler times.
+
+| Platform | CGU cap | One slot | Automatic | Backend submit + join, one → automatic |
+| --- | ---: | ---: | ---: | ---: |
+| Windows MSVC | 8 | 204 | 153.5 | 61.4 → 19.4 |
+| Windows MSVC | 32 | 202 | 166.5 | 61.3 → 25.6 |
+| Linux GNU under WSL | 8 | 202.5 | 196.5 | 23.4 → 7.0 |
+| Linux GNU under WSL | 32 | 193.5 | 174.5 | 23.1 → 6.5 |
+
+Both platforms used logical CPUs 6 and 12 as reported by the guest or
+host. The first split for the neighbor at cap 8 cost 235 vs 203 ms on
+Windows. Later edits replaced one 462–465 byte object instead of roughly
+18.5 KB. The first function's object survived with its original file
+identity, timestamp and bytes. Renaming the first function removed its
+old placement. An earlier unrestricted WSL run at cap 8 regressed from
+179 to 256.5 ms despite shorter backend intervals. Treat the wall times
+as sensitive to scheduling and link variance.
+
+```sh
+python tools/check_functions.py --units 8 --neighbors --cpus 6 12
+python tools/check_functions.py --units 32 --neighbors --cpus 6 12
+```
+
+Use Python with `psutil==7.1.3` for `--cpus`. On Linux the measurements
+used `taskset -c 6,12` before the command and omitted `--cpus`.
+
 ## Where a 296 ms edit went
 
 Using the same itoa edit as below, we traced a new [296 ms

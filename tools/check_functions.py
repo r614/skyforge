@@ -31,21 +31,24 @@ fn check() {{
 """
 
 
-def probe(root, units, count=128):
+def probe(root, units, count=128, neighbors=False, driver=None):
     env = dict(environment(), SKYFORGE_BACKEND_JOBS="2", SKYFORGE_TEST_RUNTIME="1",
                SKYFORGE_SESSION_DRIVER="1", SKYFORGE_LLD_JOBS="1")
-    driver = FOLDER / ("skyforge-rustc" + SUFFIX)
+    driver = driver.resolve() if driver else FOLDER / ("skyforge-rustc" + SUFFIX)
     original = {}
-    times = {"off": [], "auto": []}
-    backend = {"off": [], "auto": []}
+    control = "single" if neighbors else "off"
+    repeated = range(3, 7) if neighbors else range(2, 6)
+    times = {control: [], "auto": []}
+    backend = {control: [], "auto": []}
+    primary = {}
     for step in range(8):
-        delta = min(step, 5)
-        neighbor = int(step >= 6)
+        delta = min(step, 1 if neighbors else 5)
+        neighbor = max(0, min(step, 6) - 1) if neighbors else int(step >= 6)
         source = program(delta, count, neighbor)
         if step == 7:
             source = source.replace("changed", "renamed")
         (root / "lib.rs").write_text(source)
-        for mode in (("off", "auto") if step % 2 else ("auto", "off")):
+        for mode in ((control, "auto") if step % 2 else ("auto", control)):
             if step >= 6 and mode == "off":
                 continue
             out = root / mode
@@ -54,7 +57,8 @@ def probe(root, units, count=128):
             args = [driver, "--test", "lib.rs", "--crate-name", "families",
                     "-Copt-level=3", f"-Ccodegen-units={units}",
                     f"-Cincremental={cache}", "--out-dir", out]
-            ms, log = run(args, root, dict(env, SKYFORGE_FUNCTIONS="0") if mode == "off" else env)
+            child = env if mode == "auto" else dict(env, SKYFORGE_FUNCTIONS="0" if mode == "off" else mode)
+            ms, log = run(args, root, child)
             expected = 0
             for i in range(count):
                 value = 3 * (i + 1 + (neighbor if i == 0 else 0))
@@ -74,19 +78,30 @@ def probe(root, units, count=128):
             print(mode, step, ms, "ms", "submit + join", span, "new objects", len(dirty),
                   "bytes", sum((directory / n).stat().st_size for n in dirty),
                   row.group() if row else "")
+            dedicated = {n for n in current if n.startswith("sff1") and n.endswith(".o")}
             if mode == "off" or not step:
                 assert not any(n.startswith("sff1") for n in current)
             elif step == 7:
-                assert not any(n.startswith("sff1") and n in current for n in previous)
-            elif step == 6:
-                assert any(n.startswith("sff1") and n.endswith(".o") and value == current.get(n)
-                           for n, value in previous.items())
+                assert primary[mode] not in current, dedicated
+                if mode == "auto":
+                    assert dedicated.intersection(previous), dedicated
+            elif step >= (2 if neighbors else 6):
+                assert len(dedicated) == (2 if mode == "auto" else 1), log
+                first = primary[mode]
+                assert previous[first] == current[first], dirty
+                if mode == "auto":
+                    assert (dedicated - {first}).issubset(dirty), dirty
+                    if units == 8:
+                        assert "group_count=6 plan_reused=1" in log, log
+                    if neighbors and step > 2:
+                        assert len(dirty) == 1, dirty
             else:
+                primary[mode], = dedicated
                 assert row and row.groups() == ("1", str(int(delta > 1)), "2"), log
                 assert any(n.startswith("sff1") for n in dirty), dirty
                 if units == 8:
                     assert "group_count=7 plan_reused=1" in log, log
-            if 2 <= step <= 5:
+            if step in repeated:
                 times[mode].append(ms)
                 backend[mode].append(span)
                 if mode == "auto":
@@ -99,6 +114,12 @@ def probe(root, units, count=128):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--units", type=int, choices=[8, 32], default=32)
+    parser.add_argument("--neighbors", action="store_true", help="edit two definitions in one home unit")
+    parser.add_argument("--driver", type=Path)
+    parser.add_argument("--cpus", type=int, nargs="+")
     args = parser.parse_args()
+    if args.cpus:
+        from profile_edit import limit_cpus
+        limit_cpus(args.cpus)
     with tempfile.TemporaryDirectory() as tmp:
-        probe(Path(tmp), args.units)
+        probe(Path(tmp), args.units, neighbors=args.neighbors, driver=args.driver)

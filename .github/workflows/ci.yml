@@ -74,6 +74,7 @@ jobs:
         if: runner.os == 'Linux'
       - run: python tools/check_functions.py
       - run: python tools/check_functions.py --units 8
+      - run: python tools/check_functions.py --units 8 --neighbors
       - run: cargo test --locked --test share prepared_driver_reuses_objects_in_a_late_checkout
         env:
           RUSTUP_TOOLCHAIN: '1.100.1'

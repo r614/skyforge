@@ -77,15 +77,14 @@ fn read<'tcx>(
     if products.len() != tcx.sess.codegen_units().as_usize() {
         return None;
     }
-    // A saturated partition can have one dedicated function outside its
-    // merge plan. Verify that product separately. The remaining names must
-    // still reproduce the entire recorded layout.
-    let dedicated = products.items().any(|(id, wp)| {
+    // Dedicated function objects live outside the merge plan. Check each
+    // identity before subtracting it from the prior group's count.
+    let dedicated = products.items().filter(|(id, wp)| {
         isolation::family_key(&wp.cgu_name).is_some()
-            && *id == WorkProductId::from_cgu_name(&wp.cgu_name)
-    });
-    let previous_cap = products.len() - usize::from(dedicated);
-    if previous_cap.abs_diff(cap) > 1 {
+            && **id == WorkProductId::from_cgu_name(&wp.cgu_name)
+    }).count();
+    let previous_cap = products.len() - dedicated;
+    if previous_cap.abs_diff(cap) > 4 {
         return None;
     }
     let local = hint(old.join(if named { NAMED } else { FILE }));
@@ -122,11 +121,12 @@ fn read<'tcx>(
     let size = |group: &Vec<u16>| {
         group.iter().map(|&id| units[id as usize].size_estimate()).sum::<usize>()
     };
-    if previous_cap > cap {
+    while layout.len() > cap {
         let smallest = layout.iter().enumerate().min_by_key(|(_, g)| size(g))?.0;
         let extra = layout.remove(smallest);
         layout.iter_mut().min_by_key(|g| size(g))?.extend(extra);
-    } else if previous_cap < cap {
+    }
+    while layout.len() < cap {
         let item = layout.iter_mut().filter(|g| g.len() > 1)
             .min_by_key(|g| size(g))?.pop()?;
         layout.push(vec![item]);
