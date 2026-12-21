@@ -22,6 +22,7 @@ thread_local! {
     static AGAIN: Cell<bool> = const { Cell::new(false) };
     static SINCE: Cell<Option<Instant>> = const { Cell::new(None) };
     static CYCLE: Cell<u64> = const { Cell::new(0) };
+    static PARKED: RefCell<Option<executor::Parked>> = const { RefCell::new(None) };
 }
 
 pub fn begin() {
@@ -137,16 +138,33 @@ pub(crate) fn run<'gctx>(
         crate::diagnostics::rules::PARSE_PASS_RULES,
     )?);
     let bcx = ops::create_bcx(ws, options, &interner, None)?;
+    // Never add --offline or --locked to a developer's command. Cargo may
+    // need to consult the network or rewrite Cargo.lock. Only path-only
+    // workspaces with a captured, unchanged lockfile can avoid resolution
+    // without both flags. Check optional dependencies as well.
+    let detached = std::env::var_os("SKYFORGE_INTERNAL_READY").is_some();
+    let frozen = gctx.offline_flag().is_some() && gctx.locked_flag().is_some();
+    let retain_graph = frozen
+        || (detached
+            && bcx
+                .packages
+                .package_ids()
+                .all(|id| id.source_id().is_path())
+            && ws.members().chain(bcx.packages.packages()).all(|pkg| {
+                pkg.dependencies()
+                    .iter()
+                    .all(|dep| dep.source_id().is_path())
+            }));
     let guard = start.and_then(|start| {
         ensure!(
-            gctx.offline_flag().is_some() && gctx.locked_flag().is_some(),
+            frozen || detached,
             "graph reuse needs --frozen or --offline --locked"
         );
         start.finish(&bcx)
     });
     if let Err(err) = &guard {
         eprintln!("skyforge: rebuilding graph on each request ({err:#})");
-    } else {
+    } else if retain_graph {
         // A locked, offline graph already owns the selected packages. Cargo's
         // sparse index still holds the raw records for every other version.
         // Its in-memory invalidation leaves the on-disk cache intact. If a
@@ -161,9 +179,10 @@ pub(crate) fn run<'gctx>(
         }
     }
     crate::workspace::gc::auto_gc(gctx);
-    let pool = Arc::new(executor::Pool::new(&bcx, trace, guard.is_ok())?);
+    let mut pool = executor::Pool::new(&bcx, trace, guard.is_ok(), retain_graph)?;
+    let mut server = PARKED.take().and_then(|idle| pool.resume(idle, bcx.jobs()));
+    let pool = Arc::new(pool);
     let exec: Arc<dyn Executor> = pool.clone();
-    let mut server = None;
     let mut reuse = false;
     loop {
         let cycle = CYCLE.get() + 1;
@@ -185,6 +204,15 @@ pub(crate) fn run<'gctx>(
                 guard.as_ref().unwrap().check()
             };
             match validate() {
+                Ok(_) if !retain_graph => {
+                    // Release Cargo's locks and rebuild the entire context.
+                    // The new graph must qualify the same slots independently.
+                    if let Some(server) = server.take() {
+                        PARKED.replace(Some(pool.park(bcx.jobs(), server)));
+                    }
+                    AGAIN.set(true);
+                    return Ok(());
+                }
                 Ok(outcome) => checks = outcome,
                 Err(reason) => {
                     if trace {
@@ -245,7 +273,9 @@ pub(crate) fn run<'gctx>(
         }
         if let Some(dir) = std::env::var_os("SKYFORGE_INTERNAL_READY") {
             // Separate channel: diagnostics are never a success signal.
-            io::stderr().flush().context("flushing session diagnostics")?;
+            io::stderr()
+                .flush()
+                .context("flushing session diagnostics")?;
             std::fs::File::create_new(std::path::Path::new(&dir).join("complete"))?;
         } else {
             eprintln!("skyforge: ready cycle={cycle}");

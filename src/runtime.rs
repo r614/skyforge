@@ -11,6 +11,11 @@ use std::{
 
 const BUNDLE: Option<&str> = option_env!("SKYFORGE_BUNDLE_HOST");
 const MARKER: &str = "skyforge-partition-v2";
+const SESSION: &str = "skyforge-session-v1";
+
+pub fn prepared() -> bool {
+    env::current_exe().is_ok_and(|exe| component(&exe).join(SESSION).is_file())
+}
 
 fn installed(exe: &Path) -> PathBuf {
     exe.with_file_name(concat!(".skyforge-compiler-", env!("CARGO_PKG_VERSION")))
@@ -151,6 +156,14 @@ pub fn cargo(args: &[OsString]) -> io::Result<Command> {
 // One foreground session fixes the invocation and environment. Do all
 // toolchain checks once, before Cargo loads the workspace or runs any code.
 pub fn session(args: &[OsString]) -> io::Result<Command> {
+    checked_session(args, false)
+}
+
+pub fn persistent_session(args: &[OsString]) -> io::Result<Command> {
+    checked_session(args, variable("SKYFORGE_PERSIST").is_none())
+}
+
+fn checked_session(args: &[OsString], automatic: bool) -> io::Result<Command> {
     const REV: &str = "commit-hash: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf";
     const CARGO_REV: &str = "commit-hash: 3acc79c0c841844675bc53a605922dbfc441e750";
     if args.first().map(OsString::as_os_str) != Some(OsStr::new("test")) {
@@ -183,26 +196,100 @@ pub fn session(args: &[OsString]) -> io::Result<Command> {
     }
     let sysroot = match direct_sysroot(&root) {
         Some(path) => path,
+        None if automatic => return Err(io::Error::other("no matching prepared toolchain")),
         None => probe_sysroot(args, REV, CARGO_REV)?,
     };
     session_command(args, fork, driver, sysroot)
 }
 
-// Never walk past a proxy or search for a different toolchain. Both tools
-// must come from the exact installation checked when building this component.
+// Never walk past a compiler or wrapper to find a more convenient match.
+// Ask rustup for the current directory's selection on every invocation.
 fn direct_sysroot(root: &Path) -> Option<PathBuf> {
-    let bin = env::split_paths(&env::var_os("PATH")?).next()?;
-    if !bin.is_absolute() || bin.file_name()? != "bin" {
+    let rustc = path_tool("rustc")?;
+    let cargo = match variable("CARGO") {
+        Some(path) if Path::new(&path).is_absolute() => PathBuf::from(path),
+        Some(_) => return None,
+        None => path_tool("cargo")?,
+    };
+    if let Some(path) = verified(root, &rustc, &cargo) {
+        return Some(path);
+    }
+    let proxy = rustc.with_file_name(binary("rustup"));
+    if !alias(&rustc, &proxy)? {
         return None;
     }
-    let cargo = bin.join(binary("cargo"));
-    if variable("CARGO").is_some_and(|v| Path::new(&v) != cargo) {
+    let which = |tool: &str| {
+        let output = Command::new(&proxy)
+            .env("RUSTUP_AUTO_INSTALL", "0")
+            .args(["which", tool])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let path = PathBuf::from(std::str::from_utf8(&output.stdout).ok()?.trim_end());
+        path.is_absolute().then_some(path)
+    };
+    if cargo.parent() == proxy.parent() {
+        if !alias(&cargo, &proxy)? {
+            return None;
+        }
+        let (compiler, selected) = std::thread::scope(|scope| {
+            let child = std::thread::Builder::new()
+                .spawn_scoped(scope, || which("cargo"))
+                .ok()?;
+            let compiler = which("rustc");
+            let selected = child.join().ok()?;
+            Some((compiler?, selected?))
+        })?;
+        return verified(root, &compiler, &selected);
+    }
+    // A Cargo subcommand may already receive the resolved CARGO path.
+    verified(root, &which("rustc")?, &cargo)
+}
+
+fn path_tool(name: &str) -> Option<PathBuf> {
+    let file = binary(name);
+    for dir in env::split_paths(&env::var_os("PATH")?) {
+        if !dir.is_absolute() {
+            return None;
+        }
+        let tool = dir.join(&file);
+        match tool.symlink_metadata() {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Ok(_) => return Some(tool),
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn alias(left: &Path, right: &Path) -> Option<bool> {
+    #[cfg(windows)]
+    {
+        use crate::storage::{file_info, FileId};
+        let left = fs::File::open(left).ok()?;
+        let right = fs::File::open(right).ok()?;
+        let id = file_info(&left).ok()?.0;
+        Some(id != FileId::default() && id == file_info(&right).ok()?.0)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let a = left.metadata().ok()?;
+        let b = right.metadata().ok()?;
+        Some(a.ino() != 0 && (a.dev(), a.ino()) == (b.dev(), b.ino()))
+    }
+    #[cfg(not(any(windows, unix)))]
+    None
+}
+
+fn verified(root: &Path, rustc: &Path, cargo: &Path) -> Option<PathBuf> {
+    let bin = rustc.parent()?;
+    if cargo.parent()? != bin || bin.file_name()? != "bin" {
         return None;
     }
-    for (name, tool) in [
-        (MARKER, bin.join(binary("rustc"))),
-        ("skyforge-session-v1", cargo),
-    ] {
+    for (name, tool) in [(MARKER, rustc), (SESSION, cargo)] {
         let record = fs::read_to_string(root.join(name)).ok()?;
         let meta = tool.symlink_metadata().ok()?;
         if !meta.is_file()

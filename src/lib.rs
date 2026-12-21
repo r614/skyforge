@@ -38,7 +38,7 @@ Examples:
 Set SKYFORGE_JOBS to cap active compiler wrappers across builds.
 Set SKYFORGE_ADAPTIVE=1 to reduce concurrency under pressure on Windows or Linux.
 Set SKYFORGE_REPEAT=1 to repeat compatible interactive frozen tests in a prepared session.
-Set SKYFORGE_PERSIST=1 for repeat invocations of test --frozen --no-run on trusted projects.
+Prepared components retain compatible test --no-run sessions. Set SKYFORGE_PERSIST=0 to disable.
 Set SKYFORGE_FRONTEND=1 to share rustc query checkpoints across prepared sessions.
 The coordinator starts on demand and stops after 10 seconds idle.
 For ordinary cargo commands set RUSTC_WRAPPER=cargo-skyforge.
@@ -135,8 +135,10 @@ fn subcommand(args: &[OsString]) -> io::Result<ExitCode> {
         }
         _ => {}
     }
-    if args[0] == "test" && repeatable(args) && persistent::enabled(args) {
-        return persistent::run(args);
+    if args[0] == "test" && repeatable(args) {
+        if let Some(result) = persistent::try_run(args) {
+            return result;
+        }
     }
     if args[0] == "test"
         && variable("SKYFORGE_REPEAT").as_deref() == Some(OsStr::new("1"))
@@ -243,10 +245,16 @@ fn repeatable(args: &[OsString]) -> bool {
     // Keep automatic entry deliberately narrow. In particular, never
     // interpret a test-harness argument as a Cargo option.
     let mut frozen = false;
+    let mut locked = false;
+    let mut offline = false;
+    let mut no_run = false;
     let mut flags = args[1..].iter();
     while let Some(arg) = flags.next() {
         match arg.to_str() {
             Some("--frozen") => frozen = true,
+            Some("--locked") => locked = true,
+            Some("--offline") => offline = true,
+            Some("--no-run") => no_run = true,
             Some("--test") => {
                 if !flags.next().and_then(|a| a.to_str()).is_some_and(|s| {
                     !s.is_empty()
@@ -257,11 +265,11 @@ fn repeatable(args: &[OsString]) -> bool {
                     return false;
                 }
             }
-            Some("--release" | "--no-run" | "--lib" | "--workspace") => {}
+            Some("--release" | "--lib" | "--workspace" | "--tests") => {}
             _ => return false,
         }
     }
-    frozen
+    frozen || (offline && locked) || no_run
 }
 
 #[test]
@@ -275,6 +283,11 @@ fn automatic_sessions_require_frozen_foreground_options() {
         )
     };
     assert!(eligible("test --release --frozen --lib --no-run"));
+    assert!(eligible("test --release --no-run"));
+    assert!(eligible("test --offline --locked --tests"));
+    assert!(eligible("test --locked --no-run"));
+    assert!(!eligible("test --locked"));
+    assert!(!eligible("test -- --no-run"));
     assert!(!eligible("test --release"));
     assert!(!eligible("test -- --frozen"));
     assert!(eligible("test --frozen --test integration_suite --no-run"));

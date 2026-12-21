@@ -1,6 +1,7 @@
-//! Opt-in frozen no-run sessions. Only the original process creates the
+//! Prepared no-run sessions. Only the original process creates the
 //! Cargo command. Later requests can ask for another cycle, never supply
 //! arguments, environment, source data or executable paths to that command.
+mod watch;
 use crate::{fingerprint, runtime, variable};
 use std::{
     env,
@@ -9,18 +10,19 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     process::{self, Command, ExitCode, Stdio},
-    thread,
     time::{Duration, Instant, SystemTime},
 };
+use watch::Watch;
 
-pub fn enabled(args: &[OsString]) -> bool {
-    variable("SKYFORGE_PERSIST").as_deref() == Some(OsStr::new("1"))
-        && args.iter().any(|a| a == "--no-run")
+fn enabled(args: &[OsString]) -> bool {
+    args.iter().any(|a| a == "--no-run")
         && !runtime::bundled()
         && !crate::share::enabled()
         && variable("SKYFORGE_SYSTEM").is_none()
         && variable("SKYFORGE_SESSION_DRIVER").is_none()
         && variable("CARGO_MAKEFLAGS").is_none()
+        && variable("SKYFORGE_INTERNAL_READY").is_none()
+        && variable("SKYFORGE_PERSIST").is_none_or(|v| v == "1")
 }
 
 fn root() -> io::Result<PathBuf> {
@@ -67,23 +69,48 @@ fn key(args: &[OsString], cmd: &Command) -> io::Result<String> {
     Ok(format!("{:016x}", fingerprint(identity)))
 }
 
-const POLL: Duration = Duration::from_millis(8);
 #[cfg(windows)]
 use crate::broker::windows::Host;
 #[cfg(not(windows))]
 use process::Child as Host;
 
-pub fn run(args: &[OsString]) -> io::Result<ExitCode> {
-    let cmd = runtime::session(args)?;
-    if !Path::new(cmd.get_program())
-        .with_file_name("skyforge-session-v1")
-        .is_file()
-    {
-        // Older prepared components lack the independent completion signal.
-        let mut cmd = cmd;
-        return Ok(crate::exit(cmd.stdin(Stdio::null()).status()?));
+// Only fall back before dispatch. An ambiguous response after sending the
+// request is an error, never permission to run a build script twice.
+pub fn try_run(args: &[OsString]) -> Option<io::Result<ExitCode>> {
+    if !enabled(args) || !runtime::prepared() {
+        return None;
     }
-    let root = root()?;
+    let explicit = variable("SKYFORGE_PERSIST").is_some();
+    if !explicit
+        && ([
+            "RUSTC",
+            "RUSTDOC",
+            "RUSTC_WORKSPACE_WRAPPER",
+            "CARGO_BUILD_RUSTC",
+            "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+            "SKYFORGE_INNER_WRAPPER",
+            "CARGO_BUILD_TARGET",
+            "RUSTFLAGS",
+            "CARGO_ENCODED_RUSTFLAGS",
+            "RUSTC_BOOTSTRAP",
+            "SKYFORGE_REPEAT",
+        ]
+        .iter()
+        .any(|key| variable(key).is_some())
+            || !crate::config::automatic_session())
+    {
+        return None;
+    }
+    let cmd = match runtime::persistent_session(args) {
+        Ok(cmd) => cmd,
+        Err(error) if explicit => return Some(Err(error)),
+        Err(_) => return None,
+    };
+    let root = root().ok()?;
+    Some(run(args, cmd, root))
+}
+
+fn run(args: &[OsString], cmd: Command, root: PathBuf) -> io::Result<ExitCode> {
     let prefix = format!("{}-", key(args, &cmd)?);
     // An atomic rename claims exactly one idle process. Concurrent callers
     // use a fresh foreground invocation instead of racing the same pipe.
@@ -109,12 +136,14 @@ pub fn run(args: &[OsString]) -> io::Result<ExitCode> {
             continue;
         }
         // The last client can start a new process before the host has
-        // consumed its acknowledgement. Allow two polls for that handoff.
+        // consumed its acknowledgement. Register before checking the file
+        // so that a fast response cannot be missed.
+        let mut changes = Watch::new(&dir);
         let idle = dir.join("idle");
         let request = dir.join("request");
         for attempt in 0..3 {
             if attempt > 0 {
-                thread::sleep(POLL);
+                changes.wait(Duration::from_millis(8));
             }
             if fs::rename(&idle, &request).is_err() {
                 continue;
@@ -122,7 +151,7 @@ pub fn run(args: &[OsString]) -> io::Result<ExitCode> {
             if variable("SKYFORGE_TRACE").is_some() {
                 eprintln!("skyforge: resumed prepared session");
             }
-            return receive(&dir, None);
+            return receive(&dir, None, changes);
         }
         busy = true;
     }
@@ -151,10 +180,11 @@ pub fn run(args: &[OsString]) -> io::Result<ExitCode> {
         }
         host.spawn()?
     };
-    receive(&root.join(format!("{prefix}{nonce}")), Some(child))
+    let dir = root.join(format!("{prefix}{nonce}"));
+    receive(&dir, Some(child), Watch::new(&dir))
 }
 
-fn receive(dir: &Path, mut child: Option<Host>) -> io::Result<ExitCode> {
+fn receive(dir: &Path, mut child: Option<Host>, mut changes: Watch) -> io::Result<ExitCode> {
     let mut alive = Instant::now();
     loop {
         if let Ok(status) = fs::read_to_string(dir.join("result")) {
@@ -183,7 +213,7 @@ fn receive(dir: &Path, mut child: Option<Host>) -> io::Result<ExitCode> {
             }
             alive = Instant::now();
         }
-        thread::sleep(POLL);
+        changes.wait(Duration::from_millis(100));
     }
 }
 
@@ -199,7 +229,7 @@ pub fn host(nonce: &OsStr, args: &[OsString]) -> io::Result<ExitCode> {
     {
         return Err(io::Error::other("invalid host"));
     }
-    let mut cmd = runtime::session(args)?;
+    let mut cmd = runtime::persistent_session(args)?;
     let dir = root()?.join(format!("{}-{nonce}", key(args, &cmd)?));
     fs::create_dir(&dir)?;
     let result = serve(&dir, &mut cmd);
@@ -208,10 +238,11 @@ pub fn host(nonce: &OsStr, args: &[OsString]) -> io::Result<ExitCode> {
 }
 
 fn serve(dir: &Path, cmd: &mut Command) -> io::Result<()> {
+    let mut changes = Watch::new(dir);
     let alive = dir.join("alive");
     File::create_new(&alive)?;
     let mut tick = Instant::now();
-    let mut pause = || -> io::Result<()> {
+    let mut pause = |timeout| -> io::Result<()> {
         if tick.elapsed() >= Duration::from_secs(1) {
             File::options()
                 .write(true)
@@ -219,7 +250,7 @@ fn serve(dir: &Path, cmd: &mut Command) -> io::Result<()> {
                 .set_modified(SystemTime::now())?;
             tick = Instant::now();
         }
-        thread::sleep(POLL);
+        changes.wait(timeout);
         Ok(())
     };
     let out = File::options()
@@ -252,13 +283,13 @@ fn serve(dir: &Path, cmd: &mut Command) -> io::Result<()> {
                 // certify a successful build, even for an older Cargo fork.
                 break status.code().filter(|n| (1..=255).contains(n)).unwrap_or(1);
             }
-            pause()?;
+            pause(Duration::from_millis(64))?;
         };
         fs::write(dir.join("pending"), status.to_string())?;
         fs::rename(dir.join("pending"), &result)?;
         let start = Instant::now();
         while result.exists() && start.elapsed() < Duration::from_secs(10) {
-            pause()?;
+            pause(Duration::from_millis(500))?;
         }
         if status != 0 || cycle == 32 || result.exists() {
             break;
@@ -283,7 +314,7 @@ fn serve(dir: &Path, cmd: &mut Command) -> io::Result<()> {
                 cargo.wait()?;
                 return Ok(());
             }
-            pause()?;
+            pause(Duration::from_millis(500))?;
         }
         fs::remove_file(&request)?;
         cargo.stdin.as_mut().unwrap().write_all(b"\n")?;

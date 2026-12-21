@@ -45,6 +45,14 @@ struct Slot {
     idle: Mutex<Option<(Identity, Worker)>>,
 }
 
+// Carry only eligible idle compilers across a fresh Cargo resolution. The
+// old registry cache, graph and compiler routing decisions stay behind.
+pub(super) struct Parked {
+    slots: Vec<Slot>,
+    jobs: u32,
+    server: jobserver::Client,
+}
+
 #[derive(Eq, PartialEq)]
 struct Identity {
     args: Vec<OsString>,
@@ -121,7 +129,12 @@ fn libraries(bcx: &BuildContext<'_, '_>) -> HashMap<Library, bool> {
 }
 
 impl Pool {
-    pub(super) fn new(bcx: &BuildContext<'_, '_>, trace: bool, reusable: bool) -> Result<Self> {
+    pub(super) fn new(
+        bcx: &BuildContext<'_, '_>,
+        trace: bool,
+        reusable: bool,
+        retain_graph: bool,
+    ) -> Result<Self> {
         ensure!(
             !std::env::vars_os().any(|(key, _)| reserved(&key)),
             "reserved Skyforge registry environment variable"
@@ -176,6 +189,7 @@ impl Pool {
             }
         }
         let libraries = if reusable
+            && retain_graph
             && bcx.gctx.get_env_os("SKYFORGE_SESSION_DRIVER") == Some("1".as_ref())
             && bcx.gctx.get_env_os("SKYFORGE_REGISTRY_REUSE") != Some("0".as_ref())
         {
@@ -203,6 +217,39 @@ impl Pool {
             reused: AtomicUsize::new(0),
             fallback: AtomicUsize::new(0),
         })
+    }
+
+    pub(super) fn park(&self, jobs: u32, server: jobserver::Client) -> Parked {
+        let slots = self
+            .slots
+            .iter()
+            .filter_map(|slot| {
+                let idle = slot.idle.lock().ok()?.take()?;
+                Some(Slot {
+                    unit: slot.unit.clone(),
+                    idle: Mutex::new(Some(idle)),
+                })
+            })
+            .collect();
+        Parked {
+            slots,
+            jobs,
+            server,
+        }
+    }
+
+    pub(super) fn resume(&mut self, parked: Parked, jobs: u32) -> Option<jobserver::Client> {
+        if jobs != parked.jobs || self.slots.is_empty() {
+            return None;
+        }
+        for slot in parked.slots {
+            if let Some(fresh) = self.slots.iter_mut().find(|s| s.unit == slot.unit) {
+                // exec still checks the entire effective compiler command
+                // and the worker's liveness before sending a request.
+                *fresh = slot;
+            }
+        }
+        Some(parked.server)
     }
 
     pub(super) fn cache_paths(&self) -> usize {

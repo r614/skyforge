@@ -42,28 +42,38 @@ These counters cannot establish how much work rustc reused.
 
 ## Reuse a prepared session across commands
 
-The 0.0.2 development build supports two independent experiments on
-trusted local projects. Both need the matching prepared Cargo and rustc
-components described below. Rebuild older components before enabling them.
+With the [prepared 0.0.2 component](#repeat-tests-in-a-session) and a
+matching Rust 1.100.1 toolchain, repeat a compile-only test command in a
+trusted local project. No session flag or project changes are required.
 
 ```sh
-export SKYFORGE_PERSIST=1
-export SKYFORGE_FRONTEND=1
-skyforge test --frozen --lib --no-run
+skyforge test --release --no-run
 # Edit the source, then invoke the same command from the same directory.
-skyforge test --frozen --lib --no-run
+skyforge test --release --no-run
 ```
 
-* `SKYFORGE_PERSIST` keeps a prepared Cargo session and its eligible compiler
-  workers alive between separate CLI invocations. Only `test --frozen --no-run`
-  with optional `--release`, `--lib`, `--test NAME` or `--workspace` participates. Each
-  process receives its own diagnostics and status after compilation. Output
-  is buffered in a per-user session directory until the cycle finishes.
-  The host expires after ten idle seconds, a failed build or 32 cycles.
-  Different arguments, environments, directories and toolchain identities
-  select different sessions. A busy session or two existing live hosts
-  trigger a one-shot build. This limit is best effort across concurrent starts.
-* `SKYFORGE_FRONTEND` selects a project checkpoint store using Git or
+Both `skyforge` and `cargo skyforge` can resume Cargo and up to two eligible
+compiler workers. Sessions enable incremental compilation by default and
+use a private target directory. The first build can therefore be cold.
+Use `SKYFORGE_PERSIST=0` to keep the ordinary one-shot behavior. The
+standard installation without the component and plain `RUSTC_WRAPPER`
+invocations keep their existing behavior.
+
+* Eligible commands start with `test`, include `--no-run` and can use
+  `--release`, `--lib`, `--tests`, `--test NAME`, `--workspace`, `--locked`,
+  `--offline` and `--frozen`. Other flags, compiler overrides and unfamiliar
+  Cargo configuration defer to ordinary Cargo. A simple sccache setting
+  is supported. Use `SKYFORGE_PERSIST=1` for explicit session selection.
+* Cargo checks freshness on every request. A validated frozen graph or a
+  graph with only local path dependencies can stay resident. Other
+  commands let Cargo resolve dependencies again and can keep compatible
+  compiler workers. Skyforge never adds lock or offline flags.
+* Arguments, environment, directory and toolchain must match. Diagnostics
+  and status are returned after compilation, using a per-user directory
+  for buffered output. The host expires after ten idle seconds, a failed
+  build or 32 cycles. A busy session or two existing live hosts trigger a
+  one-shot build. The host cap is best effort during concurrent starts.
+* Optional `SKYFORGE_FRONTEND=1` selects a project checkpoint store using Git or
   `SKYFORGE_COPIES`. To select an absolute trusted location directly, set
   `SKYFORGE_FRONTEND_DIR` instead. A new eligible incremental test compilation
   can start with rustc's saved dependency graph and query cache. Cargo uses
@@ -74,7 +84,7 @@ skyforge test --frozen --lib --no-run
 
 Use `SKYFORGE_TRACE=1` to inspect checkpoint restores, query provider
 executions and session selection. `SKYFORGE_SESSION_TRACE=1` reports graph
-and worker reuse. Leave these experiments disabled for production validation.
+and worker reuse. Use the project's regular Cargo release build for final validation.
 
 ## Try Cranelift for development
 

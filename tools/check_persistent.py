@@ -1,15 +1,49 @@
 """Serial correctness and timing probes. No network, benchmark suites or project edits."""
+import argparse
+import hashlib
 import os
 from pathlib import Path
 import re
 import shutil
 from statistics import median
 import subprocess
-import sys
 import tempfile
 import time
 
 from rustc import ROOT, STABLE, SUFFIX
+
+FOLDER = ROOT / "target" / ("partition" if SUFFIX else "experiment") / "release"
+
+
+def environment():
+    rustc = Path(subprocess.check_output(
+        ["rustup", "which", "--toolchain", STABLE, "rustc"], text=True).strip())
+    env = {k: v for k, v in os.environ.items() if not k.startswith("SKYFORGE_")}
+    env.update(RUSTUP_TOOLCHAIN=STABLE, SKYFORGE_TRACE="1",
+               CARGO_BUILD_JOBS="1", SKYFORGE_JOBS="1", SKYFORGE_RUSTC_WORKERS="1")
+    for key in ("RUSTC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "CARGO_TARGET_DIR",
+                "RUSTC_BOOTSTRAP", "CARGO", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS"):
+        env.pop(key, None)
+    env["PATH"] = str(rustc.parent) + os.pathsep + env["PATH"]
+    env["LD_LIBRARY_PATH"] = str(rustc.parent.parent / "lib") + os.pathsep + env.get("LD_LIBRARY_PATH", "")
+    return env
+
+
+def products(crate_dir):
+    # Inspect only finalized directories after a successful, serial build.
+    # The file identity, mtime and bytes must agree. This is conservative on
+    # filesystems where rustc copies a cached work product instead of linking.
+    latest = max(p.parent for p in crate_dir.glob("s-*/work-products.bin")
+                 if not p.parent.name.endswith("-working"))
+    objects = {}
+    for path in latest.iterdir():
+        if path.suffix in (".bc", ".o"):
+            stat = path.stat()
+            if not stat.st_ino:
+                raise RuntimeError("object identity unavailable")
+            objects[path.name] = (stat.st_dev, stat.st_ino, stat.st_mtime_ns,
+                                  hashlib.sha256(path.read_bytes()).digest())
+    return objects
 
 
 def run(cmd, cwd, env, success=True):
@@ -117,19 +151,79 @@ def persistent(exe, root, env):
     time.sleep(11)
 
 
-def timing(exe, root, env, fixture=None):
+def automatic(exe, root, env):
+    """No session flags, lock flags or persistence variables."""
+    tree = root / "automatic"
+    tree.mkdir()
+    settings = dict(env, SKYFORGE_SESSION_TRACE="1", CARGO_HOME=str(root / "home"))
+    manifest = tree / "Cargo.toml"
+    manifest.write_text('[package]\nname="ordinary"\nversion="0.1.0"\nedition="2021"\n'
+                        '[workspace]\n[lib]\npath="lib.rs"\n')
+    source = tree / "lib.rs"
+    source.write_text('#[test] fn edit() { assert_eq!(env!("CARGO_PKG_VERSION"), "0.1.0"); }')
+    run(["cargo", "generate-lockfile", "--offline"], tree, settings)
+    cmd = [exe, "test", "--no-run", "--lib"]
+    # Rewriting Cargo.lock invalidates the graph captured before resolution.
+    # The following call must replan from the new bytes before reusing it.
+    for case in ("first", "source", "manifest", "replan", "unchanged", "disabled", "override"):
+        if case == "source":
+            source.write_text(source.read_text() + "\n#[test] fn extra() {}")
+        if case == "manifest":
+            for path in (source, manifest):
+                path.write_text(path.read_text().replace("0.1.0", "0.2.0"))
+        if case == "override":
+            (tree / ".cargo").mkdir()
+            (tree / ".cargo/config.toml").write_text('[build]\nrustc = "./missing-compiler"\n')
+        mode = dict(settings, SKYFORGE_PERSIST="0") if case == "disabled" else settings
+        ms, log = run(cmd, tree, mode, case != "override")
+        resumed = "resumed prepared session" in log
+        print("ordinary", case, ms, "ms, resumed", resumed)
+        assert resumed == (case in ("source", "manifest", "replan", "unchanged")), log[-1400:]
+        if case in ("disabled", "override"):
+            assert "session cycle=" not in log and "skyforge-session" not in log, log
+            if case == "override":
+                assert "missing-compiler" in log, log
+            continue
+        assert "graph_hit=" + str(int(case in ("source", "unchanged"))) in log, log
+        if case == "source":
+            assert "reused=1" in log, log
+        if case == "manifest":
+            assert "graph invalidated" in log, log
+            assert 'version = "0.2.0"' in (tree / "Cargo.lock").read_text()
+        binaries = [p for p in (tree / "target").rglob("ordinary-*" + SUFFIX)
+                    if p.is_file() and os.access(p, os.X_OK) and p.parent.name in ("deps", "out")]
+        assert binaries, log
+        run([max(binaries, key=lambda p: p.stat().st_mtime_ns), "--test-threads=1"], tree, settings)
+    time.sleep(11)
+
+
+def itoa(tree, fixture):
+    import scaling
+    _, project, original, trees = scaling.load(fixture, scaling.environment(fixture))
+    assert project == scaling.oss.PROJECTS["itoa"]
+    for name in ("Cargo.toml", "Cargo.lock", "skyforge.expected"):
+        shutil.copyfile(trees[0] / name, tree / name)
+    for name in ("src", "tests"):
+        shutil.copytree(trees[0] / name, tree / name)
+    return lambda n: scaling.edit(tree, project, original, f"{n + 1000:06x}")
+
+
+def verify_itoa(tree, settings, prepared):
+    binaries = [p for p in (tree / "target").rglob("test-*" + SUFFIX)
+                if p.is_file() and os.access(p, os.X_OK)
+                and p.parent.name in ("deps", "out")
+                and any(part.startswith("skyforge-session") for part in p.parts) == prepared]
+    assert len(binaries) == 1, binaries
+    run([binaries[0], "--test-threads=1"], tree, settings)
+
+
+def timing(exe, root, env, fixture=None, auto=False):
     # Each process exits before the next one starts. Alternate the order of
     # the two arms, with identical edits and independent target directories.
     tree = root / "timing"
     tree.mkdir()
     if fixture:
-        import scaling
-        _, project, original, trees = scaling.load(fixture, scaling.environment(fixture))
-        assert project == scaling.oss.PROJECTS["itoa"]
-        for name in ("Cargo.toml", "Cargo.lock", "skyforge.expected"):
-            shutil.copyfile(trees[0] / name, tree / name)
-        for name in ("src", "tests"):
-            shutil.copytree(trees[0] / name, tree / name)
+        update = itoa(tree, fixture)
         selection = ["--test", "test"]
     else:
         (tree / "Cargo.toml").write_text(
@@ -139,12 +233,16 @@ def timing(exe, root, env, fixture=None):
         source.write_text("")
         run(["cargo", "generate-lockfile", "--offline"], tree, env)
         selection = ["--lib"]
-    settings = dict(env, SKYFORGE_PERSIST="1", CARGO_INCREMENTAL="1")
+    settings = dict(env, CARGO_INCREMENTAL="1")
+    if auto:
+        settings.pop("SKYFORGE_RUSTC_WORKERS")
+    else:
+        settings["SKYFORGE_PERSIST"] = "1"
     settings.pop("SKYFORGE_TRACE", None)
     times = [[], []]
     for edit in range(5):
         if fixture:
-            scaling.edit(tree, project, original, f"{edit + 1000:06x}")
+            update(edit)
         else:
             source.write_text(f"#[test] fn checked() {{ assert_eq!(std::hint::black_box({edit}), {edit}) }}")
         for arm in ((0, 1) if edit % 2 == 0 else (1, 0)):
@@ -152,12 +250,7 @@ def timing(exe, root, env, fixture=None):
             ms, _ = run(cmd, tree, settings)
             unchanged, _ = run(cmd, tree, settings)
             if fixture:
-                binaries = [p for p in (tree / "target").rglob("test-*" + SUFFIX)
-                            if p.is_file() and os.access(p, os.X_OK)
-                            and p.parent.name in ("deps", "out")
-                            and ("skyforge-session" in str(p)) == bool(arm)]
-                assert len(binaries) == 1, binaries
-                run([binaries[0], "--test-threads=1"], tree, settings)
+                verify_itoa(tree, settings, bool(arm))
             if edit:
                 times[arm].append((ms, unchanged))
     for label, samples in zip(["cargo", "persistent"], times):
@@ -165,24 +258,34 @@ def timing(exe, root, env, fixture=None):
     time.sleep(11)
 
 
-if __name__ == "__main__":
-    folder = ROOT / "target" / ("partition" if SUFFIX else "experiment") / "release"
-    rustc = Path(subprocess.check_output(
-        ["rustup", "which", "--toolchain", STABLE, "rustc"], text=True).strip())
-    env = dict(os.environ, RUSTUP_TOOLCHAIN=STABLE, SKYFORGE_TRACE="1",
-               CARGO_BUILD_JOBS="1", SKYFORGE_JOBS="1", SKYFORGE_RUSTC_WORKERS="1")
-    for key in ("RUSTC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "CARGO_TARGET_DIR",
-                "RUSTC_BOOTSTRAP", "CARGO", "SKYFORGE_SEMANTIC_DIR"):
-        env.pop(key, None)
-    env["PATH"] = str(rustc.parent) + os.pathsep + env["PATH"]
-    env["LD_LIBRARY_PATH"] = str(rustc.parent.parent / "lib") + os.pathsep + env.get("LD_LIBRARY_PATH", "")
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    group = parser.add_mutually_exclusive_group()
+    for option in ("frontend-only", "automatic-only", "session-only", "timing"):
+        group.add_argument("--" + option, action="store_true")
+    parser.add_argument("--itoa", type=Path, help="local prepared itoa fixture for --timing")
+    parser.add_argument("--auto", action="store_true", help="time automatic selection and default workers")
+    parser.add_argument("--proxy", action="store_true", help="keep the normal PATH for rustup")
+    args = parser.parse_args()
+    if (args.itoa or args.auto or args.proxy) and not args.timing:
+        parser.error("--itoa, --auto and --proxy require --timing")
+    env = environment()
+    if args.proxy:
+        env["PATH"] = os.environ["PATH"]
+    exe = FOLDER / ("skyforge" + SUFFIX)
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
-        if "--timing" in sys.argv:
-            fixture = Path(sys.argv[sys.argv.index("--itoa")+1]).resolve() if "--itoa" in sys.argv else None
-            timing(folder / ("skyforge" + SUFFIX), Path(tmp), env, fixture)
-            sys.exit(0)
-        if "--session-only" not in sys.argv:
-            frontend(folder / ("skyforge-rustc" + SUFFIX), Path(tmp), env)
-            checkout_probe(folder / ("skyforge" + SUFFIX), Path(tmp), env)
-        if "--frontend-only" not in sys.argv:
-            persistent(folder / ("skyforge" + SUFFIX), Path(tmp), env)
+        root = Path(tmp)
+        if args.timing:
+            fixture = args.itoa.resolve() if args.itoa else None
+            return timing(exe, root, env, fixture, args.auto)
+        if not args.session_only and not args.automatic_only:
+            frontend(FOLDER / ("skyforge-rustc" + SUFFIX), root, env)
+            checkout_probe(exe, root, env)
+        if not args.frontend_only and not args.automatic_only:
+            persistent(exe, root, env)
+        if not args.frontend_only and not args.session_only:
+            automatic(exe, root, env)
+
+
+if __name__ == "__main__":
+    main()

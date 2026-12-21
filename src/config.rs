@@ -23,6 +23,10 @@ pub fn sccache() -> Result<Option<OsString>, ()> {
     if let Some(wrapper) = env::var_os("CARGO_BUILD_RUSTC_WRAPPER") {
         return classify(wrapper.to_str().ok_or(())?);
     }
+    discover(config_dirs()?)
+}
+
+fn config_dirs() -> Result<Vec<PathBuf>, ()> {
     let cwd = env::current_dir().map_err(|_| ())?;
     let home = env::var_os("CARGO_HOME")
         .filter(|v| !v.is_empty())
@@ -32,7 +36,59 @@ pub fn sccache() -> Result<Option<OsString>, ()> {
                 .filter(|v| !v.is_empty())
                 .map(|p| PathBuf::from(p).join(".cargo"))
         });
-    discover(cwd.ancestors().map(|dir| dir.join(".cargo")).chain(home))
+    Ok(cwd
+        .ancestors()
+        .map(|dir| dir.join(".cargo"))
+        .chain(home)
+        .collect())
+}
+
+// Automatic sessions substitute a compiler driver. Don't try to emulate
+// Cargo's config merging. Accept only empty files or a plain rustc-wrapper
+// setting, and defer everything else to the ordinary Cargo path.
+pub fn automatic_session() -> bool {
+    for key in ["RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER"] {
+        if let Some(value) = crate::variable(key) {
+            if value.to_str().and_then(named).is_none() {
+                return false;
+            }
+        }
+    }
+    let Ok(dirs) = config_dirs() else {
+        return false;
+    };
+    for dir in dirs {
+        for filename in ["config", "config.toml"] {
+            let path = dir.join(filename);
+            match fs::metadata(&path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Ok(m) if m.is_file() && m.len() <= 1024 * 1024 => {}
+                _ => return false,
+            }
+            if !fs::read_to_string(path).is_ok_and(|text| session_config(&text)) {
+                return false;
+            }
+            break;
+        }
+    }
+    true
+}
+
+fn session_config(text: &str) -> bool {
+    let lines = text
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#') && *l != "[build]");
+    let mut entries = lines.peekable();
+    if entries.peek().is_none() {
+        return true;
+    }
+    entries.count() == 1
+        && wrapper(text)
+            .ok()
+            .flatten()
+            .is_some_and(|v| named(&v).is_some())
 }
 
 fn named(value: &str) -> Option<OsString> {
@@ -137,6 +193,19 @@ fn wrapper(text: &str) -> Result<Option<String>, ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn automatic_compiler_defers_unknown_configuration() {
+        assert!(session_config(
+            "# comment\n[build]\nrustc-wrapper='sccache'"
+        ));
+        assert!(session_config("build.rustc-wrapper = 'sccache'"));
+        assert!(!session_config("[build]\nrustc = 'driver'"));
+        assert!(!session_config(
+            "[build]\nrustc-wrapper='sccache'\nrustc = 'driver'"
+        ));
+        assert!(!session_config("[env]\nRUSTC = 'driver'"));
+        assert!(!session_config("include = 'nested.toml'"));
+    }
     #[test]
     fn simple_toml_only() {
         for text in [

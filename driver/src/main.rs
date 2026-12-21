@@ -368,6 +368,8 @@ impl CodegenBackend for Backend {
     }
     fn provide(&self, providers: &mut Providers) {
         self.inner.provide(providers);
+        // A prepared test's override_queries callback replaces this legacy
+        // provider after backend setup. Other crates can still opt in.
         if self.name() == "llvm"
             && env::var_os("SKYFORGE_FUNCTIONS").as_deref() == Some("1".as_ref())
         {
@@ -568,6 +570,11 @@ fn compile(
     let code = rustc_driver::catch_with_exit_code(|| rustc_driver::run_compiler(args, &mut driver));
     if trace {
         cpu::report("end");
+        eprintln!(
+            "skyforge: compiler request_us={} worker={}",
+            driver.start.elapsed().as_micros(),
+            u8::from(reusable)
+        );
     }
     if let Some(inputs) = driver.inputs {
         inputs.report();
