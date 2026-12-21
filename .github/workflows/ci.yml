@@ -72,6 +72,8 @@ jobs:
         if: runner.os == 'Windows'
       - run: python tools/check_persistent.py --foreground-only
         if: runner.os == 'Linux'
+      - run: python tools/check_persistent.py --shared-only
+        if: runner.os == 'Linux'
       - run: python tools/check_functions.py
       - run: python tools/check_functions.py --units 8
       - run: python tools/check_functions.py --units 8 --neighbors

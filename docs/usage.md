@@ -64,6 +64,15 @@ invocations keep their existing behavior.
   `--offline` and `--frozen`. Other flags, compiler overrides and unfamiliar
   Cargo configuration defer to ordinary Cargo. A simple sccache setting
   is supported. Use `SKYFORGE_PERSIST=1` for explicit session selection.
+* Use `skyforge share test --release` in [trusted checkouts](#choose-which-checkouts-can-share)
+  to combine persistence with shared incremental history. The same applies
+  to `SKYFORGE_SHARE=1`. Each checkout starts from a compatible snapshot
+  when one exists and keeps its own history for later edits. Only the
+  compiler can decide what remains valid. Cargo outputs and test binaries
+  stay private. Absolute paths under the checkout may appear as
+  `/skyforge/src` in diagnostics and `file!()` as in other shared builds.
+  Explicit dependency remapping and the separate query-only experiment
+  do not select the combined path.
 * Cargo selects, orders and reports the tests as usual. Each test binary and
   rustdoc command starts in the requesting terminal with its current standard
   streams. Skyforge never caches test results. Add `--no-run` to skip execution.

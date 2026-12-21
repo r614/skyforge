@@ -267,13 +267,13 @@ def toolchain_records(stage, dest, marker, rustc, env):
     tmp.write_bytes(f"{meta.st_size} {meta.st_mtime_ns}\n{rustc}".encode())
     tmp.replace(marker)
     cargo = rustc.with_name("cargo" + SUFFIX)
-    pin = dest / "skyforge-session-v2"
+    pin = dest / "skyforge-session-v3"
     fork = dest / ("skyforge-cargo" + SUFFIX)
     if (fork.is_file()
             and "commit-hash: 3acc79c0c841844675bc53a605922dbfc441e750"
             in benchmark.output(env, cargo, "-Vv").splitlines()):
         # A stale build of the same upstream revision may lack the client
-        # test protocol. Never mark that build as a v2 session executable.
+        # test protocol. Never mark that build as a session executable.
         subprocess.run([fork, "test", "--skyforge-foreground", "--help"], env=env,
                        cwd=stage, stdout=subprocess.DEVNULL, check=True)
         stat = cargo.stat()
@@ -503,6 +503,7 @@ def build(stage, *, partition=False, bitcode=False, candidates=False, owners=Fal
                  if overlay else ["--extern", f"rustc_interface={variants['rustc_interface']}",
                                   "--extern", f"rustc_driver={variants['rustc_driver_impl']}"])
     compile_crate("skyforge_rustc", "--edition=2021", stage / "driver/src/main.rs",
+                  "--cfg", "skyforge_shared",
                   "--extern", f"cargo_skyforge={library}",
                   *providers,
                   *(["--extern", f"libc={variants['libc']}"] if LINUX else

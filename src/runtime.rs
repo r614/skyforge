@@ -11,7 +11,7 @@ use std::{
 
 const BUNDLE: Option<&str> = option_env!("SKYFORGE_BUNDLE_HOST");
 const MARKER: &str = "skyforge-partition-v2";
-const SESSION: &str = "skyforge-session-v2";
+const SESSION: &str = "skyforge-session-v3";
 const NATIVE_SESSION: &str = "skyforge-native-session-v1";
 
 pub fn prepared() -> bool {
@@ -160,11 +160,13 @@ pub fn session(args: &[OsString]) -> io::Result<Command> {
     checked_session(args, false)
 }
 
-pub fn persistent_session(args: &[OsString]) -> io::Result<Command> {
+pub fn persistent_session(args: &[OsString], detached: bool) -> io::Result<Command> {
+    let explicit = args.first().is_some_and(|s| s == "share");
+    let args = if explicit { &args[1..] } else { args };
     // This hidden switch is also a protocol check. An older Cargo must
     // reject the command before it can launch a test in a detached host.
     let mut foreground;
-    let args = if args.iter().any(|s| s == "--no-run") {
+    let args = if !detached || args.iter().any(|s| s == "--no-run") {
         args
     } else {
         foreground = args.to_vec();
@@ -172,6 +174,10 @@ pub fn persistent_session(args: &[OsString]) -> io::Result<Command> {
         &foreground
     };
     let mut cmd = checked_session(args, variable("SKYFORGE_PERSIST").is_none())?;
+    if explicit || crate::share::enabled() {
+        crate::share::Repo::discover()?.configure(&mut cmd, args, false)?;
+        cmd.env("SKYFORGE_INTERNAL_SESSION_SHARE", "1");
+    }
     // The deeper MSVC experiment has its own session marker. It cannot
     // substitute a compiler in the ordinary wrapper. Keep explicit
     // foreground session experiments independent of these defaults.

@@ -11,7 +11,7 @@ diff --git a/driver/src/main.rs b/driver/src/main.rs
  mod cpu;
 @@ -113,6 +114,7 @@
  struct Driver {
-     #[cfg(skyforge_partition)]
+     #[cfg(skyforge_shared)]
      remap_cwd: bool,
 +    early_slot: Option<gate::Slot>,
      inputs: Option<Arc<inputs::Stats>>,

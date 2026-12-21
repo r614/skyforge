@@ -234,6 +234,96 @@ pub fn value() -> i32 {{ {value} }}
             time.sleep(1)
 
 
+def shared(exe, root, env):
+    """Full native sharing plus persistent Cargo, rustc and foreground tests."""
+    import compare
+    trees = [root / "copy a", root / "copy b"]
+    home = root / "project-home"
+    settings = dict(env, CARGO_HOME=str(home), SKYFORGE_COPIES=os.pathsep.join(map(str, trees)),
+                    SKYFORGE_PORT=str(compare.port()), SKYFORGE_SESSION_TRACE="1")
+    common = "".join(
+        f"mod m{i} {{ #[inline(never)] pub fn run(x:u32)->u32 {{ x.wrapping_add({i}) }} }}\n"
+        for i in range(24))
+    calls = " + ".join(f"m{i}::run(x)" for i in range(24))
+    common += '''
+include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/included.rs"));
+#[test] fn local() {
+    assert_eq!(std::env::current_dir().unwrap(), std::path::Path::new(env!("CARGO_MANIFEST_DIR")));
+    assert_eq!(std::path::Path::new(ABS), std::path::Path::new("/skyforge/src/src/included.rs"));
+    assert_eq!(file!().replace(char::from(92), "/"), "src/lib.rs");
+    let expected = std::fs::read_to_string("src/answer.txt").unwrap();
+    assert_eq!(include_str!("answer.txt"), expected);
+    assert_eq!(include_bytes!("answer.txt"), expected.as_bytes());
+    assert_eq!(changed(), expected.parse::<u32>().unwrap());
+    let x = std::hint::black_box(1);
+    assert_eq!(CALLS, 300);
+}
+'''.replace("CALLS", calls)
+    for tree in trees:
+        (tree / "src").mkdir(parents=True)
+        (tree / "Cargo.toml").write_text(
+            '[package]\nname="coupled"\nversion="0.1.0"\nedition="2021"\n'
+            '[workspace]\n[profile.release]\ncodegen-units=16\n')
+        (tree / "src/included.rs").write_text('const ABS: &str = file!();')
+        (tree / "src/lib.rs").write_text(common)
+        run(["cargo", "generate-lockfile", "--offline"], tree, settings)
+    session = [exe, "share", "test", "--release", "--lib", "--frozen"]
+    history = {}
+    baseline = None
+    try:
+        for step, (idx, value) in enumerate([(0, 11), (1, 12), (0, 13), (1, 14)]):
+            tree = trees[idx]
+            (tree / "src/answer.txt").write_text(str(value))
+            (tree / "src/lib.rs").write_text(common + f"fn changed() -> u32 {{ {value} }}\n")
+            ms, log = run(session, tree, settings, required_stdout="test result: ok. 1 passed")
+            route = ["producer", "baseline", "private", "private"][step]
+            assert f"source={route}" in log and "session cycle=" in log, log
+            if step >= 2:
+                assert "resumed prepared session" in log and "graph_hit=1" in log and "reused=1" in log, log
+            unit, = home.glob("skyforge/v3/copies-*/unit-*")
+            base, = (unit / "base-cwd-v1").glob("coupled-*")
+            saved = products(base)
+            if baseline is None:
+                baseline = saved
+            else:
+                assert baseline == saved, "a private edit mutated the published baseline"
+            match = re.search(r"skyforge: (?:candidate|cold) (.+) source=" + route, log)
+            assert match, log
+            private = Path(match.group(1))
+            assert private.parent == unit and private.name.endswith(".cwd-v1"), private
+            history.setdefault(idx, private)
+            assert history[idx] == private and len(set(history.values())) == len(history)
+            crate, = private.glob("coupled-*")
+            native = products(crate)
+            retained = sum(name.endswith(".o") and baseline.get(name) == stamp
+                           for name, stamp in native.items())
+            report = [line for line in log.splitlines()
+                      if "typeck_runs=" in line or "previous_products=" in line or "green_cgus=" in line]
+            assert retained > 0, (step, report)
+            print("shared session", step, route, ms, "ms, native objects still linked to baseline", retained)
+        # A checkout might be copied with its entire target directory. A
+        # mismatched owner must select a different Cargo fingerprint tree,
+        # even when the copied files would otherwise all appear fresh.
+        first, second = [(t / "target/skyforge") for t in trees]
+        owner, = first.glob("*/s-*/.skyforge-owner")
+        other = second / owner.relative_to(first)
+        assert len(other.read_bytes()) == 32 and other.read_bytes() != owner.read_bytes()
+        other.write_bytes(owner.read_bytes())
+        # Force a new workspace. Existing hosts keep the original graph.
+        alternative = dict(settings, SKYFORGE_SHARE="1")
+        _, log = run([exe, *session[2:]], trees[1], alternative,
+                     required_stdout="test result: ok. 1 passed")
+        assert "source=baseline" in log and other.read_bytes() == owner.read_bytes(), log
+        assert len(list(other.parent.parent.glob("*/release"))) == 2, log
+        print("copied target owner mismatch isolated")
+        # Make the next request fail and ensure no previously valid test runs.
+        (trees[0] / "src/lib.rs").write_text(common + "fn changed() -> u32 { false }")
+        _, log = run(session, trees[0], settings, success=False)
+        assert "E0308" in log and products(base) == baseline, log
+    finally:
+        time.sleep(11)
+
+
 def automatic(exe, root, env):
     """No session flags, lock flags or persistence variables."""
     tree = root / "automatic"
@@ -288,7 +378,7 @@ def pinned_driver(root, env):
     folder = root / "bin"
     folder.mkdir()
     for name in ["skyforge.exe", "cargo-skyforge.exe", "skyforge-cargo.exe",
-                 "skyforge-rustc.exe", "skyforge-session-v2", "skyforge-partition-v2"]:
+                 "skyforge-rustc.exe", "skyforge-session-v3", "skyforge-partition-v2"]:
         shutil.copy2(FOLDER / name, folder / name)
     driver = folder / "skyforge-rustc.exe"
     tree = root / "pinned"
@@ -424,7 +514,7 @@ def timing(exe, root, env, fixture=None, auto=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     group = parser.add_mutually_exclusive_group()
-    for option in ("frontend-only", "foreground-only", "automatic-only", "session-only", "pin-only", "toolchain-only",
+    for option in ("frontend-only", "foreground-only", "shared-only", "automatic-only", "session-only", "pin-only", "toolchain-only",
                    "timing"):
         group.add_argument("--" + option, action="store_true")
     parser.add_argument("--itoa", type=Path, help="local prepared itoa fixture for --timing")
@@ -441,6 +531,8 @@ def main():
         root = Path(tmp)
         if args.foreground_only:
             return foreground(exe, root, env)
+        if args.shared_only:
+            return shared(exe, root, env)
         if args.pin_only:
             return pinned_driver(root, env)
         if args.toolchain_only:
@@ -457,6 +549,7 @@ def main():
             automatic(exe, root, env)
         if not (args.frontend_only or args.session_only or args.automatic_only):
             foreground(exe, root, env)
+            shared(exe, root, env)
             pinned_driver(root, env)
             toolchain(exe, root, env)
 

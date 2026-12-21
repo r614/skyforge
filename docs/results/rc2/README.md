@@ -1,5 +1,39 @@
 # Windows 0.0.2 follow-up
 
+## Combining shared history with persistent tests
+
+The portable prepared component ran `skyforge share test` on two itoa
+copies with the CPU limits, edits and paired controls described below.
+Rustc loaded the first checkout's dependency graph even when the two
+manifests produced different output directory names. On a separate
+unchanged synthetic crate it reran zero type checks but regenerated all
+16 native objects. With the [relative output directory](../../driver.md#shared-incremental-sessions),
+15 of 16 objects survived a divergent edit on both Windows and Linux under
+WSL. The remaining checks covered private edits, a moved target marker,
+compile errors and the output of each test binary.
+
+| Warm medians, Cargo → Skyforge | Wall ms | Job CPU ms | Compiler CPU ms | Linker CPU ms | Peak private WS MiB | Peak private commit MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| [Two workers per copy](copies-composed-copy.jsonl) | 481 → 320 | 945 → 641 | 508 → 461 | 172 → 148 | 132 → 90 | 368 → 393 |
+| [One worker per copy](copies-shared-one.jsonl) | 487 → 352 | 914 → 688 | 492 → 469 | 180 → 141 | 132 → 78 | 376 → 382 |
+
+The first row's serial setup took 909 ms for the producer and 571 ms for
+the newcomer, versus 624 and 619 ms with Cargo. These are single samples.
+The second copy retained ten of twelve original native objects. After
+four warm edits the two copies still linked 20 of 24 to the baseline.
+These runs used private copies of pre-LTO bitcode. Both modes ran all
+11 tests outside each timed wave. Unchanged waves took 89 → 17 ms in
+the first run. One idle worker per copy retained 30 MiB of private
+resident memory in total, versus 44 MiB for two per copy. Cargo exited.
+
+```sh
+python tools/profile_processes.py --itoa target/probe-itoa --share --copies 2 --cpus 4 6 10 12
+```
+
+Add `--one` for the second row. Use the committed revision for the
+corresponding component build. Job CPU has coarse resolution and may
+read zero for a short command.
+
 ## Two simultaneous itoa edits with the prepared compiler
 
 Two disposable copies, one Cargo job per copy, logical CPUs 4, 6, 10 and

@@ -5,11 +5,12 @@ import json
 import multiprocessing
 import os
 from pathlib import Path
+import shutil
 from statistics import median
 import tempfile
 import time
 
-from check_persistent import FOLDER, SUFFIX, cargo, environment, itoa, run, verify_itoa
+from check_persistent import FOLDER, SUFFIX, cargo, environment, itoa, products, run, verify_itoa
 from profile_edit import limit_cpus
 from session_bench import Meter
 
@@ -27,10 +28,13 @@ def measure(channel, command, trees, env):
         while request := channel.recv():
             meter.start()
             try:
-                if len(trees) == 1 or request == "prime":
-                    # Keep cold setup serial. Its measurements are discarded.
-                    latencies = [invoke(tree) for tree in trees]
-                    wall = sum(latencies)
+                if isinstance(request, int):
+                    # Keep cold setup serial and out of warm distributions.
+                    latencies = [invoke(trees[request - 1])]
+                    wall = latencies[0]
+                elif len(trees) == 1:
+                    latencies = [invoke(trees[0])]
+                    wall = latencies[0]
                 else:
                     before = time.monotonic_ns()
                     latencies = list(pool.map(invoke, trees))
@@ -51,6 +55,32 @@ def measure(channel, command, trees, env):
             channel.send((row, procs, latencies))
 
 
+def retained_objects(home):
+    """Observe physical sharing separately from timings and compiler work."""
+    result = dict(units=0, baseline_objects=0, private_objects=0, linked_objects=0,
+                  private_bc=0, linked_bc=0)
+    for unit in home.glob("skyforge/v3/copies-*/unit-*"):
+        for crate in (unit / "base-cwd-v1").glob("*-*"):
+            if not crate.is_dir():
+                continue
+            baseline = products(crate)
+            result["units"] += 1
+            result["baseline_objects"] += sum(k.endswith(".o") for k in baseline)
+            for private in unit.glob("tree-*.cwd-v1"):
+                if not (private / crate.name).is_dir():
+                    continue
+                for key, value in products(private / crate.name).items():
+                    if key.endswith(".o"):
+                        result["private_objects"] += 1
+                        result["linked_objects"] += int(value == baseline.get(key))
+                    elif key.endswith(".pre-lto.bc"):
+                        result["private_bc"] += 1
+                        result["linked_bc"] += int(value == baseline.get(key))
+    if not result["units"]:
+        raise RuntimeError("no shared incremental unit was published")
+    return result
+
+
 def profile(root, args):
     import compare
     ctx = multiprocessing.get_context("spawn")
@@ -61,6 +91,12 @@ def profile(root, args):
     if not args.one:
         env.pop("SKYFORGE_RUSTC_WORKERS")
     trees = [root / f"copy-{i}" for i in range(args.copies)]
+    if args.share:
+        # Keep the store and Cargo's cache local to this trial. The optional
+        # no-panic dependency needs an offline index but is never compiled.
+        home = root / "home"
+        shutil.copytree(args.itoa / "home/registry/index", home / "registry/index")
+        env["CARGO_HOME"] = str(home)
     edits = []
     for tree in trees:
         tree.mkdir()
@@ -75,12 +111,16 @@ def profile(root, args):
                 settings["SKYFORGE_PORT"] = str(compare.port())
                 if args.frontend:
                     settings["SKYFORGE_FRONTEND_DIR"] = str(root / "queries")
+                if args.share:
+                    settings["SKYFORGE_COPIES"] = os.pathsep.join(map(str, trees))
             if name == "skyforge" and args.checkpoint:
                 settings.update(SKYFORGE_GRAPH_WRITES="checkpoint", SKYFORGE_CHECKPOINT_INTERVAL="3")
             if name == "skyforge" and args.hash_driver:
                 settings["SKYFORGE_PIN_DRIVER"] = "0"
             exe = cargo(settings) if name == "cargo" else args.launcher.resolve()
             command = [exe, "test", "--release", "--frozen", "--test", "test"]
+            if args.share and name == "skyforge":
+                command.insert(1, "share")
             if not args.run_tests:
                 command.append("--no-run")
             caller, child = ctx.Pipe()
@@ -94,12 +134,26 @@ def profile(root, args):
             for name in list(observers) if n % 2 else reversed(observers):
                 for kind in ("edit", "unchanged"):
                     caller, _ = observers[name]
-                    caller.send("wave" if n else "prime")
+                    if not n:
+                        for index in range(len(trees)):
+                            caller.send(index + 1)
+                            if not caller.poll(75):
+                                raise TimeoutError(f"{name} setup did not report")
+                            row, procs, latencies = caller.recv()
+                            if args.share and kind == "edit":
+                                sharing = retained_objects(home) if name == "skyforge" else {}
+                                print(json.dumps(dict(mode=name, kind="serial_setup", copy=index,
+                                                      processes=procs, share=name == "skyforge",
+                                                      objects=sharing, calls_ms=latencies,
+                                                      **{k: round(v, 3) for k, v in row.items()})), flush=True)
+                        continue
+                    caller.send("wave")
                     if not caller.poll(75):
                         raise TimeoutError(f"{name} observer did not report")
                     row, procs, latencies = caller.recv()
-                    if not n:
-                        continue
+                    sharing = {}
+                    if args.share and name == "skyforge" and kind == "edit":
+                        sharing = retained_objects(home)
                     if name == "skyforge" and procs.get("skyforge-cargo", 0) < len(trees):
                         raise RuntimeError(f"prepared Cargo missing from the Job: {procs}")
                     if name == "cargo" and not args.proxy and procs.get("cargo", 0) > len(trees):
@@ -109,6 +163,7 @@ def profile(root, args):
                     samples.setdefault((name, kind), []).append(row)
                     print(json.dumps(dict(mode=name, kind=kind, round=n, processes=procs,
                                           copies=len(trees), run_tests=args.run_tests, calls_ms=latencies,
+                                          share=args.share and name == "skyforge", objects=sharing,
                                           cpus=args.cpus, frontend=args.frontend and name == "skyforge",
                                           checkpoint=args.checkpoint and name == "skyforge",
                                           **{k: round(v, 3) for k, v in row.items()})), flush=True)
@@ -135,7 +190,9 @@ if __name__ == "__main__":
     parser.add_argument("--copies", type=int, choices=[1, 2], default=1,
                         help="prime separately, then measure simultaneous divergent edits")
     parser.add_argument("--run-tests", action="store_true", help="include the 11 tests in every timed command")
-    parser.add_argument("--frontend", action="store_true", help="seed from a shared rustc query store")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--frontend", action="store_true", help="seed from a shared rustc query store")
+    group.add_argument("--share", action="store_true", help="combine private histories and persistent sessions")
     parser.add_argument("--cpus", type=int, nargs="+", help="limit both arms to the same logical CPUs")
     parser.add_argument("--launcher", type=Path, default=FOLDER / ("skyforge" + SUFFIX))
     parser.add_argument("--checkpoint", action="store_true", help="use every third full save on the native driver")

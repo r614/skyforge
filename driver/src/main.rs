@@ -116,7 +116,7 @@ fn warm_backend_cap(config: &Config) -> Option<usize> {
 }
 
 struct Driver {
-    #[cfg(skyforge_partition)]
+    #[cfg(skyforge_shared)]
     remap_cwd: bool,
     inputs: Option<Arc<inputs::Stats>>,
     checkpoint: Option<Arc<semantic::Checkpoint>>,
@@ -145,7 +145,7 @@ fn install_partition(sess: &rustc_session::Session, providers: &mut rustc_middle
 impl Callbacks for Driver {
     fn config(&mut self, config: &mut Config) {
         rustc_driver::TimePassesCallbacks::default().config(config);
-        #[cfg(skyforge_partition)]
+        #[cfg(skyforge_shared)]
         if self.remap_cwd {
             // rustc already mapped the working directory while parsing the
             // command. Use the equivalent cwd-only mapping for fingerprints.
@@ -554,9 +554,25 @@ fn compile(
         None
     };
     let mut lease = None;
+    #[cfg(skyforge_shared)]
+    let mut history = if native && link.is_none() {
+        match cargo_skyforge::SessionHistory::prepare(args) {
+            Ok(plan) => plan,
+            Err(e) => {
+                eprintln!("skyforge: shared session preparation failed: {e}");
+                return (ExitCode::FAILURE, false);
+            }
+        }
+    } else {
+        None
+    };
     if native && link.is_none() {
         let admission = trace.then(Instant::now);
-        match cargo_skyforge::native_lease(&args[1..]) {
+        #[cfg(skyforge_shared)]
+        let key = history.as_ref().map_or(0, |p| p.cold_key());
+        #[cfg(not(skyforge_shared))]
+        let key = 0;
+        match cargo_skyforge::native_lease_for(&args[1..], key) {
             Ok(Some((slot, token))) => {
                 if let Some(start) = admission {
                     eprintln!(
@@ -574,20 +590,31 @@ fn compile(
             }
         }
     }
-    #[cfg(skyforge_partition)]
-    let mut routed;
-    #[cfg(skyforge_partition)]
-    let remap_cwd = args.get(1).is_some_and(|s| s == "--skyforge-remap-cwd");
-    #[cfg(skyforge_partition)]
-    let args = if remap_cwd {
-        routed = args.to_vec();
-        routed.remove(1);
-        &routed
+    #[cfg(skyforge_shared)]
+    let routed;
+    #[cfg(skyforge_shared)]
+    let (args, remap_cwd) = if let Some(plan) = &mut history {
+        let remap;
+        (routed, remap) = match plan.admit(&args[0]) {
+            Ok(prepared) => prepared,
+            Err(e) => {
+                eprintln!("skyforge: shared session admission failed: {e}");
+                return (ExitCode::FAILURE, false);
+            }
+        };
+        (routed.as_slice(), remap)
+    } else if args.get(1).is_some_and(|s| s == "--skyforge-remap-cwd") {
+        routed = args[..1]
+            .iter()
+            .chain(&args[2..])
+            .cloned()
+            .collect::<Vec<_>>();
+        (routed.as_slice(), true)
     } else {
-        args
+        (args, false)
     };
     let mut driver = Driver {
-        #[cfg(skyforge_partition)]
+        #[cfg(skyforge_shared)]
         remap_cwd,
         inputs: trace.then(Arc::default),
         checkpoint: None,
@@ -620,6 +647,10 @@ fn compile(
                 eprintln!("skyforge: semantic publication failed: {e}");
             }
         }
+    }
+    #[cfg(skyforge_shared)]
+    if let Some(plan) = history {
+        plan.finish(code == ExitCode::SUCCESS);
     }
     drop(lease);
     (code, driver.reusable)

@@ -310,6 +310,73 @@ pub struct Plan {
     pub cold_key: u64,
 }
 
+/// The prepared driver executes multiple invocations. Keep publication
+/// rights and any cache claim local to one request, never to the worker.
+#[cfg(any(windows, target_os = "linux"))]
+pub struct SessionHistory(Option<Plan>);
+
+#[cfg(any(windows, target_os = "linux"))]
+impl SessionHistory {
+    pub fn prepare(args: &[String]) -> io::Result<Option<Self>> {
+        if variable("SKYFORGE_INTERNAL_SESSION_SHARE").as_deref() != Some(OsStr::new("1"))
+            || variable("SKYFORGE_SESSION_DRIVER").as_deref() != Some(OsStr::new("1"))
+        {
+            return Ok(None);
+        }
+        let Some((compiler, flags)) = args.split_first() else {
+            return Ok(None);
+        };
+        let expanded = crate::args::cargo_file(flags);
+        let flags = expanded.as_deref().unwrap_or(flags);
+        let flags: Vec<_> = flags.iter().map(OsString::from).collect();
+        let Some(mut plan) = Plan::prepare(compiler.as_ref(), &flags)? else {
+            return Ok(None);
+        };
+        plan.use_partition_driver();
+        Ok(Some(Self(Some(plan))))
+    }
+
+    pub fn cold_key(&self) -> u64 {
+        self.0.as_ref().unwrap().cold_key
+    }
+
+    // Do the private fork only after scheduler admission. A competing
+    // producer can have finished publishing while this compiler queued.
+    pub fn admit(&mut self, compiler: &str) -> io::Result<(Vec<String>, bool)> {
+        let plan = self.0.as_mut().unwrap();
+        let mut args = Vec::with_capacity(plan.args.len() + 1);
+        args.push(compiler.to_owned());
+        let remap = match plan.admit(compiler.as_ref()) {
+            Some(marker) if marker == "--skyforge-remap-cwd" => true,
+            Some(_) => return Err(io::Error::other("unsupported session seed mode")),
+            None => false,
+        };
+        for flag in plan.args.drain(..) {
+            args.push(
+                flag.into_string()
+                    .map_err(|_| io::Error::other("non-Unicode session path"))?,
+            );
+        }
+        if variable("SKYFORGE_TRACE").is_some() {
+            eprintln!("skyforge: using prepared partition driver in shared session");
+        }
+        Ok((args, remap))
+    }
+
+    pub fn finish(mut self, success: bool) {
+        self.0.take().unwrap().finish(success);
+    }
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+impl Drop for SessionHistory {
+    fn drop(&mut self) {
+        if let Some(plan) = self.0.take() {
+            plan.finish(false);
+        }
+    }
+}
+
 fn has_seed(dir: &Path) -> bool {
     let Ok(crates) = fs::read_dir(dir) else {
         return false;

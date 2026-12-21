@@ -85,9 +85,9 @@ diff --git a/driver/src/main.rs b/driver/src/main.rs
          }
      }
 +    rustc_interface::stage::clear();
-     drop(lease);
-     (code, driver.reusable)
- }
+     #[cfg(skyforge_shared)]
+     if let Some(plan) = history {
+         plan.finish(code == ExitCode::SUCCESS);
 diff --git a/driver/src/link.rs b/driver/src/link.rs
 --- a/driver/src/link.rs
 +++ b/driver/src/link.rs

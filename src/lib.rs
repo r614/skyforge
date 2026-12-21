@@ -11,6 +11,9 @@ mod protocol;
 mod resources;
 mod runtime;
 mod share;
+#[cfg(any(windows, target_os = "linux"))]
+#[doc(hidden)]
+pub use share::SessionHistory;
 mod storage;
 use std::{
     env,
@@ -135,7 +138,7 @@ fn subcommand(args: &[OsString]) -> io::Result<ExitCode> {
         }
         _ => {}
     }
-    if args[0] == "test" && session_args(args, true) {
+    if args[0] == "test" || args[0] == "share" {
         if let Some(result) = persistent::try_run(args) {
             return result;
         }
@@ -354,6 +357,14 @@ fn links_executable(args: &[impl AsRef<OsStr>]) -> bool {
 /// publication, and borrows a separate link slot only for executable links.
 /// Pass the original compiler arguments excluding argv[0].
 pub fn native_lease(args: &[String]) -> io::Result<Option<(std::net::TcpStream, Option<String>)>> {
+    native_lease_for(args, 0)
+}
+
+#[doc(hidden)]
+pub fn native_lease_for(
+    args: &[String],
+    cold_key: u64,
+) -> io::Result<Option<(std::net::TcpStream, Option<String>)>> {
     let expanded = args::cargo_file(args);
     let args = expanded.as_deref().unwrap_or(args);
     if !args.iter().any(|a| a == "--out-dir") || !args.iter().any(|a| a == "--crate-name") {
@@ -362,7 +373,7 @@ pub fn native_lease(args: &[String]) -> io::Result<Option<(std::net::TcpStream, 
     let owner = fingerprint(
         variable("SKYFORGE_BUILD").or_else(|| env::current_dir().ok().map(|p| p.into_os_string())),
     );
-    let lease = broker::acquire(owner, 0, false, false)?;
+    let lease = broker::acquire(owner, cold_key, false, cold_key != 0)?;
     let link = if links_executable(args) {
         Some(format!("{}:{owner}", lease.peer_addr()?.port()))
     } else {

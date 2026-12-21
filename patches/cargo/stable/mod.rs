@@ -39,6 +39,58 @@ pub(crate) fn enabled() -> bool {
     START.with_borrow(Option::is_some)
 }
 
+// --out-dir contributes to rustc's codegen identity even after path
+// remapping. Give independent share builds the same *relative* directory
+// under their own targets. Cargo can rebase fingerprints across checkouts,
+// so never accept a moved, pre-existing or redirected target on faith.
+pub(crate) fn shared_output(ws: &Workspace<'_>, name: &str) -> Option<String> {
+    use std::fs::{self, File};
+    use std::io::Write;
+    use std::path::{Component, Path};
+
+    let ctx = ws.gctx();
+    if ctx.get_env_os("SKYFORGE_INTERNAL_SESSION_SHARE") != Some("1".as_ref()) {
+        return None;
+    }
+    let root = Path::new(ctx.get_env_os("SKYFORGE_INTERNAL_SOURCE")?);
+    let target = ws.target_dir();
+    if !root.is_absolute() || target.as_path_unlocked() != root.join("target/skyforge") {
+        return None;
+    }
+    let manifest = ws.root_manifest();
+    let relative = manifest.strip_prefix(root).ok()?;
+    if !relative
+        .components()
+        .all(|c| matches!(c, Component::Normal(_)))
+    {
+        return None;
+    }
+    let hash = blake3::hash(relative.as_os_str().as_encoded_bytes());
+    let suffix = format!("s-{}", &hash.to_hex()[..32]);
+    let parent = target.join(name);
+    let dir = parent.as_path_unlocked().join(&suffix);
+    let owner = dir.join(".skyforge-owner");
+    let key = blake3::hash(manifest.as_os_str().as_encoded_bytes());
+    parent.create_dir().ok()?;
+    match fs::create_dir(&dir) {
+        Ok(()) => File::create_new(owner)
+            .ok()?
+            .write_all(key.as_bytes())
+            .ok()?,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let info = owner.symlink_metadata().ok()?;
+            if !info.is_file()
+                || info.len() != 32
+                || fs::read(owner).ok()?.as_slice() != key.as_bytes()
+            {
+                return None;
+            }
+        }
+        Err(_) => return None,
+    }
+    Some(suffix)
+}
+
 pub(crate) fn since() -> Option<Instant> {
     SINCE.get()
 }

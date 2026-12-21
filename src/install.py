@@ -62,7 +62,7 @@ with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
     stage.mkdir()
     for key, digest in files.items():
         path = Path(key)
-        if key not in (driver, marker, "skyforge-session-v2", "skyforge-cargo" + suffix) and not (
+        if key not in (driver, marker, "skyforge-session-v3", "skyforge-cargo" + suffix) and not (
                 path.parent == Path(runtime) and path.name not in ("", "..") and ":" not in key):
             sys.exit("Unexpected component file")
         src = source / path

@@ -93,6 +93,30 @@ Run `python tools/check_persistent.py --foreground-only` to exercise real
 stdin, stderr, build-script variables, normal and failing test exits,
 doctests, source invalidation and compilation errors across separate processes.
 
+### Shared incremental sessions
+
+The v3 component adds `share test` to the same client protocol. Rebuild
+the CLI, Cargo and driver together. On each eligible request the driver
+checks for a private history, coordinates cold producers with the ordinary
+scheduler and forks a finalized snapshot after admission. A worker holds
+the publication guard for one compilation only. A failed compilation
+cannot refresh the baseline. Each new invocation still runs Cargo's
+freshness checks and rustc's own dependency validation.
+
+Cargo normally isolates prepared builds with a hash of the absolute
+manifest path. That can also change `--out-dir` across copies and invalidate
+every native unit. For the private `target/skyforge` directory, the
+[Cargo overlay](../patches/cargo/stable/mod.rs) can use the manifest path
+relative to the checkout. A newly created directory records a 32-byte
+digest of its absolute manifest. A missing or mismatched owner in an
+existing directory selects the original isolated path. The marker handles
+accidental moves and copies. It does not protect against a malicious writer.
+
+`python tools/check_persistent.py --shared-only` uses two disposable copies
+with divergent source and embedded files. It checks per-copy executable
+results, baseline object identity and content, session reuse, owner mismatch
+and a subsequent compile error.
+
 ## Reusing registry libraries
 
 After Cargo selects dirty units, the [executor](../patches/cargo/stable/executor.rs)

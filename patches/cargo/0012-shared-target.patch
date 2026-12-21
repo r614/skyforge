@@ -1,0 +1,14 @@
+diff --git a/src/workspace/workspace.rs b/src/workspace/workspace.rs
+--- a/src/workspace/workspace.rs
++++ b/src/workspace/workspace.rs
+@@ -256,7 +256,9 @@
+                 hash.update(name.as_bytes()).update(&[0]).update(manifest);
+                 ws.target_dir().join("skyforge-dev").join(&hash.finalize().to_hex()[..32])
+             } else {
+-                ws.target_dir().join(name).join(&blake3::hash(manifest).to_hex()[..32])
++                let suffix = crate::skyforge::shared_output(&ws, name)
++                    .unwrap_or_else(|| blake3::hash(manifest).to_hex()[..32].to_owned());
++                ws.target_dir().join(name).join(suffix)
+             });
+             if gctx.get_env_os("SKYFORGE_FRONTEND_DIR").is_some() {
+                 ws.target_dir = Some(ws.target_dir().join("frontend-v1"));

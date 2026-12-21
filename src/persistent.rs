@@ -16,9 +16,23 @@ use std::{
 use watch::Watch;
 
 fn enabled(args: &[OsString]) -> bool {
-    args.first().is_some_and(|a| a == "test")
+    let shared = args.first().is_some_and(|a| a == "share");
+    let flags = if shared { &args[1..] } else { args };
+    flags.first().is_some_and(|a| a == "test")
+        && crate::session_args(flags, true)
         && !runtime::bundled()
-        && !crate::share::enabled()
+        && (!(shared || crate::share::enabled())
+            || (variable("SKYFORGE_NATIVE_SCHEDULE").is_none_or(|v| v == "1")
+                && [
+                    "SKYFORGE_FRONTEND",
+                    "SKYFORGE_FRONTEND_DIR",
+                    "SKYFORGE_SEMANTIC_DIR",
+                    "SKYFORGE_BORROW_METADATA",
+                    "SKYFORGE_DIRECT_SEED",
+                    "SKYFORGE_IN_COMPILER",
+                ]
+                .iter()
+                .all(|key| variable(key).is_none())))
         && variable("SKYFORGE_SYSTEM").is_none()
         && variable("SKYFORGE_SESSION_DRIVER").is_none()
         && variable("CARGO_MAKEFLAGS").is_none()
@@ -125,7 +139,7 @@ pub fn try_run(args: &[OsString]) -> Option<io::Result<ExitCode>> {
     {
         return None;
     }
-    let cmd = match runtime::persistent_session(args) {
+    let cmd = match runtime::persistent_session(args, true) {
         Ok(cmd) => cmd,
         Err(error) if explicit => return Some(Err(error)),
         Err(_) => return None,
@@ -184,7 +198,7 @@ fn run(args: &[OsString], cmd: Command, root: PathBuf) -> io::Result<ExitCode> {
     if busy || live >= 2 {
         // This command owns the caller's console and can run tests directly.
         return Ok(crate::exit(
-            runtime::session(args)?
+            runtime::persistent_session(args, false)?
                 .env("SKYFORGE_INTERNAL_ONCE", "1")
                 .status()?,
         ));
@@ -266,15 +280,10 @@ pub fn host(nonce: &OsStr, args: &[OsString]) -> io::Result<ExitCode> {
     let nonce = nonce
         .to_str()
         .ok_or_else(|| io::Error::other("invalid nonce"))?;
-    if nonce.len() != 16
-        || !nonce.bytes().all(|b| b.is_ascii_hexdigit())
-        || !args.first().is_some_and(|arg| arg == "test")
-        || !enabled(args)
-        || !crate::session_args(args, true)
-    {
+    if nonce.len() != 16 || !nonce.bytes().all(|b| b.is_ascii_hexdigit()) || !enabled(args) {
         return Err(io::Error::other("invalid host"));
     }
-    let mut cmd = runtime::persistent_session(args)?;
+    let mut cmd = runtime::persistent_session(args, true)?;
     let dir = root()?.join(format!("{}-{nonce}", key(args, &cmd)?));
     if variable("SKYFORGE_GRAPH_WRITES").as_deref() == Some(OsStr::new("checkpoint")) {
         // A counter is meaningful inside this host only. Generate its tag
