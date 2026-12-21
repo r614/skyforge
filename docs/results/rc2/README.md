@@ -4,14 +4,35 @@
 
 Same itoa revision and single-job protocol as the earlier 296 ms result
 below. The new arm used the prepared component with its defaults and no
-session flags. All 11 tests ran outside each timed pair. Wall time on this
-machine changed substantially between runs, including for stock Cargo.
-Compare only within a run.
+session flags. All 11 tests ran outside each timed pair. Both arms now
+use absolute executable paths. Compare within a run because the host's
+absolute timings varied substantially.
 
 | Warm command | Cargo ms | Skyforge ms | Ratio of medians |
 | --- | --- | --- | ---: |
-| Edit | 951, 934, 897, 899 | 566, 589, 532, 541 | 916.5 / 553.5 = 1.66× |
-| Unchanged | 195, 216, 205, 204 | 35, 30, 30, 28 | 204.5 / 30 = 6.82× |
+| Edit | 848, 870, 808, 943 | 542, 564, 556, 598 | 859 / 560 = 1.53× |
+| Unchanged | 114, 147, 150, 121 | 37, 15, 28, 31 | 134 / 29.5 = 4.54× |
+
+Separate Windows Job measurements include a sampler in each process tree.
+All numbers below are medians for **edits**. CPU attribution uses observed
+process handles and may miss short-lived processes. Total Job CPU covers
+the full tree. Memory columns are sampled peaks in MiB. Private WS counts
+resident pages private to the processes. Total WS can count shared compiler
+and LLVM pages multiple times. Private commit includes non-resident pages.
+
+| Launch path | Wall ms | Job CPU ms | rustc CPU ms | Link CPU ms | Private WS | Total WS | Private commit |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [Direct Cargo](session-direct.jsonl) | 890 | 859 | 500 | 141 | 67.7 | 144.1 | 185.4 |
+| [Direct Skyforge](session-direct.jsonl) | 567.5 | 547 | 414 | 86 | 41.9 | 189.8 | 195.7 |
+| [Cargo via rustup](session-proxy.jsonl) | 987.5 | 938 | 516 | 141 | 69.7 | 154.5 | 187.5 |
+| [Skyforge with rustup](session-proxy.jsonl) | 645.5 | 734 | 430 | 125 | 45.3 | 192.4 | 198.5 |
+
+Direct Skyforge retained 19.7 MiB of private resident memory at the end
+of an edit. Cargo exited. Median logical reads/writes were 11.1/2.1 MiB
+for Skyforge and 21.5/4.1 MiB for Cargo. Unchanged commands took 136 and
+27.5 ms on the direct path and 218 and 109.5 ms with rustup, respectively
+for Cargo and Skyforge. Unchanged Skyforge commands read more data than
+Cargo (1.7 vs 0.85 MiB). Logical transfers include cached and non-disk I/O.
 
 In a separate traced run the median edit took 549.5 ms. Cargo reused its
 graph and two workers. The library request took 99.4 ms and the integration
@@ -61,7 +82,20 @@ python tools/check_functions.py --units 8
 python tools/check_functions.py --units 32
 ```
 
+For the Windows counters, use Python with `psutil==7.1.3` installed.
+
+```sh
+python tools/profile_processes.py --itoa target/probe-itoa
+python tools/profile_processes.py --itoa target/probe-itoa --proxy
+```
+
 ## Separate CLI processes and shared frontend work
+
+**Historical startup caveat.** The older timing script passed a modified
+PATH to its children but invoked an unqualified `cargo`. Reproduction on
+Windows observed both the rustup proxy and Cargo in that arm. The prepared
+launcher was invoked by its absolute path. Treat the ratios in this
+section as confounded. Use the matched comparisons above.
 
 Windows, Rust 1.100.1, one build job, one checkout of itoa
 at `e2766b868e4ac1ae2bf5bea1ac43d4c0da23b899`. Each invocation launched

@@ -46,7 +46,19 @@ def products(crate_dir):
     return objects
 
 
+def cargo(env):
+    # CreateProcess can look up an unqualified executable on the observer's
+    # PATH before applying the child's environment. Resolve both arms using
+    # the requested path or we may time an extra rustup proxy for Cargo.
+    path = shutil.which("cargo" + SUFFIX, path=env["PATH"])
+    if not path or not Path(path).is_absolute():
+        raise RuntimeError("Cargo not found on the benchmark PATH")
+    return Path(path)
+
+
 def run(cmd, cwd, env, success=True):
+    if cmd[0] == "cargo":
+        cmd = [cargo(env), *cmd[1:]]
     start = time.monotonic()
     result = subprocess.run(cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                             capture_output=True, text=True, timeout=60)
@@ -239,6 +251,7 @@ def timing(exe, root, env, fixture=None, auto=False):
     else:
         settings["SKYFORGE_PERSIST"] = "1"
     settings.pop("SKYFORGE_TRACE", None)
+    selected = cargo(settings)
     times = [[], []]
     for edit in range(5):
         if fixture:
@@ -246,7 +259,7 @@ def timing(exe, root, env, fixture=None, auto=False):
         else:
             source.write_text(f"#[test] fn checked() {{ assert_eq!(std::hint::black_box({edit}), {edit}) }}")
         for arm in ((0, 1) if edit % 2 == 0 else (1, 0)):
-            cmd = [("cargo", exe)[arm], "test", "--release", "--frozen", *selection, "--no-run"]
+            cmd = [(selected, exe)[arm], "test", "--release", "--frozen", *selection, "--no-run"]
             ms, _ = run(cmd, tree, settings)
             unchanged, _ = run(cmd, tree, settings)
             if fixture:
