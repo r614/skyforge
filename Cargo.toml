@@ -1,12 +1,14 @@
 [package]
 default-run = "cargo-skyforge"
 name = "cargo-skyforge"
-version = "0.2.0"
+version = "0.0.1"
 edition = "2021"
 rust-version = "1.85"
-description = "An on-demand compiler scheduler for concurrent Cargo builds"
+description = "A shared compilation engine for Rust that coordinates concurrent Cargo builds and reuses incremental state"
 repository = "https://github.com/r614/skyforge"
-publish = false
+license = "MIT OR Apache-2.0"
+include = ["src/**", "tests/**", "README.md", "LICENSE-MIT", "LICENSE-APACHE", "Cargo.lock"]
+categories = ["development-tools::cargo-plugins"]
 
 [profile.release]
 strip = true

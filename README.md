@@ -27,8 +27,12 @@ release builds, <code>cargo test --no-run</code>.
 Install on Linux, macOS or Windows with Rust 1.85 or later.
 
 ```sh
-cargo install --git https://github.com/r614/skyforge --locked cargo-skyforge
+cargo install cargo-skyforge --locked
 ```
+
+This installs `skyforge` and `cargo-skyforge` with scheduling and incremental
+sharing. The experimental compiler used in the benchmarks above requires a
+separate [source build](docs/usage.md#repeat-tests-in-a-session).
 
 Run this wherever you normally run Cargo.
 
@@ -85,3 +89,7 @@ In a separate [ten-build experiment](docs/scaling.md) on Windows 11,
 Skyforge finished function edits **1.80× faster** and module edits
 **4.57× faster** over six warm rounds. That experiment used a different
 development linker and larger test executables.
+
+## License
+
+Licensed under either the [MIT License](LICENSE-MIT) or the [Apache License 2.0](LICENSE-APACHE), at your option.
