@@ -15,6 +15,29 @@ revision = "20ddd01716a87c0fcf06ae4752d85a4abc15bcdf"
 host = {"linux": "x86_64-unknown-linux-gnu", "win32": "x86_64-pc-windows-msvc"}.get(sys.platform)
 suffix = ".exe" if os.name == "nt" else ""
 driver = "skyforge-rustc" + suffix
+if not sys.argv[1]:
+    commit = sys.argv[4]
+    if not host or len(commit) != 40 or any(c not in "0123456789abcdef" for c in commit):
+        sys.exit("No compatible release source")
+    # Only this explicit command may download sources. Check the pinned
+    # revision before executing any build scripts. Limit build concurrency.
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env.update(CARGO_BUILD_JOBS="1", RAYON_NUM_THREADS="1")
+        def git(*args):
+            return subprocess.check_output(["git", *args], cwd=root, env=env, text=True).strip()
+        git("init", "-q")
+        git("fetch", "--depth=1", "https://github.com/r614/skyforge.git", commit)
+        if git("rev-parse", "FETCH_HEAD^{commit}") != commit:
+            sys.exit("Unexpected release revision")
+        git("checkout", "--detach", commit)
+        subprocess.run([sys.executable, "tools/rustc.py", "--stable", "session-setup"],
+                       cwd=root, env=env, check=True)
+        prepared = root / "target" / ("partition" if suffix else "experiment") / "release"
+        subprocess.run([sys.executable, "-I", "-c", (root / "src/install.py").read_text("utf-8"),
+                        prepared, target, sys.argv[3]], cwd=root, env=env, check=True)
+    sys.exit(0)
 raw = (source / manifest).read_bytes()
 spec = json.loads(raw)
 files = spec["files"]

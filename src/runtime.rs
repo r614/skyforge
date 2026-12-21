@@ -38,13 +38,23 @@ pub fn component_status() -> io::Result<()> {
     Ok(())
 }
 
-pub fn install(source: &Path) -> io::Result<()> {
+pub fn install(source: Option<&Path>) -> io::Result<()> {
     let dir = installed(&env::current_exe()?);
+    let source = match source {
+        Some(path) => path.canonicalize()?,
+        None if !env!("SKYFORGE_RELEASE_REV").is_empty() => PathBuf::new(),
+        None => {
+            return Err(io::Error::other(
+                "local build: supply a trusted prepared directory",
+            ))
+        }
+    };
     let status = Command::new(if cfg!(windows) { "python" } else { "python3" })
         .args(["-I", "-c", include_str!("install.py")])
-        .arg(source.canonicalize()?)
+        .arg(source)
         .arg(&dir)
         .arg(env!("CARGO_PKG_VERSION"))
+        .arg(env!("SKYFORGE_RELEASE_REV"))
         .status()?;
     if !status.success() {
         return Err(io::Error::other("component installation failed"));
@@ -171,8 +181,18 @@ pub fn session(args: &[OsString]) -> io::Result<Command> {
             "sessions use a private target directory; omit --target-dir",
         ));
     }
-    let rustc = Command::new("rustc").arg("-vV").output()?;
-    let cargo = cargo(args)?.arg("-Vv").output()?;
+    // Independent probes. Always join the compiler probe, including when
+    // Cargo fails to start, and never retain toolchain guesses between calls.
+    let mut cargo_cmd = cargo(args)?;
+    let (rustc, cargo) = std::thread::scope(|scope| -> io::Result<_> {
+        let version = std::thread::Builder::new()
+            .spawn_scoped(scope, || Command::new("rustc").arg("-vV").output())?;
+        let cargo = cargo_cmd.arg("-Vv").output();
+        let rustc = version
+            .join()
+            .map_err(|_| io::Error::other("toolchain probe failed"))??;
+        Ok((rustc, cargo?))
+    })?;
     if !rustc.status.success()
         || !cargo.status.success()
         || !String::from_utf8_lossy(&rustc.stdout)

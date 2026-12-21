@@ -132,7 +132,7 @@ fn collect(root: &Path, limit: u64, cold: bool) -> io::Result<()> {
             let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
                 continue;
             };
-            let base = name == "base-cwd-v1";
+            let base = matches!(name, "base-cwd-v1" | super::PREVIOUS);
             if !base
                 && !name
                     .strip_suffix(".managed-v1")
@@ -162,7 +162,7 @@ fn collect(root: &Path, limit: u64, cold: bool) -> io::Result<()> {
             Ok::<_, io::Error>(())
         };
         if base {
-            if let Ok(_writer) = guard(&path, true) {
+            if let Ok(_writer) = guard(&path.with_file_name("base-cwd-v1"), true) {
                 let _ = remove();
             }
         } else if let Ok(file) = claim(&path) {

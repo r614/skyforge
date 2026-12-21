@@ -23,7 +23,7 @@ use std::{
 const HELP: &str = "cargo skyforge <cargo-command> [arguments...]
 cargo skyforge status
 cargo skyforge explain [share] <cargo-command> [arguments...]
-cargo skyforge compiler install <prepared-directory>
+cargo skyforge compiler install [prepared-directory]
 cargo skyforge share [--remap-dependencies] <cargo-command> [arguments...]
 cargo skyforge session test --frozen [arguments...] (prepared stable installation)
 cargo skyforge stats
@@ -35,6 +35,7 @@ Examples:
 
 Set SKYFORGE_JOBS to cap active compiler wrappers across builds.
 Set SKYFORGE_ADAPTIVE=1 to reduce concurrency under pressure on Windows or Linux.
+Set SKYFORGE_REPEAT=1 to repeat compatible interactive frozen tests in a prepared session.
 The coordinator starts on demand and stops after 10 seconds idle.
 For ordinary cargo commands set RUSTC_WRAPPER=cargo-skyforge.
 Share uses Git worktrees or SKYFORGE_COPIES, incremental release builds, and remapped source paths.
@@ -111,12 +112,12 @@ fn subcommand(args: &[OsString]) -> io::Result<ExitCode> {
             return Ok(ExitCode::SUCCESS);
         }
         Some("compiler") => {
-            if args.len() != 3 || args[1] != "install" {
+            if !(2..=3).contains(&args.len()) || args[1] != "install" {
                 return Err(io::Error::other(
                     "use skyforge compiler install <trusted prepared directory>",
                 ));
             }
-            runtime::install(Path::new(&args[2]))?;
+            runtime::install(args.get(2).map(Path::new))?;
             return Ok(ExitCode::SUCCESS);
         }
         Some("stats") => {
@@ -128,6 +129,20 @@ fn subcommand(args: &[OsString]) -> io::Result<ExitCode> {
             return Ok(ExitCode::SUCCESS);
         }
         _ => {}
+    }
+    if args[0] == "test"
+        && variable("SKYFORGE_REPEAT").as_deref() == Some(OsStr::new("1"))
+        && !runtime::bundled()
+        && !share::enabled()
+        && variable("SKYFORGE_SYSTEM").is_none()
+        && io::IsTerminal::is_terminal(&io::stdin())
+        && io::IsTerminal::is_terminal(&io::stdout())
+        && repeatable(args)
+    {
+        match runtime::session(args) {
+            Ok(mut command) => return Ok(exit(command.status()?)),
+            Err(e) => eprintln!("skyforge: {e}; running once"),
+        }
     }
     let report = args[0] == "explain";
     let args = if report { &args[1..] } else { args };
@@ -168,7 +183,44 @@ fn subcommand(args: &[OsString]) -> io::Result<ExitCode> {
     if report {
         return Ok(exit(explain::Report::start(&mut cargo)?.run(&mut cargo)?));
     }
+    // No pending cleanup or scheduler lease belongs to the launcher.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        Err(cargo.exec())
+    }
+    #[cfg(not(unix))]
     Ok(exit(cargo.status()?))
+}
+
+fn repeatable(args: &[OsString]) -> bool {
+    // Keep automatic entry deliberately narrow. In particular, never
+    // interpret a test-harness argument as a Cargo option.
+    let mut frozen = false;
+    for arg in &args[1..] {
+        match arg.to_str() {
+            Some("--frozen") => frozen = true,
+            Some("--release" | "--no-run" | "--lib" | "--workspace") => {}
+            _ => return false,
+        }
+    }
+    frozen
+}
+
+#[test]
+fn automatic_sessions_require_frozen_foreground_options() {
+    let eligible = |args: &str| {
+        repeatable(
+            &args
+                .split_whitespace()
+                .map(OsString::from)
+                .collect::<Vec<_>>(),
+        )
+    };
+    assert!(eligible("test --release --frozen --lib --no-run"));
+    assert!(!eligible("test --release"));
+    assert!(!eligible("test -- --frozen"));
+    assert!(!eligible("test --frozen --target my-target"));
 }
 
 fn fingerprint(s: impl Hash) -> u64 {

@@ -1,9 +1,12 @@
 //! Prepared-driver baselines only. No compiler opens this directory
 //! directly: readers hold a shared guard until their private fork is done.
-//! Keep exactly one baseline and replace it at most once per day.
+//! Keep the last two successful daily baselines under the same guard.
 use super::{fork, fs, io, Path};
 use std::time::Duration;
 pub(super) mod cache;
+mod similarity;
+
+const PREVIOUS: &str = "base-cwd-v1-previous";
 
 #[cfg(windows)]
 fn guard(base: &Path, publish: bool) -> io::Result<fs::File> {
@@ -37,12 +40,36 @@ fn guard(base: &Path, publish: bool) -> io::Result<fs::File> {
 }
 
 pub(super) fn seed(base: &Path, private: &Path) -> &'static str {
+    seed_with(base, private, similarity::current)
+}
+
+fn seed_with(
+    base: &Path,
+    private: &Path,
+    sample: impl FnOnce() -> Option<similarity::Sketch>,
+) -> &'static str {
     if private.is_dir() {
         return "private";
     }
     if let Ok(_reader) = guard(base, false) {
-        if base.is_dir() && fork(base, private).is_ok() {
-            return "baseline";
+        let previous = base.with_file_name(PREVIOUS);
+        let mut choices = [base, previous.as_path()];
+        if previous.is_dir()
+            && base.is_dir()
+            && similarity::prefer_previous(base, &previous, sample())
+        {
+            choices.swap(0, 1);
+        }
+        for candidate in choices {
+            if candidate.symlink_metadata().is_ok_and(|m| m.is_dir())
+                && fork(candidate, private).is_ok()
+            {
+                return if candidate == base {
+                    "baseline"
+                } else {
+                    "previous"
+                };
+            }
         }
     }
     "producer"
@@ -66,6 +93,15 @@ pub(super) fn refresh(base: &Path, private: &Path) {
 }
 
 fn publish(base: &Path, private: &Path, interval: Duration) {
+    publish_with(base, private, interval, similarity::current)
+}
+
+fn publish_with(
+    base: &Path,
+    private: &Path,
+    interval: Duration,
+    sample: impl FnOnce() -> Option<similarity::Sketch>,
+) {
     if !due(base, interval) {
         return;
     }
@@ -94,6 +130,13 @@ fn publish(base: &Path, private: &Path, interval: Duration) {
         let _ = fs::remove_dir_all(new);
         return;
     }
+    if !super::objects::deduplicate(&new) {
+        let _ = fs::remove_dir_all(&new);
+        return;
+    }
+    if let Some(sketch) = sample() {
+        sketch.save(&new);
+    }
     if base.exists() && fs::rename(base, &retired).is_err() {
         let _ = fs::remove_dir_all(new);
         return;
@@ -103,12 +146,56 @@ fn publish(base: &Path, private: &Path, interval: Duration) {
         let _ = fs::remove_dir_all(new);
         return;
     }
-    let _ = fs::remove_dir_all(retired);
+    // Rotation only renames existing files. Never duplicate a third
+    // generation or discard the previous snapshot on failed publication.
+    if retired.is_dir() {
+        let previous = base.with_file_name(PREVIOUS);
+        let _ = fs::remove_dir_all(&previous);
+        if fs::rename(&retired, previous).is_err() {
+            let _ = fs::remove_dir_all(retired);
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cold_reader_selects_similar_snapshot_and_preserves_private_history() {
+        let root = std::env::temp_dir().join(format!("sf-similarity-{}", std::process::id()));
+        let base = root.join("base-cwd-v1");
+        let private = root.join("tree-a");
+        let graph = Path::new("crate/s-final/dep-graph.bin");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir_all(private.join(graph.parent().unwrap())).unwrap();
+        let publish_graph = |contents: &[u8]| {
+            fs::write(private.join(graph), contents).unwrap();
+            publish_with(&base, &private, Duration::ZERO, || {
+                similarity::Sketch::new(contents)
+            });
+        };
+        publish_graph(b"old branch\nunchanged");
+        publish_graph(b"new branch");
+        let other = root.join("tree-b");
+        assert_eq!(
+            seed_with(&base, &other, || similarity::Sketch::new(
+                b"old branch\nedit"
+            )),
+            "previous"
+        );
+        assert_eq!(
+            fs::read(other.join(graph)).unwrap(),
+            b"old branch\nunchanged"
+        );
+        assert_eq!(seed_with(&base, &other, || panic!()), "private");
+        assert_eq!(seed_with(&base, &root.join("tree-c"), || None), "baseline");
+        publish_graph(b"third");
+        assert_eq!(
+            fs::read(root.join(PREVIOUS).join(graph)).unwrap(),
+            b"new branch"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn rolling_publication_retains_private_history_and_respects_readers() {
         let root = std::env::temp_dir().join(format!("sf-rolling-{}", std::process::id()));

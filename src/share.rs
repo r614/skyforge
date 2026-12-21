@@ -5,6 +5,8 @@ use crate::{fingerprint, value, variable};
 #[cfg(windows)]
 mod borrow;
 #[cfg(any(windows, target_os = "linux"))]
+mod objects;
+#[cfg(any(windows, target_os = "linux"))]
 mod rolling;
 use std::{
     env,
@@ -814,6 +816,9 @@ fn copy_snapshot(from: &Path, to: &Path, depth: usize, clone: &mut bool) -> io::
     for item in fs::read_dir(from)? {
         let item = item?;
         let name = item.file_name();
+        if depth == 0 && name == ".skyforge-input-v1" {
+            continue;
+        }
         let kind = item.file_type()?;
         let src = item.path();
         let dst = to.join(&name);

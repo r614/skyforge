@@ -42,6 +42,20 @@ These counters cannot establish how much work rustc reused.
 
 ## Repeat tests in a session
 
+Starting with the 0.0.2 registry package, `skyforge compiler install`
+fetches the exact Git revision recorded by Cargo at publication and builds
+the component locally. This explicit command requires Git, Python 3.11+,
+the pinned Rust toolchain below and the [session build prerequisites](linux.md).
+It limits Cargo to one job. Allow space for a full Cargo and compiler build.
+The revision must already be on GitHub. For local development or an offline
+install, use the prepared-directory form below.
+
+Set `SKYFORGE_REPEAT=1` to enter a session automatically from an interactive
+`skyforge test --frozen` with a compatible installation. The supported
+additional flags are `--lib`, `--workspace`, `--release` and `--no-run`.
+Pipes, redirected output and other arguments keep the single-run behavior.
+There is no background session after the foreground process exits.
+
 For quick edit and test cycles, the experimental Rust 1.100.1 build can keep Cargo's validated workspace and compilation units around. It also keeps up to two eligible rustc processes ready per session. Cargo still checks freshness and runs each selected test executable in a new process.
 
 Prepare once from this repository with Git, Python and rustup. This builds a patched copy of the matching Cargo and a driver that uses private rustc APIs. The regular installation above needs neither.
@@ -61,8 +75,11 @@ cannot authenticate an external publisher. No downloads occur during builds.
 For eligible native incremental tests, libraries and binaries built with
 `share` from the checkout root, this driver uses rustc's working-directory
 mapping to seed a later checkout without reserving paths. The producer
-keeps its own history. A successful build may refresh one baseline per
-unit after 24 hours. Explicit remaps and dependency remapping use the
+keeps its own history. Successful builds can refresh the baseline every
+24 hours and keep the previous generation. With two candidates, a new
+checkout compares a sample of line hashes from the first 64 KiB of the
+crate entry file. Missing samples and ties favor the newest generation.
+Rustc still validates the selected history. Explicit remaps and dependency remapping use the
 original path lists. Prepared executable builds schedule the actual link
 phase separately unless `SKYFORGE_PHASE_LINK=0`.
 Skyforge checks the compiler and arguments Cargo actually supplies. It leaves
@@ -219,6 +236,11 @@ If your project already supplies path remaps, Skyforge leaves them alone. A loca
 `stats` prints the store path. Git uses `<git-common-dir>/skyforge/v3`. Plain copies use `<Cargo home>/skyforge/v3/copies-…`. Working directories are excluded. `unique_bytes` counts hard-linked files once. `baseline_links` counts native objects in the latest private sessions still linked to baseline files. Neither counter measures CPU time.
 
 Set `SKYFORGE_TRACE=1` to see candidate selection and timing. Cargo can replay old diagnostics. A candidate does not establish that rustc loaded or reused it.
+
+Set `SKYFORGE_DEDUP_OBJECTS=1` to deduplicate immutable native objects during
+rolling publication. A separate index holds at most 1,024 hard links to
+objects up to 1 MiB each. Skyforge compares bytes before replacing links.
+This adds reads and can retain up to 1 GiB outside the following quota.
 
 Set `SKYFORGE_CACHE_MIB` to a positive integer for a soft per-store logical
 size budget on prepared rolling baselines and managed checkout histories.

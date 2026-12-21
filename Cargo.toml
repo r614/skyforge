@@ -8,7 +8,7 @@ rust-version = "1.85"
 description = "A shared compilation engine for Rust that coordinates concurrent Cargo builds and reuses incremental state"
 repository = "https://github.com/r614/skyforge"
 license = "MIT OR Apache-2.0"
-include = ["src/**", "tests/**", "README.md", "LICENSE-MIT", "LICENSE-APACHE", "Cargo.lock"]
+include = ["build.rs", "src/**", "tests/**", "README.md", "LICENSE-MIT", "LICENSE-APACHE", "Cargo.lock"]
 categories = ["development-tools::cargo-plugins"]
 
 [lib]

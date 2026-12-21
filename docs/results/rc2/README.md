@@ -1,5 +1,28 @@
 # Windows 0.0.2 follow-up
 
+## Scoped startup and mapping probes
+
+On the same Windows host with one Cargo job, I alternated the previous
+prepared launcher and a build overlapping Cargo and rustc version checks
+against one warm itoa checkout. Each ran `session test --release --offline
+--locked --test test --no-run` with `q` on stdin. Excluding the first launch
+per binary, wall times in ms were 441, 384, 431, 354, 434 (median 431)
+and 344, 384, 299, 376, 298 (median 344). These include process startup and
+shutdown. Launcher directories differed. This small comparison cannot
+isolate the cost of each probe.
+
+[The reader probe](../../../tools/check_retention.rs) compared 100 guarded
+opens of the installed Rust 1.100.1 libstd metadata on NTFS. Fresh mappings
+took 7.28 and 7.06 ms, retained mappings took 4.48 and 3.67 ms. It checks
+the initial bytes and requires every retained open to hit. This excludes
+rustc decoding and compilation. For an experimental Windows worker built
+with `--sysroot-view`, set `SKYFORGE_SYSROOT_VIEW=read` and
+`SKYFORGE_SYSROOT_RETAIN=1` to try it. Mapping retention is limited to 32
+files and 32 MiB per worker and can prevent replacement until that worker
+exits. The standard prepared driver does not include this experiment.
+
+## Three concurrent copies
+
 Three simultaneous itoa worktrees, Windows 11, 24 logical CPUs, Rust 1.100.1.
 Each row shows medians over three warm edit waves. Cargo used its normal
 scheduler. Skyforge had three compiler slots. Test execution and the opening
