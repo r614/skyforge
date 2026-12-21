@@ -130,7 +130,7 @@ Run inside a listed root. Use absolute, non-overlapping UTF-8 paths without equa
 All builds connected to the same local coordinator share one budget,
 regardless of repository, directory or Cargo workspace. On a machine with
 24 available logical CPUs, three projects using the default wrapper share
-12 compiler slots in total. Up to two of those jobs can be link-heavy.
+12 compiler slots in total. The wrapper normally allows two link-heavy jobs. On x64 Windows MSVC it allows three if the broker starts with at least 16 available logical CPUs and 16 GiB of available physical memory. Set `SKYFORGE_LINK_JOBS=2` for lower peak memory.
 When several builds are waiting, Skyforge favors the build with fewer
 running jobs.
 
@@ -149,7 +149,7 @@ they use Skyforge, for example through `RUSTC_WRAPPER=cargo-skyforge`.
 | Variable | Default | What it controls |
 | --- | --- | --- |
 | `SKYFORGE_JOBS` | Half the logical CPUs, rounded up | Total active compiler wrappers |
-| `SKYFORGE_LINK_JOBS` | 2 for the wrapper, [session defaults vary](driver.md#execution) | Concurrent jobs building executable or test binaries |
+| `SKYFORGE_LINK_JOBS` | 2 or 3 for the wrapper, [session defaults vary](driver.md#execution) | Concurrent jobs building executable or test binaries |
 | `SKYFORGE_IDLE_SECS` | 10 | Time before idle shutdown |
 | `SKYFORGE_PORT` | 39627 | Loopback scheduling group |
 | `SKYFORGE_ADAPTIVE` | Off | Set to `1` to reduce admission under pressure on Windows or Linux |

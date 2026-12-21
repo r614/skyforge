@@ -168,6 +168,8 @@ def identity(env, path, prepared=False):
 
 def experiment(args):
     options = {}
+    if getattr(args, "prepared_session", False):
+        options["SKYFORGE_BENCH_PREPARED"] = "1"
     if args.graph_writes:
         if (args.graph_writes == "checkpoint" and args.incremental_link
                 and args.stage_objects not in ("digest", "journal")):
@@ -240,7 +242,9 @@ def launcher(options):
                 "SKYFORGE_GRAPH_READ", "SKYFORGE_QUERY_VIEW"}
     switches.update("SKYFORGE_" + feature.upper() for feature in TABLE_FIELDS)
     if switches.isdisjoint(options):
-        return LAUNCHER
+        return PREPARED if options.get("SKYFORGE_BENCH_PREPARED") == "1" else LAUNCHER
+    if options.get("SKYFORGE_BENCH_PREPARED") == "1":
+        raise ValueError("prepared session cannot select other experimental drivers")
     from build_experiment import DEST
     path = DEST / LAUNCHER.name
     if sys.platform == "linux" and (switches.intersection(options) - {
@@ -494,6 +498,9 @@ def worker(cfg):
         trace = mode == "session" and cfg["diagnose"]
         if mode == "session":
             env.update(cfg["options"])
+        elif mode in ("cli", "share", "prepared"):
+            env.update({k: v for k, v in cfg["options"].items()
+                        if k in ("SKYFORGE_JOBS", "SKYFORGE_LINK_JOBS")})
         if cfg.get("disk_profile"):
             import disk_profile
             drives = ((tree / "target" / ALL_TARGETS[mode]).resolve().drive for tree in trees)
@@ -1219,7 +1226,9 @@ def run(args):
         options["SKYFORGE_QUERY_VIEW"] = args.query_view
     if args.phase_limit:
         options["SKYFORGE_PHASE_LIMIT"] = args.phase_limit
-    if options and "session" not in args.modes:
+    if options and "session" not in args.modes and (
+            set(options) - {"SKYFORGE_JOBS", "SKYFORGE_LINK_JOBS"}
+            or not set(args.modes).intersection(("cli", "share", "prepared"))):
         raise ValueError("session options need session mode")
     data = dict(project=info["project"], revision=project.revision, lock_sha256=info["lock_sha256"],
                 modes=args.modes, agents=args.count, rounds=args.rounds, first_edit=args.first_edit,
@@ -1831,6 +1840,7 @@ def main():
     warm = commands.add_parser("prime")
     warm.add_argument("--root", type=Path, required=True)
     warm.add_argument("--cli", type=Path, default=CLI)
+    warm.add_argument("--prepared-session", action="store_true")
     warm.add_argument("--modes", nargs="+", choices=ALL_TARGETS, default=list(TARGETS))
     warm.add_argument("--start", type=int, default=0)
     warm.add_argument("--count", type=int, default=10)
@@ -1844,6 +1854,7 @@ def main():
     measure = commands.add_parser("run")
     measure.add_argument("--root", type=Path, required=True)
     measure.add_argument("--cli", type=Path, default=CLI)
+    measure.add_argument("--prepared-session", action="store_true")
     measure.add_argument("--modes", nargs="+", choices=ALL_TARGETS, default=list(TARGETS))
     measure.add_argument("--count", type=int, required=True)
     measure.add_argument("--rounds", type=int, default=6)

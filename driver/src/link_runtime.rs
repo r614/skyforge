@@ -117,7 +117,9 @@ pub(super) fn configure(config: &mut Config, trace: bool) {
         },
     );
     opts.externs = Externs::new(externs);
-    config.override_queries = Some(|_, providers| {
+    config.override_queries = Some(|_sess, providers| {
+        #[cfg(skyforge_partition)]
+        crate::install_partition(_sess, providers);
         let query = &mut providers.queries.dependency_formats;
         let original = *COMPILER_FORMATS.get_or_init(|| *query);
         if std::ptr::fn_addr_eq(*query, original) {

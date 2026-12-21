@@ -50,6 +50,17 @@ fn session_links(cores: usize) -> usize {
     (cores / 4).clamp(2, 5)
 }
 
+// The wrapper holds a link slot for the entire compiler invocation.
+// Avoid serializing a third warm test build on roomy MSVC hosts.
+#[cfg(any(windows, test))]
+fn wrapper_links(cores: usize, available: u64) -> usize {
+    if cores >= 16 && available >= 16 * 1024 * 1024 * 1024 {
+        3
+    } else {
+        2
+    }
+}
+
 fn connect(timeout_ms: u64) -> io::Result<TcpStream> {
     let s = TcpStream::connect_timeout(&address()?.into(), Duration::from_millis(timeout_ms))?;
     s.set_nodelay(true)?;
@@ -310,13 +321,18 @@ fn choose(
 
 pub fn serve() -> io::Result<()> {
     let jobs = limit()?;
-    let default_links = if cfg!(all(windows, target_env = "msvc", target_arch = "x86_64"))
-        && env::var_os("SKYFORGE_SESSION_DRIVER").as_deref() == Some("1".as_ref())
-    {
-        session_links(thread::available_parallelism().map_or(1, usize::from))
-    } else {
-        2
-    };
+    let mut default_links = 2;
+    if cfg!(all(windows, target_env = "msvc", target_arch = "x86_64")) {
+        let cores = thread::available_parallelism().map_or(1, usize::from);
+        if env::var_os("SKYFORGE_SESSION_DRIVER").as_deref() == Some("1".as_ref()) {
+            default_links = session_links(cores);
+        } else {
+            #[cfg(windows)]
+            if let Some((_, _, _, available)) = crate::resources::system() {
+                default_links = wrapper_links(cores, available);
+            }
+        }
+    }
     let links = setting("SKYFORGE_LINK_JOBS", default_links, 256)?.min(jobs);
     let idle = Duration::from_secs(setting("SKYFORGE_IDLE_SECS", 10, 3600)? as u64);
     let listener = match TcpListener::bind(address()?) {
@@ -458,6 +474,9 @@ mod tests {
     }
     #[test]
     fn prepared_link_budget_is_bounded() {
+        assert_eq!(wrapper_links(24, 15 << 30), 2);
+        assert_eq!(wrapper_links(8, 20 << 30), 2);
+        assert_eq!(wrapper_links(16, 16 << 30), 3);
         assert_eq!(
             [1, 8, 12, 16, 24, 128].map(session_links),
             [2, 2, 3, 4, 5, 5]

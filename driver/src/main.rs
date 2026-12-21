@@ -128,6 +128,19 @@ struct Driver {
     trace: bool,
 }
 
+#[cfg(skyforge_partition)]
+fn install_partition(sess: &rustc_session::Session, providers: &mut rustc_middle::util::Providers) {
+    if sess.opts.test
+        && sess.opts.incremental.is_some()
+        && env::var_os("SKYFORGE_CGU_GROUPS").as_deref() != Some("off".as_ref())
+    {
+        let mut local = *providers;
+        sf_rustc_monomorphize::provide(&mut local);
+        providers.queries.collect_and_partition_mono_items =
+            local.queries.collect_and_partition_mono_items;
+    }
+}
+
 impl Callbacks for Driver {
     fn config(&mut self, config: &mut Config) {
         rustc_driver::TimePassesCallbacks::default().config(config);
@@ -152,19 +165,6 @@ impl Callbacks for Driver {
             return;
         }
         if config.opts.test && config.opts.incremental.is_some() {
-            #[cfg(skyforge_partition)]
-            if config.override_queries.is_none()
-                && env::var_os("SKYFORGE_CGU_GROUPS").as_deref() != Some("off".as_ref())
-            {
-                // Keep the installed compiler's other providers, including
-                // any selected by the active codegen backend.
-                config.override_queries = Some(|_, providers| {
-                    let mut local = *providers;
-                    sf_rustc_monomorphize::provide(&mut local);
-                    providers.queries.collect_and_partition_mono_items =
-                        local.queries.collect_and_partition_mono_items;
-                });
-            }
             if env::var_os("SKYFORGE_TIME_PASSES").as_deref() == Some("1".as_ref()) {
                 config.opts.unstable_opts.time_passes = true;
                 config.opts.unstable_opts.time_passes_format =
@@ -209,6 +209,15 @@ impl Callbacks for Driver {
         // Preserve the same test runtime and incremental identity when
         // comparing linkers. Explicit project linker settings still win.
         let incremental_link = link::configure(config, self.trace, select_lld);
+        // The split runtime registers both providers together. Leave
+        // unrelated overrides alone when another backend owns the hook.
+        #[cfg(skyforge_partition)]
+        if config.opts.test
+            && config.opts.incremental.is_some()
+            && config.override_queries.is_none()
+        {
+            config.override_queries = Some(install_partition);
+        }
         if select_lld {
             config.opts.cg.linker = Some("rust-lld".into());
         }
