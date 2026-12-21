@@ -17,9 +17,9 @@ diff --git a/driver/src/main.rs b/driver/src/main.rs
 +        if incremental_link {
 +            rustc_interface::stage::reserve(config);
 +        }
-         if select_lld {
-             config.opts.cg.linker = Some("rust-lld".into());
-         }
+         // The split runtime registers both providers together. Leave
+         // unrelated overrides alone when another backend owns the hook.
+         #[cfg(skyforge_partition)]
 @@ -220,12 +225,13 @@
          }));
      }

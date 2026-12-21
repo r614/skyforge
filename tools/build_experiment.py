@@ -117,6 +117,21 @@ PATCHES = ROOT / "patches/rustc"
 DEST = ROOT / "target/experiment/release"
 
 
+def apply_patch(stage, env, name):
+    # The scratch tree normally sits inside Skyforge's target/. Git can
+    # discover the outer repository and silently skip every path as outside
+    # the current prefix, even with --no-index and exit status zero.
+    isolated = dict(env, GIT_CEILING_DIRECTORIES=str(stage.parent))
+    data = (PATCHES / f"{name}.patch").read_bytes().replace(b"\r\n", b"\n")
+    subprocess.run(["git", "-c", "core.autocrlf=false", "apply", "--no-index", "-"],
+                   input=data, check=True, cwd=stage, env=isolated)
+    if name == "partition":
+        source = (stage / "rustc_monomorphize/src/partitioning.rs").read_text("utf-8")
+        if not all(hook in source for hook in ("isolation::place(cx,", "isolation::reserve(cx,",
+                                               "groups::prepare(cx,")):
+            raise RuntimeError("missing Skyforge partition hooks in staged rustc")
+
+
 def patch(stage, env, *, owners=False, candidates=False, expansion=False, parser=False, frontend=False, lazy=False,
           sysroot_view=False, recycle_inputs=False, walks=False, lookups=False):
     shutil.copytree(ROOT / "driver/src", stage / "driver/src")
@@ -128,7 +143,6 @@ def patch(stage, env, *, owners=False, candidates=False, expansion=False, parser
         raw = path.read_bytes()
         if b"\r\n" in raw:
             path.write_bytes(raw.replace(b"\r\n", b"\n"))
-    isolated = dict(env, GIT_CEILING_DIRECTORIES=str(stage.parent))
     patches = ["compiler", "partition", "driver", "phases", "views", "gate", "kept", "release", "resolver",
                "reading", "seed", "seed_driver", "query_view"]
     for name in ("graph.rs", "spare.rs", "seed.rs", "window.rs", "causes.rs"):
@@ -170,13 +184,11 @@ def patch(stage, env, *, owners=False, candidates=False, expansion=False, parser
         patches.append("leaf")
         shutil.copyfile(PATCHES / "leaf.rs", stage / "rustc_ast_lowering/src/leaf.rs")
     def apply(name):
-        data = (PATCHES / f"{name}.patch").read_bytes().replace(b"\r\n", b"\n")
-        subprocess.run(["git", "-c", "core.autocrlf=false", "apply", "--no-index", "-"],
-                       input=data, check=True, cwd=stage, env=isolated)
+        apply_patch(stage, env, name)
 
     for name in patches:
         apply(name)
-    for name in ("isolation.rs", "groups.rs", "layout.rs"):
+    for name in ("isolation.rs", "families.rs", "groups.rs", "layout.rs"):
         shutil.copyfile(PATCHES / name, stage / "rustc_monomorphize/src" / name)
     for name in ("stage.rs", "cleanup.rs", "journal.rs", "receipt.rs", "phases.rs", "kept.rs"):
         shutil.copyfile(PATCHES / name, stage / "rustc_interface/src" / name)
@@ -353,12 +365,11 @@ def build(stage, *, partition=False, bitcode=False, candidates=False, owners=Fal
             patches.extend(["expansion", "expansion_metadata"])
             shutil.copyfile(PATCHES / "expansion.rs", stage / "rustc_expand/src/expansion.rs")
         for name in patches:
-            subprocess.run(["git", "apply", "--no-index", "-"], cwd=stage, env=env, check=True,
-                           input=(PATCHES / f"{name}.patch").read_text("utf-8").encode())
+            apply_patch(stage, env, name)
         mono = stage / "rustc_monomorphize/src"
         if not LINUX:
             shutil.copyfile(PATCHES / "layout.rs", mono / "layout.rs")
-        for name in ("groups.rs", "isolation.rs"):
+        for name in ("groups.rs", "isolation.rs", "families.rs"):
             shutil.copyfile(PATCHES / name, mono / name)
     else:
         patch(stage, env, owners=owners, candidates=candidates, expansion=expansion, parser=parser,

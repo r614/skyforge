@@ -38,7 +38,18 @@ The [session patch](../patches/cargo/0002-session.patch) and [sccache integratio
 
 When Cargo selects a global rustc wrapper named `sccache`, the session defers it until the executor has the final arguments. Compiler probes and incremental units go directly to the driver. On Windows the executor also leaves oversized commands to Cargo's response-file handling. Expanding them for sccache's own dependency scan can exceed the process command length limit. Other compilations go through the selected wrapper. Only that child loses the incremental environment switches set to `1`, which sccache 0.18 rejects before checking the arguments. Cargo still exposes the wrapper to build scripts and includes it in compiler fingerprinting. A wrapper dispatch counts under `fallback`. Use sccache's own statistics for hits. The [session check](../tools/check_session.py) exercises an offline registry dependency, a local edit, an explicit wrapper reset and a missing executable.
 
-With `--frozen` or `--offline --locked`, the [guard](../patches/cargo/stable/validation.rs) checks the recorded manifest, config, lockfile, compiler and sparse index bytes plus workspace membership, registry extraction markers and target discovery inputs. This includes missing configuration paths and explicit target paths. Rechecks hold shared reader locks while comparing Cargo's index and lockfile. A change, unreadable input, unsupported source or other wrapper causes fresh resolution. Without the flags each request also gets fresh resolution. A custom compiler selection is an error in this mode.
+With `--frozen` or `--offline --locked`, the [guard](../patches/cargo/stable/validation.rs) checks the recorded manifest, config, lockfile, compiler and sparse index bytes plus workspace membership, registry extraction markers and target discovery inputs. This includes missing configuration paths and explicit target paths. Rechecks hold shared reader locks while comparing Cargo's index and lockfile. A change, unreadable input, unsupported source or other wrapper causes fresh resolution. A custom compiler selection is an error in explicit session mode.
+
+The [automatic compile-only path](usage.md#reuse-a-prepared-session-across-commands)
+also accepts unlocked requests. It can keep a validated graph when all
+packages and declared dependencies are local paths. Otherwise Cargo
+recreates its context and resolves the graph again. Eligible workers and
+the original jobserver can transfer to the fresh executor with matching
+job limits and command identities. Graph reuse and worker reuse have
+separate trace counters. The host and clients use directory notifications
+on Windows and x86-64 Linux, with a polling fallback. Atomic file operations
+claim and acknowledge requests. A lost response after dispatch is an error
+because retrying could run a build script twice.
 
 On x64 Windows MSVC, sessions checking at least 256 default sparse registry
 files can [validate them together](../patches/cargo/stable/validation_batch.rs).
@@ -214,7 +225,29 @@ On Windows MSVC, `SKYFORGE_RUST_LLD=1` requests the bundled rust-lld when the pr
 
 ## Function-level reuse and incremental linking
 
-These experiments require a matching pinned driver and an incremental build. Use separate target directories when comparing modes. Cargo can consider an old output fresh when only driver environment variables change. Keep each history local to one trusted checkout. Both switches default to off.
+### Isolating an edited function
+
+In optimized incremental test sessions the prepared driver can split
+one ordinary function per large home unit into a dedicated codegen unit
+before rustc internalizes symbols. Its generic instances move together.
+The [partition hook](../patches/rustc/families.rs) checks for a changed
+optimized MIR node, follows rustc's inline edges on both sides of the
+split and preserves the unit name across edits using the definition hash.
+The default threshold is 64 other roots. Up to four spare units can be
+used. With a full budget of at least four units, one slot can be reclaimed
+by merging two groups. The total stays within rustc's requested limit.
+
+The previous name is only a placement hint. Rustc validates the current
+dependencies and LLVM checks ThinLTO imports. The first split costs extra
+work and edits to inlined code can still invalidate consumers. Use
+`SKYFORGE_FUNCTIONS=0` to disable splitting or `1` to try smaller units.
+Run `python tools/check_functions.py --units 8` for the saturated case and
+`--units 32` for the spare case. Each test runs the resulting executable,
+edits a neighbor and checks object identity, timestamps and contents.
+
+### Other driver experiments
+
+These experiments require a matching pinned driver and an incremental build. Use separate target directories when comparing modes. Cargo can consider an old output fresh when only driver environment variables change. Keep each history local to one trusted checkout. Outside the prepared partition hook described above, both switches default to off.
 
 * `SKYFORGE_FUNCTIONS=1` wraps the [pinned monomorphization partitioner](https://github.com/rust-lang/rust/blob/d080e7dff1b0fc54541545252818f8cccf995d05/compiler/rustc_monomorphize/src/partitioning.rs). A cold build keeps its normal partition. Once there are work products, a changed optimized MIR node can nominate a local nongeneric function. Its stable definition hash names a dedicated unit. The next compilation reads those names from the previous work-product map to retain placement. Rustc validates dependencies and owns object and bitcode reuse throughout.
 * `SKYFORGE_MSVC_INCREMENTAL=1` opts into **development linking** for eligible incremental x64 Windows MSVC executables. Rustc `--test` invocations keep the standard compact link. Set `SKYFORGE_MSVC_INCREMENTAL=force` to include those harnesses when measuring the old behavior. Other compatibility checks still apply. When selected, the driver changes the final link to `/OPT:NOREF,NOICF /INCREMENTAL`. This keeps otherwise unused code and disables identical-code folding. Executable size, addresses, resource use and link success can differ from a normal release build. Validate releases in a clean ordinary Cargo target.

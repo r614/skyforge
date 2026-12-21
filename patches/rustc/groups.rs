@@ -74,7 +74,18 @@ fn read<'tcx>(
 ) -> Option<(Vec<Vec<u16>>, Changes)> {
     let old = tcx.incr_comp_session?.old_session_directory.as_ref()?;
     let products = tcx.dep_graph.previous_work_products();
-    if products.len() != cap {
+    if products.len() != tcx.sess.codegen_units().as_usize() {
+        return None;
+    }
+    // A saturated partition can have one dedicated function outside its
+    // merge plan. Verify that product separately. The remaining names must
+    // still reproduce the entire recorded layout.
+    let dedicated = products.items().any(|(id, wp)| {
+        isolation::family_key(&wp.cgu_name).is_some()
+            && *id == WorkProductId::from_cgu_name(&wp.cgu_name)
+    });
+    let previous_cap = products.len() - usize::from(dedicated);
+    if previous_cap.abs_diff(cap) > 1 {
         return None;
     }
     let local = hint(old.join(if named { NAMED } else { FILE }));
@@ -84,7 +95,7 @@ fn read<'tcx>(
             let len = usize::try_from(meta.len()).ok()?;
             if !meta.is_file()
                 || len < 12
-                || len > byte_len(MAX_INPUTS, cap, named)
+                || len > byte_len(MAX_INPUTS, previous_cap, named)
             {
                 return None;
             }
@@ -100,10 +111,25 @@ fn read<'tcx>(
     };
     let symbols: Vec<_> = units.iter().map(|unit| unit.name()).collect();
     let current: Vec<_> = symbols.iter().map(|s| s.as_str()).collect();
-    let (mut layout, previous) = decode(&bytes, &current, named, products, |_, _| {})?;
+    let (mut layout, previous) =
+        decode(&bytes, &current, named, products, previous_cap, |_, _| {})?;
     let mut changes = Changes::default();
     if named && previous != current {
         changes = align(&mut layout, units, &previous, &current, callers)?;
+    }
+    // Preserve the other groups on the first split and on its removal.
+    // Rerunning the full greedy merger can displace almost every object.
+    let size = |group: &Vec<u16>| {
+        group.iter().map(|&id| units[id as usize].size_estimate()).sum::<usize>()
+    };
+    if previous_cap > cap {
+        let smallest = layout.iter().enumerate().min_by_key(|(_, g)| size(g))?.0;
+        let extra = layout.remove(smallest);
+        layout.iter_mut().min_by_key(|g| size(g))?.extend(extra);
+    } else if previous_cap < cap {
+        let item = layout.iter_mut().filter(|g| g.len() > 1)
+            .min_by_key(|g| size(g))?.pop()?;
+        layout.push(vec![item]);
     }
     changes.shared = shared;
     Some((layout, changes))
@@ -114,7 +140,7 @@ fn read<'tcx>(
 #[cfg(windows)]
 pub(crate) fn anchors(bytes: &[u8], products: &WorkProductMap) -> Option<BTreeMap<String, String>> {
     let mut result = BTreeMap::new();
-    decode(bytes, &[], true, products, |key, first| {
+    decode(bytes, &[], true, products, products.len(), |key, first| {
         result.insert(key.to_owned(), first.to_owned());
     })?;
     Some(result)
@@ -162,9 +188,10 @@ fn decode<'a>(
     current: &[&'a str],
     named: bool,
     products: &WorkProductMap,
+    cap: usize,
     mut visit: impl FnMut(&str, &str),
 ) -> Option<(Vec<Vec<u16>>, Vec<&'a str>)> {
-    parse(bytes, current, named, products.len(), |name, first| {
+    parse(bytes, current, named, cap, |name, first| {
         let id = WorkProductId::from_cgu_name(name);
         products.get(&id).filter(|wp| wp.cgu_name == name)?;
         visit(name, first);

@@ -8,6 +8,10 @@ use std::env;
 
 const PREFIX: &str = "sfi1";
 
+#[path = "families.rs"]
+mod families;
+pub(super) use families::{family_key, reserve};
+
 struct Choice<'tcx> {
     index: usize,
     item: MonoItem<'tcx>,
@@ -125,7 +129,6 @@ pub(super) fn supported(tcx: TyCtxt<'_>) -> bool {
         && opts.incremental.is_some()
         && opts.target_triple.to_string() == env!("SKYFORGE_HOST")
         && tcx.dep_graph.is_fully_enabled()
-        && env::var("SKYFORGE_FUNCTIONS").as_deref() != Ok("1")
         && !tcx.sess.instrument_coverage()
         && opts.unstable_opts.codegen_backend.is_none()
         && !opts.unstable_opts.human_readable_cgu_names

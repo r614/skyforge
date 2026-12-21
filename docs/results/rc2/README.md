@@ -1,5 +1,66 @@
 # Windows 0.0.2 follow-up
 
+## Automatic persistence and function isolation
+
+Same itoa revision and single-job protocol as the earlier 296 ms result
+below. The new arm used the prepared component with its defaults and no
+session flags. All 11 tests ran outside each timed pair. Wall time on this
+machine changed substantially between runs, including for stock Cargo.
+Compare only within a run.
+
+| Warm command | Cargo ms | Skyforge ms | Ratio of medians |
+| --- | --- | --- | ---: |
+| Edit | 951, 934, 897, 899 | 566, 589, 532, 541 | 916.5 / 553.5 = 1.66× |
+| Unchanged | 195, 216, 205, 204 | 35, 30, 30, 28 | 204.5 / 30 = 6.82× |
+
+In a separate traced run the median edit took 549.5 ms. Cargo reused its
+graph and two workers. The library request took 99.4 ms and the integration
+test request took 401.3 ms. Inside the test request, expansion plus analysis
+took 62.4 ms, backend submission 83.8 ms, joining 136.3 ms and linking
+82.8 ms. Graph preparation took 3.6 ms. Time outside the Cargo cycle was
+23.8 ms. These are separate medians of wall intervals. Backend work can
+overlap with other phases. The original 296 ms sample lacks these markers.
+
+The changed generic body retained 10 of 11 pre-LTO files and 9 of 11 native
+objects in the test crate. This requires unchanged file identity, mtime
+and SHA-256. An explicit LTO-off control kept 10 objects and took 463.5 ms.
+It changes optimization settings and is excluded from the comparisons.
+The bundled LLD linker also regressed in a separate trial, from 86 to 479 ms
+for the test link. Neither setting is enabled automatically.
+
+### Focused codegen check
+
+The direct driver fixture has 128 neighboring generic definitions and
+two instances of the edited definition. Four alternating warm edits after
+the first split give these medians in ms. Each binary ran against a fresh
+oracle. A neighbor edit retained the dedicated object and a rename dropped
+its old placement. Both arms used the same prepared driver and group policy.
+
+| Host | CGU cap | Off | Automatic | Submit + join off | Submit + join automatic |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Windows MSVC | 8 | 357 | 245.5 | 137.0 | 33.7 |
+| Windows MSVC | 32 | 361 | 258.5 | 136.8 | 47.7 |
+| Linux GNU under WSL | 8 | 144.5 | 137.5 | 23.6 | 5.8 |
+| Linux GNU under WSL | 32 | 156.5 | 131.5 | 24.0 | 6.2 |
+
+On Windows the first split rebuilt four objects at cap 8 and two at cap
+32. Subsequent edits rebuilt one object of 611 bytes instead of 18,881.
+The automatic threshold leaves small groups alone. These are compiler
+microbenchmarks, separate from the Cargo comparison. Earlier local
+portable builds could silently skip applying the partition patch inside
+the enclosing Git repository. Setup now checks for the hooks, and CI
+requires actual split and reuse evidence.
+
+Use the prepared launcher and a fresh fixture from the instructions below.
+
+```sh
+python tools/check_persistent.py --timing --itoa target/probe-itoa --auto
+python tools/profile_edit.py --itoa target/probe-itoa --modes auto lto-off
+python tools/profile_edit.py --itoa target/probe-itoa --modes auto --proxy
+python tools/check_functions.py --units 8
+python tools/check_functions.py --units 32
+```
+
 ## Separate CLI processes and shared frontend work
 
 Windows, Rust 1.100.1, one build job, one checkout of itoa

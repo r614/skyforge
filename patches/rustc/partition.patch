@@ -64,15 +64,17 @@ diff --git a/rustc_monomorphize/src/partitioning.rs b/rustc_monomorphize/src/par
  }
  
  // This function requires the CGUs to be sorted by name on input, and ensures
-@@ -342,6 +347,7 @@
+@@ -342,6 +347,9 @@
      // then at least one of the biggest N will have to grow. codegen_units[N-1]
      // is the smallest of those, and so has the most room to grow.
      let max_codegen_units = cx.tcx.sess.codegen_units().as_usize();
++    let reserved = isolation::reserve(cx, codegen_units, max_codegen_units);
++    let max_codegen_units = max_codegen_units - reserved.len();
 +    let plan = groups::prepare(cx, codegen_units, &mut cgu_contents, max_codegen_units);
      while codegen_units.len() > max_codegen_units {
          // Sort small CGUs to the back.
          codegen_units.sort_by_key(|cgu| cmp::Reverse(cgu.size_estimate()));
-@@ -418,6 +424,11 @@
+@@ -418,6 +426,12 @@
      }
  
      let cgu_name_builder = &mut CodegenUnitNameBuilder::new(cx.tcx);
@@ -81,6 +83,7 @@ diff --git a/rustc_monomorphize/src/partitioning.rs b/rustc_monomorphize/src/par
 +        plan.save(cx.tcx, codegen_units, &cgu_contents);
 +    }
 +    isolation::place(cx, codegen_units, &mut cgu_contents);
++    codegen_units.extend(reserved);
  
      // Rename the newly merged CGUs.
      if cx.tcx.sess.opts.incremental.is_some() {
