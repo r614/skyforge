@@ -14,6 +14,7 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 mod executor;
+pub(crate) mod foreground;
 mod registry;
 pub mod validation;
 
@@ -280,7 +281,9 @@ pub(crate) fn run<'gctx>(
         } else {
             eprintln!("skyforge: ready cycle={cycle}");
         }
-        if !next(Duration::from_secs(timeout))? {
+        if std::env::var_os("SKYFORGE_INTERNAL_ONCE").is_some()
+            || !next(Duration::from_secs(timeout))?
+        {
             return Ok(());
         }
         SINCE.set(Some(Instant::now()));

@@ -1,6 +1,7 @@
-//! Prepared no-run sessions. Only the original process creates the
+//! Prepared test sessions. Only the original process creates the
 //! Cargo command. Later requests can ask for another cycle, never supply
 //! arguments, environment, source data or executable paths to that command.
+mod terminal;
 mod watch;
 use crate::{fingerprint, runtime, variable};
 use std::{
@@ -15,12 +16,16 @@ use std::{
 use watch::Watch;
 
 fn enabled(args: &[OsString]) -> bool {
-    args.iter().any(|a| a == "--no-run")
+    args.first().is_some_and(|a| a == "test")
         && !runtime::bundled()
         && !crate::share::enabled()
         && variable("SKYFORGE_SYSTEM").is_none()
         && variable("SKYFORGE_SESSION_DRIVER").is_none()
         && variable("CARGO_MAKEFLAGS").is_none()
+        && variable("MAKEFLAGS").is_none()
+        && variable("MFLAGS").is_none()
+        && variable("SKYFORGE_REPEAT").is_none()
+        && variable("SKYFORGE_INTERNAL_ONCE").is_none()
         && variable("SKYFORGE_INTERNAL_READY").is_none()
         && variable("SKYFORGE_PERSIST").is_none_or(|v| v == "1")
 }
@@ -34,7 +39,7 @@ fn root() -> io::Result<PathBuf> {
     .map(PathBuf::from)
     .filter(|p| p.is_absolute())
     .ok_or_else(|| io::Error::other("missing user home for persistent sessions"))?;
-    let dir = home.join(".skyforge").join("sessions-v1");
+    let dir = home.join(".skyforge").join("sessions-v2");
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {
@@ -42,6 +47,26 @@ fn root() -> io::Result<PathBuf> {
         builder.mode(0o700);
     }
     builder.recursive(true).create(&dir)?;
+    // Only the owner may read a foreground ticket or plant a session.
+    let metadata = fs::symlink_metadata(&dir)?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return Err(io::Error::other("invalid private session directory"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        #[allow(unsafe_code)]
+        fn user() -> u32 {
+            unsafe extern "C" {
+                fn geteuid() -> u32;
+            }
+            // SAFETY: geteuid has no preconditions and returns uid_t.
+            unsafe { geteuid() }
+        }
+        if metadata.uid() != user() || metadata.mode() & 0o077 != 0 {
+            return Err(io::Error::other("session directory is not private"));
+        }
+    }
     Ok(dir)
 }
 
@@ -93,7 +118,6 @@ pub fn try_run(args: &[OsString]) -> Option<io::Result<ExitCode>> {
             "RUSTFLAGS",
             "CARGO_ENCODED_RUSTFLAGS",
             "RUSTC_BOOTSTRAP",
-            "SKYFORGE_REPEAT",
         ]
         .iter()
         .any(|key| variable(key).is_some())
@@ -151,15 +175,19 @@ fn run(args: &[OsString], cmd: Command, root: PathBuf) -> io::Result<ExitCode> {
             if variable("SKYFORGE_TRACE").is_some() {
                 eprintln!("skyforge: resumed prepared session");
             }
-            return receive(&dir, None, changes);
+            return receive(&dir, None, changes, !args.iter().any(|a| a == "--no-run"));
         }
         busy = true;
     }
     // Soft ceiling across unrelated projects. A racing launch may briefly
     // exceed it. An occupied process never blocks another client's ticket.
     if busy || live >= 2 {
-        let mut cmd = cmd;
-        return Ok(crate::exit(cmd.stdin(Stdio::null()).status()?));
+        // This command owns the caller's console and can run tests directly.
+        return Ok(crate::exit(
+            runtime::session(args)?
+                .env("SKYFORGE_INTERNAL_ONCE", "1")
+                .status()?,
+        ));
     }
     let nonce = format!("{:016x}", fingerprint((process::id(), SystemTime::now())));
     #[cfg(windows)]
@@ -181,18 +209,35 @@ fn run(args: &[OsString], cmd: Command, root: PathBuf) -> io::Result<ExitCode> {
         host.spawn()?
     };
     let dir = root.join(format!("{prefix}{nonce}"));
-    receive(&dir, Some(child), Watch::new(&dir))
+    receive(
+        &dir,
+        Some(child),
+        Watch::new(&dir),
+        !args.iter().any(|a| a == "--no-run"),
+    )
 }
 
-fn receive(dir: &Path, mut child: Option<Host>, mut changes: Watch) -> io::Result<ExitCode> {
+fn receive(
+    dir: &Path,
+    mut child: Option<Host>,
+    mut changes: Watch,
+    mut foreground: bool,
+) -> io::Result<ExitCode> {
     let mut alive = Instant::now();
+    let mut output = terminal::Output::default();
     loop {
         if let Ok(status) = fs::read_to_string(dir.join("result")) {
             let code = status.parse::<u8>().map_err(io::Error::other)?;
-            io::copy(&mut File::open(dir.join("out"))?, &mut io::stdout())?;
-            io::copy(&mut File::open(dir.join("err"))?, &mut io::stderr())?;
+            output.drain(dir)?;
+            drop(output);
             fs::remove_file(dir.join("result"))?;
             return Ok(ExitCode::from(code));
+        }
+        if foreground && dir.join("terminal").is_file() {
+            terminal::run(dir, &mut output)?;
+            foreground = false;
+            alive = Instant::now();
+            continue;
         }
         if let Some(child) = child.as_mut() {
             if child.try_wait()?.is_some() {
@@ -225,7 +270,7 @@ pub fn host(nonce: &OsStr, args: &[OsString]) -> io::Result<ExitCode> {
         || !nonce.bytes().all(|b| b.is_ascii_hexdigit())
         || !args.first().is_some_and(|arg| arg == "test")
         || !enabled(args)
-        || !crate::repeatable(args)
+        || !crate::session_args(args, true)
     {
         return Err(io::Error::other("invalid host"));
     }

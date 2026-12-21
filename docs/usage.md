@@ -43,13 +43,13 @@ These counters cannot establish how much work rustc reused.
 ## Reuse a prepared session across commands
 
 With the [prepared 0.0.2 component](#repeat-tests-in-a-session) and a
-matching Rust 1.100.1 toolchain, repeat a compile-only test command in a
+matching Rust 1.100.1 toolchain, repeat a test command in a
 trusted local project. No session flag or project changes are required.
 
 ```sh
-skyforge test --release --no-run
+skyforge test --release
 # Edit the source, then invoke the same command from the same directory.
-skyforge test --release --no-run
+skyforge test --release
 ```
 
 Both `skyforge` and `cargo skyforge` can resume Cargo and up to two eligible
@@ -59,11 +59,16 @@ Use `SKYFORGE_PERSIST=0` to keep the ordinary one-shot behavior. The
 standard installation without the component and plain `RUSTC_WRAPPER`
 invocations keep their existing behavior.
 
-* Eligible commands start with `test`, include `--no-run` and can use
+* Eligible commands start with `test` and can use `--no-run`, `--no-fail-fast`,
   `--release`, `--lib`, `--tests`, `--test NAME`, `--workspace`, `--locked`,
   `--offline` and `--frozen`. Other flags, compiler overrides and unfamiliar
   Cargo configuration defer to ordinary Cargo. A simple sccache setting
   is supported. Use `SKYFORGE_PERSIST=1` for explicit session selection.
+* Cargo selects, orders and reports the tests as usual. Each test binary and
+  rustdoc command starts in the requesting terminal with its current standard
+  streams. Skyforge never caches test results. Add `--no-run` to skip execution.
+  Build scripts run in the detached build process. Use `SKYFORGE_PERSIST=0`
+  if the build itself needs the terminal.
 * Cargo checks freshness on every request. A validated frozen graph or a
   graph with only local path dependencies can stay resident. Other
   commands let Cargo resolve dependencies again and can keep compatible

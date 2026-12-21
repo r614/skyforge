@@ -163,6 +163,75 @@ def persistent(exe, root, env):
     time.sleep(11)
 
 
+def foreground(exe, root, env):
+    """Separate CLI processes, native stdio, doctests and Cargo error reporting."""
+    tree = root / "test project"
+    tree.mkdir()
+    settings = dict(env, SKYFORGE_SESSION_TRACE="1", CARGO_HOME=str(root / "test home"))
+    (tree / "Cargo.toml").write_text(
+        '[package]\nname="interactive"\nversion="0.1.0"\nedition="2021"\n'
+        '[workspace]\n[lib]\npath="lib.rs"\n'
+        '[[test]]\nname="console"\npath="console.rs"\nharness=false\n')
+    (tree / "build.rs").write_text(
+        'fn main() { println!("cargo:rustc-env=BUILT_VALUE=a b=c"); }')
+    (tree / "console.rs").write_text(r'''
+fn main() {
+    assert_eq!(std::env::var("BUILT_VALUE").unwrap(), "a b=c");
+    assert_eq!(std::env::current_dir().unwrap(), std::path::Path::new(env!("CARGO_MANIFEST_DIR")));
+    assert!(std::env::var_os("SKYFORGE_INTERNAL_READY").is_none());
+    let mut input = String::new();
+    println!("ready for input");
+    std::io::stdin().read_line(&mut input).unwrap();
+    println!("console got {} {}", interactive::value(), input.trim());
+    eprintln!("console stderr");
+    if input.trim() == "fail" { std::process::exit(42); }
+}
+''')
+    def edit(value):
+        (tree / "lib.rs").write_text(f'''
+/// ```
+/// assert_eq!(interactive::value(), {value});
+/// ```
+pub fn value() -> i32 {{ {value} }}
+#[test] fn library() {{ assert_eq!(value(), {value}); }}
+''')
+    edit(1)
+    run(["cargo", "generate-lockfile", "--offline"], tree, settings)
+    command = [exe, "test"]
+    try:
+        for i, (value, line) in enumerate([(1, "first"), (2, "second"), (2, "third"), (2, "fail")]):
+            if i == 1:
+                edit(value)
+            result = subprocess.run(command, cwd=tree, env=settings, input=line + "\n",
+                                    capture_output=True, text=True, timeout=60)
+            out, log = result.stdout, result.stderr
+            assert result.returncode == (42 if line == "fail" else 0), (result.returncode, out, log)
+            assert out.count("ready for input") == 1 and out.count(f"console got {value} {line}") == 1, out
+            assert out.count("test library ... ok") == 1 and log.count("console stderr") == 1, (out, log)
+            assert ("resumed prepared session" in log) == bool(i), log
+            if line != "fail":
+                assert "Doc-tests interactive" in log and out.count("test result: ok") == 2, (out, log)
+                assert "graph_hit=" + str(int(i != 0)) in log, log
+            else:
+                assert "Doc-tests" not in log and "test failed" in log, log
+            print("foreground", line, "exit", result.returncode, "including doctest", line != "fail")
+        keep = subprocess.run([*command, "--no-fail-fast"], cwd=tree, env=settings,
+                              input="fail\n", capture_output=True, text=True, timeout=60)
+        assert keep.returncode == 101 and "Doc-tests interactive" in keep.stderr, keep
+        assert keep.stdout.count("console got 2 fail") == 1 and keep.stdout.count("test result: ok") == 2, keep
+        print("foreground no-fail-fast exit 101 including doctest True")
+        # A test failure may retire its session. A subsequent compile error
+        # must not run any prior test executable or replay its output.
+        (tree / "lib.rs").write_text("pub fn value() -> i32 { false }")
+        failed = subprocess.run(command, cwd=tree, env=settings, input="never\n",
+                                capture_output=True, text=True, timeout=60)
+        assert failed.returncode and "E0308" in failed.stderr and "ready for input" not in failed.stdout, failed
+    finally:
+        # Wait for a failed or interrupted session to release temporary files.
+        if os.name == "nt":
+            time.sleep(1)
+
+
 def automatic(exe, root, env):
     """No session flags, lock flags or persistence variables."""
     tree = root / "automatic"
@@ -217,7 +286,7 @@ def pinned_driver(root, env):
     folder = root / "bin"
     folder.mkdir()
     for name in ["skyforge.exe", "cargo-skyforge.exe", "skyforge-cargo.exe",
-                 "skyforge-rustc.exe", "skyforge-session-v1", "skyforge-partition-v2"]:
+                 "skyforge-rustc.exe", "skyforge-session-v2", "skyforge-partition-v2"]:
         shutil.copy2(FOLDER / name, folder / name)
     driver = folder / "skyforge-rustc.exe"
     tree = root / "pinned"
@@ -353,7 +422,7 @@ def timing(exe, root, env, fixture=None, auto=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     group = parser.add_mutually_exclusive_group()
-    for option in ("frontend-only", "automatic-only", "session-only", "pin-only", "toolchain-only",
+    for option in ("frontend-only", "foreground-only", "automatic-only", "session-only", "pin-only", "toolchain-only",
                    "timing"):
         group.add_argument("--" + option, action="store_true")
     parser.add_argument("--itoa", type=Path, help="local prepared itoa fixture for --timing")
@@ -368,6 +437,8 @@ def main():
     exe = FOLDER / ("skyforge" + SUFFIX)
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         root = Path(tmp)
+        if args.foreground_only:
+            return foreground(exe, root, env)
         if args.pin_only:
             return pinned_driver(root, env)
         if args.toolchain_only:
@@ -383,6 +454,7 @@ def main():
         if not args.frontend_only and not args.session_only:
             automatic(exe, root, env)
         if not (args.frontend_only or args.session_only or args.automatic_only):
+            foreground(exe, root, env)
             pinned_driver(root, env)
             toolchain(exe, root, env)
 

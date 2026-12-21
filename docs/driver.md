@@ -40,7 +40,7 @@ When Cargo selects a global rustc wrapper named `sccache`, the session defers it
 
 With `--frozen` or `--offline --locked`, the [guard](../patches/cargo/stable/validation.rs) checks the recorded manifest, config, lockfile, compiler and sparse index bytes plus workspace membership, registry extraction markers and target discovery inputs. This includes missing configuration paths and explicit target paths. Rechecks hold shared reader locks while comparing Cargo's index and lockfile. A change, unreadable input, unsupported source or other wrapper causes fresh resolution. A custom compiler selection is an error in explicit session mode.
 
-The [automatic compile-only path](usage.md#reuse-a-prepared-session-across-commands)
+The [automatic session path](usage.md#reuse-a-prepared-session-across-commands)
 also accepts unlocked requests. It can keep a validated graph when all
 packages and declared dependencies are local paths. Otherwise Cargo
 recreates its context and resolves the graph again. Eligible workers and
@@ -68,6 +68,30 @@ home on a trusted local filesystem with reliable locking.
 On a hit the [session](../patches/cargo/stable/mod.rs) retains Cargo's workspace, build context and jobserver. Each request creates a new build runner and reacquires Cargo's locks. Cargo still decides which units are dirty, checks build scripts and executes the selected tests. No target or package lock is held while waiting for input. This assumes a trusted Cargo cache, reliable local timestamps for ordinary source edits, and no changes to inputs during a build. The guard cannot make concurrent filesystem edits atomic. Release incremental builds and the split runtime can affect optimized code, debug paths and linkage. Use ordinary Cargo for release validation.
 
 Set `SKYFORGE_SESSION_TRACE=1` to report discovery or validation (`prepare_us`), building (`build_us`) and running tests (`test_us`). `graph_hit` records validated graph retention. `spawned`, `reused` and `fallback` count compiler dispatches. None of these measures a reused query or object file. Set `SKYFORGE_NATIVE_SCHEDULE=0` to lift Skyforge's global compiler and link limits in the session. See the [paired suite](oss.md#stable-cargo-test-sessions) for the measured tradeoffs.
+
+### Test execution across CLI processes
+
+The v2 [client](../src/persistent/terminal.rs) and
+[Cargo patch](../patches/cargo/stable/foreground.rs) separate the lifetime
+of a compiler session from the lifetime of its console. Cargo constructs
+each test or rustdoc command, including runner arguments, working directory
+and environment overrides. It keeps the test order, argument-file fallback,
+failure diagnostics and exit policy. Only process creation and waiting move
+to the foreground CLI. The client returns the raw process status or OS error.
+It drains the buffered build output before each launch and after the last test.
+
+Each invocation that runs tests uses a short-lived loopback connection.
+Both sides prove possession of separate random values from a one-use ticket
+in the user's session directory. Treat the user profile and checkout as
+trusted. No test command, environment or results are stored in the ticket.
+An interrupted request is never automatically replayed. Compile-only commands
+skip the connection. An incompatible Cargo lacks the hidden foreground flag
+and cannot start a test in a detached session. Rebuild older development
+components to opt into this version of the protocol.
+
+Run `python tools/check_persistent.py --foreground-only` to exercise real
+stdin, stderr, build-script variables, normal and failing test exits,
+doctests, source invalidation and compilation errors across separate processes.
 
 ## Reusing registry libraries
 

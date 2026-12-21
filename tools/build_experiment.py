@@ -267,10 +267,15 @@ def toolchain_records(stage, dest, marker, rustc, env):
     tmp.write_bytes(f"{meta.st_size} {meta.st_mtime_ns}\n{rustc}".encode())
     tmp.replace(marker)
     cargo = rustc.with_name("cargo" + SUFFIX)
-    pin = dest / "skyforge-session-v1"
-    if ((dest / ("skyforge-cargo" + SUFFIX)).is_file()
+    pin = dest / "skyforge-session-v2"
+    fork = dest / ("skyforge-cargo" + SUFFIX)
+    if (fork.is_file()
             and "commit-hash: 3acc79c0c841844675bc53a605922dbfc441e750"
             in benchmark.output(env, cargo, "-Vv").splitlines()):
+        # A stale build of the same upstream revision may lack the client
+        # test protocol. Never mark that build as a v2 session executable.
+        subprocess.run([fork, "test", "--skyforge-foreground", "--help"], env=env,
+                       cwd=stage, stdout=subprocess.DEVNULL, check=True)
         stat = cargo.stat()
         tmp.write_bytes(f"{stat.st_size} {stat.st_mtime_ns}\n{cargo}".encode())
         tmp.replace(pin)
@@ -510,7 +515,8 @@ def build(stage, *, partition=False, bitcode=False, candidates=False, owners=Fal
         dest = ROOT / "target/partition/release" if partition else DEST
         dest.mkdir(parents=True, exist_ok=True)
         marker = dest / "skyforge-partition-v2"
-        (dest / "skyforge-session-v1").unlink(missing_ok=True)
+        for version in (1, 2):
+            (dest / f"skyforge-session-v{version}").unlink(missing_ok=True)
         (dest / "skyforge-native-session-v1").unlink(missing_ok=True)
         (dest / "skyforge-partition-v1").unlink(missing_ok=True)
         marker.unlink(missing_ok=True)
@@ -541,7 +547,8 @@ def build(stage, *, partition=False, bitcode=False, candidates=False, owners=Fal
         raise RuntimeError("unexpected experimental launcher version")
     DEST.mkdir(parents=True, exist_ok=True)
     marker = DEST / "skyforge-native-session-v1"
-    (DEST / "skyforge-session-v1").unlink(missing_ok=True)
+    for version in (1, 2):
+        (DEST / f"skyforge-session-v{version}").unlink(missing_ok=True)
     marker.unlink(missing_ok=True)
     tools.extend(p for p in runtime.rglob("*") if p.is_file())
     stage_tools(stage, DEST, (p for p in tools if p.name != launcher.name))

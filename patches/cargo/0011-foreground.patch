@@ -1,0 +1,128 @@
+diff --git a/crates/cargo-util/src/process_builder.rs b/crates/cargo-util/src/process_builder.rs
+--- a/crates/cargo-util/src/process_builder.rs
++++ b/crates/cargo-util/src/process_builder.rs
+@@ -261,6 +261,10 @@
+     }
+ 
+     fn _status(&self) -> io::Result<ExitStatus> {
++        self.status_with(|cmd| cmd.status())
++    }
++
++    fn status_with(&self, mut run: impl FnMut(&mut Command) -> io::Result<ExitStatus>) -> io::Result<ExitStatus> {
+         if !debug_force_argfile(self.retry_with_argfile) {
+             let mut cmd = self.build_command();
+             if let Some(stdout) = &self.stdout {
+@@ -269,10 +273,9 @@
+             if let Some(stderr) = &self.stderr {
+                 cmd.stderr(stderr.to_std());
+             }
+-            match cmd.spawn() {
++            match run(&mut cmd) {
+                 Err(ref e) if self.should_retry_with_argfile(e) => {}
+-                Err(e) => return Err(e),
+-                Ok(mut child) => return child.wait(),
++                status => return status,
+             }
+         }
+         let (mut cmd, argfile) = self.build_command_with_argfile()?;
+@@ -282,14 +285,20 @@
+         if let Some(stderr) = &self.stderr {
+             cmd.stderr(stderr.to_std());
+         }
+-        let status = cmd.spawn()?.wait();
++        let status = run(&mut cmd);
+         close_tempfile_and_log_error(argfile);
+         status
+     }
+ 
+     /// Runs the process, waiting for completion, and mapping non-success exit codes to an error.
+     pub fn exec(&self) -> Result<()> {
+-        let exit = self.status()?;
++        self.exec_with(|cmd| cmd.status())
++    }
++
++    /// Launch a test from the requesting terminal, retaining Cargo's argfile
++    /// lifetime, process diagnostics and exit status handling.
++    pub fn exec_with(&self, run: impl FnMut(&mut Command) -> io::Result<ExitStatus>) -> Result<()> {
++        let exit = self.status_with(run).with_context(|| ProcessError::could_not_execute(self))?;
+         if exit.success() {
+             Ok(())
+         } else {
+diff --git a/src/bin/cargo/commands/test.rs b/src/bin/cargo/commands/test.rs
+--- a/src/bin/cargo/commands/test.rs
++++ b/src/bin/cargo/commands/test.rs
+@@ -4,6 +4,7 @@
+ pub fn cli() -> Command {
+     subcommand("test")
+         .arg(flag("skyforge-session", "Repeat tests with a validated graph").hide(true))
++        .arg(flag("skyforge-foreground", "Run tests on the session client").hide(true))
+         // Subcommand aliases are handled in `aliased_command()`.
+         // .alias("t")
+         .about("Execute all unit and integration tests and build examples of a local package")
+diff --git a/src/ops/cargo_test.rs b/src/ops/cargo_test.rs
+--- a/src/ops/cargo_test.rs
++++ b/src/ops/cargo_test.rs
+@@ -1,5 +1,6 @@
+ use crate::compiler::{Compilation, Doctest, Unit, UnitHash, UnitOutput};
+ use crate::ops;
++use crate::skyforge::foreground::{self, Terminal};
+ use crate::util::data_structures::HashMap;
+ use crate::util::errors::CargoResult;
+ use crate::util::{CliError, CliResult, GlobalContext, add_path_args};
+@@ -86,9 +87,10 @@
+         }
+         return Ok(());
+     }
+-    let mut errors = run_unit_tests(ws, options, test_args, &compilation, TestKind::Test)?;
+-
+-    let doctest_errors = run_doc_tests(ws, options, test_args, &compilation)?;
++    let mut terminal = foreground::connect()?;
++    let mut errors = run_unit_tests(ws, options, test_args, &compilation, TestKind::Test, terminal.as_mut())?;
++
++    let doctest_errors = run_doc_tests(ws, options, test_args, &compilation, terminal.as_mut())?;
+     errors.extend(doctest_errors);
+     no_fail_fast_err(ws, &options.compile_opts, &errors)
+ }
+@@ -110,7 +112,7 @@
+     let mut args = args.to_vec();
+     args.push("--bench");
+ 
+-    let errors = run_unit_tests(ws, options, &args, &compilation, TestKind::Bench)?;
++    let errors = run_unit_tests(ws, options, &args, &compilation, TestKind::Bench, None)?;
+     no_fail_fast_err(ws, &options.compile_opts, &errors)
+ }
+ 
+@@ -130,6 +132,7 @@
+     test_args: &[&str],
+     compilation: &Compilation<'_>,
+     test_kind: TestKind,
++    mut terminal: Option<&mut Terminal>,
+ ) -> Result<Vec<UnitTestError>, CliError> {
+     let gctx = ws.gctx();
+     let cwd = gctx.cwd();
+@@ -163,7 +166,7 @@
+         gctx.shell()
+             .verbose(|shell| shell.status("Running", &cmd))?;
+ 
+-        if let Err(e) = cmd.exec() {
++        if let Err(e) = foreground::execute(&cmd, terminal.as_deref_mut()) {
+             let code = fail_fast_code(&e);
+             let unit_err = UnitTestError {
+                 unit: unit.clone(),
+@@ -188,6 +191,7 @@
+     options: &TestOptions,
+     test_args: &[&str],
+     compilation: &Compilation<'_>,
++    mut terminal: Option<&mut Terminal>,
+ ) -> Result<Vec<UnitTestError>, CliError> {
+     let gctx = ws.gctx();
+     let mut errors = Vec::new();
+@@ -268,7 +272,7 @@
+         gctx.shell()
+             .verbose(|shell| shell.status("Running", p.to_string()))?;
+ 
+-        if let Err(e) = p.exec() {
++        if let Err(e) = foreground::execute(&p, terminal.as_deref_mut()) {
+             let code = fail_fast_code(&e);
+             let unit_err = UnitTestError {
+                 unit: unit.clone(),

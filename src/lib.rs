@@ -38,7 +38,7 @@ Examples:
 Set SKYFORGE_JOBS to cap active compiler wrappers across builds.
 Set SKYFORGE_ADAPTIVE=1 to reduce concurrency under pressure on Windows or Linux.
 Set SKYFORGE_REPEAT=1 to repeat compatible interactive frozen tests in a prepared session.
-Prepared components retain compatible test --no-run sessions. Set SKYFORGE_PERSIST=0 to disable.
+Prepared components retain compatible test sessions. Set SKYFORGE_PERSIST=0 to disable.
 Set SKYFORGE_FRONTEND=1 to share rustc query checkpoints across prepared sessions.
 The coordinator starts on demand and stops after 10 seconds idle.
 For ordinary cargo commands set RUSTC_WRAPPER=cargo-skyforge.
@@ -135,7 +135,7 @@ fn subcommand(args: &[OsString]) -> io::Result<ExitCode> {
         }
         _ => {}
     }
-    if args[0] == "test" && repeatable(args) {
+    if args[0] == "test" && session_args(args, true) {
         if let Some(result) = persistent::try_run(args) {
             return result;
         }
@@ -147,7 +147,7 @@ fn subcommand(args: &[OsString]) -> io::Result<ExitCode> {
         && variable("SKYFORGE_SYSTEM").is_none()
         && io::IsTerminal::is_terminal(&io::stdin())
         && io::IsTerminal::is_terminal(&io::stdout())
-        && repeatable(args)
+        && session_args(args, false)
     {
         match runtime::session(args) {
             Ok(mut command) => return Ok(exit(command.status()?)),
@@ -241,20 +241,18 @@ fn development(args: &[OsString]) -> io::Result<ExitCode> {
     Ok(exit(cmd.status()?))
 }
 
-fn repeatable(args: &[OsString]) -> bool {
+fn session_args(args: &[OsString], detached: bool) -> bool {
     // Keep automatic entry deliberately narrow. In particular, never
     // interpret a test-harness argument as a Cargo option.
     let mut frozen = false;
     let mut locked = false;
     let mut offline = false;
-    let mut no_run = false;
     let mut flags = args[1..].iter();
     while let Some(arg) = flags.next() {
         match arg.to_str() {
             Some("--frozen") => frozen = true,
             Some("--locked") => locked = true,
             Some("--offline") => offline = true,
-            Some("--no-run") => no_run = true,
             Some("--test") => {
                 if !flags.next().and_then(|a| a.to_str()).is_some_and(|s| {
                     !s.is_empty()
@@ -265,30 +263,37 @@ fn repeatable(args: &[OsString]) -> bool {
                     return false;
                 }
             }
-            Some("--release" | "--lib" | "--workspace" | "--tests") => {}
+            Some(
+                "--no-run" | "--release" | "--lib" | "--workspace" | "--tests" | "--no-fail-fast",
+            ) => {}
             _ => return false,
         }
     }
-    frozen || (offline && locked) || no_run
+    detached || frozen || (offline && locked)
 }
 
 #[test]
-fn automatic_sessions_require_frozen_foreground_options() {
+fn automatic_sessions_keep_interactive_repeat_frozen_and_reject_unknown_options() {
     let eligible = |args: &str| {
-        repeatable(
+        session_args(
             &args
                 .split_whitespace()
                 .map(OsString::from)
                 .collect::<Vec<_>>(),
+            true,
         )
     };
     assert!(eligible("test --release --frozen --lib --no-run"));
     assert!(eligible("test --release --no-run"));
     assert!(eligible("test --offline --locked --tests"));
     assert!(eligible("test --locked --no-run"));
-    assert!(!eligible("test --locked"));
+    assert!(eligible("test --locked"));
     assert!(!eligible("test -- --no-run"));
-    assert!(!eligible("test --release"));
+    assert!(eligible("test --release"));
+    assert!(eligible("test"));
+    assert!(eligible("test --no-fail-fast"));
+    assert!(!session_args(&["test".into(), "--release".into()], false));
+    assert!(session_args(&["test".into(), "--frozen".into()], false));
     assert!(!eligible("test -- --frozen"));
     assert!(eligible("test --frozen --test integration_suite --no-run"));
     assert!(!eligible("test --frozen --test --no-run"));

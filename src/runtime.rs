@@ -11,7 +11,7 @@ use std::{
 
 const BUNDLE: Option<&str> = option_env!("SKYFORGE_BUNDLE_HOST");
 const MARKER: &str = "skyforge-partition-v2";
-const SESSION: &str = "skyforge-session-v1";
+const SESSION: &str = "skyforge-session-v2";
 const NATIVE_SESSION: &str = "skyforge-native-session-v1";
 
 pub fn prepared() -> bool {
@@ -161,6 +161,16 @@ pub fn session(args: &[OsString]) -> io::Result<Command> {
 }
 
 pub fn persistent_session(args: &[OsString]) -> io::Result<Command> {
+    // This hidden switch is also a protocol check. An older Cargo must
+    // reject the command before it can launch a test in a detached host.
+    let mut foreground;
+    let args = if args.iter().any(|s| s == "--no-run") {
+        args
+    } else {
+        foreground = args.to_vec();
+        foreground.insert(1, "--skyforge-foreground".into());
+        &foreground
+    };
     let mut cmd = checked_session(args, variable("SKYFORGE_PERSIST").is_none())?;
     // The deeper MSVC experiment has its own session marker. It cannot
     // substitute a compiler in the ordinary wrapper. Keep explicit
