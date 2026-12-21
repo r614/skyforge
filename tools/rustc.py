@@ -51,7 +51,8 @@ def main(args):
     if args[0] in ("session-setup", "session-bench"):
         if not stable:
             sys.exit("session commands require --stable")
-        subprocess.run([sys.executable, ROOT / "tools/build_cargo.py", "--stable"],
+        subprocess.run([sys.executable, ROOT / "tools/build_cargo.py", "--stable",
+                        "--jobs", os.environ.get("CARGO_BUILD_JOBS", "1")],
                        stdout=sys.stderr, check=True)
         if sys.platform == "win32" and b"host: x86_64-pc-windows-msvc" in subprocess.check_output(
                 [compiler, "-vV"], env=env):

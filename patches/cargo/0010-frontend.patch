@@ -1,0 +1,13 @@
+diff --git a/src/workspace/workspace.rs b/src/workspace/workspace.rs
+--- a/src/workspace/workspace.rs
++++ b/src/workspace/workspace.rs
+@@ -258,6 +258,9 @@ impl<'gctx> Workspace<'gctx> {
+             } else {
+                 ws.target_dir().join(name).join(&blake3::hash(manifest).to_hex()[..32])
+             });
++            if gctx.get_env_os("SKYFORGE_FRONTEND_DIR").is_some() {
++                ws.target_dir = Some(ws.target_dir().join("frontend-v1"));
++            }
+             ws.build_dir = None;
+         }
+         Ok(ws)

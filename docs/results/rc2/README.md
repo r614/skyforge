@@ -1,5 +1,41 @@
 # Windows 0.0.2 follow-up
 
+## Separate CLI processes and shared frontend work
+
+Windows, Rust 1.100.1, one build job, one checkout of itoa
+at `e2766b868e4ac1ae2bf5bea1ac43d4c0da23b899`. Each invocation launched
+a new CLI process for `test --release --frozen --test test --no-run` with
+incremental compilation enabled and the pinned toolchain first on PATH.
+After priming both target directories, four rounds alternated the order.
+The harness ran the resulting 11 tests outside each timed pair.
+
+| Wall time in ms | Cargo samples | Persistent Skyforge samples | Median speedup |
+| --- | --- | --- | --- |
+| Edited | 494, 516, 492, 507 | 310, 296, 296, 295 | 500.5 / 296 = 1.69× |
+| Unchanged | 121, 124, 121, 121 | 26, 26, 25, 33 | 121 / 26 = 4.65× |
+
+The prepared arm combines Cargo graph reuse, compiler workers and the
+Windows test runtime. This measures the combination within the idle window.
+It excludes the first launch and does not measure CPU, memory or scaling.
+
+Separately, two independent Cargo projects with 120 identical functions
+and different tests took 487 and 424 ms. The last compiler pass went from
+123 type-check, 123 borrow-check and 4 local optimized MIR provider calls
+to 1, 2 and 2. Both binaries passed. In a direct driver control with
+identical edited input, cold and seeded runs took 153 and 149 ms despite
+provider counts dropping from 124/124/5 to 2/2/2. These single observations
+show rustc skipping work, with little change in total driver time.
+The checkpoint contains only the dependency graph and query cache.
+
+After preparing the pinned components, use a fresh scratch location.
+
+```sh
+python tools/check_persistent.py
+python tools/scaling.py prepare itoa --root target/probe-itoa --count 1
+python tools/scaling.py prime --root target/probe-itoa --count 1 --batch 1 --modes cargo
+python tools/check_persistent.py --timing --itoa target/probe-itoa
+```
+
 ## Scoped startup and mapping probes
 
 On the same Windows host with one Cargo job, I alternated the previous

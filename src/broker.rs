@@ -71,7 +71,7 @@ fn connect(timeout_ms: u64) -> io::Result<TcpStream> {
 
 #[cfg(windows)]
 #[path = "windows.rs"]
-mod windows;
+pub(crate) mod windows;
 #[cfg(windows)]
 use windows::launch;
 #[cfg(not(windows))]

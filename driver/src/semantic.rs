@@ -10,14 +10,59 @@ use std::{
 
 const FILES: [&str; 2] = ["dep-graph.bin", "query-cache.bin"];
 
+// Cargo selects a separate output namespace for this opt-in session mode.
+// Do not change path semantics in normal targets or for custom mappings.
+// This happens after rustc's option parser, but before building the SourceMap
+// or opening an incremental session, so mirror its working_dir construction.
+fn frontend_store(config: &mut Config) -> Option<PathBuf> {
+    let root = PathBuf::from(env::var_os("SKYFORGE_FRONTEND_DIR")?);
+    let opts = &mut config.opts;
+    if !root.is_absolute()
+        || !opts.test
+        || env::var_os("SKYFORGE_SESSION_DRIVER").as_deref() != Some("1".as_ref())
+        || !opts.remap_path_prefix.is_empty()
+        || opts.unstable_opts.remap_cwd_prefix.is_some()
+        || !opts
+            .incremental
+            .as_ref()?
+            .components()
+            .any(|part| part == std::path::Component::Normal("frontend-v1".as_ref()))
+    {
+        return None;
+    }
+    let cwd = env::current_dir().ok()?;
+    opts.unstable_opts.remap_cwd_prefix = Some("/skyforge/src".into());
+    opts.working_dir = opts
+        .file_path_mapping()
+        .to_real_filename(&rustc_span::RealFileName::empty(), &cwd);
+
+    // Feed the same marker into Cargo freshness even if a user copies an
+    // output tree. Do not let native objects cross this checkpoint boundary.
+    let prior = config.track_state.take();
+    config.track_state = Some(Box::new(move |sess| {
+        if let Some(track) = prior {
+            track(sess);
+        }
+        use rustc_span::Symbol;
+        sess.env_depinfo.borrow_mut().insert((
+            Symbol::intern("SKYFORGE_FRONTEND_DIR"),
+            env::var("SKYFORGE_FRONTEND_DIR")
+                .ok()
+                .map(|v| Symbol::intern(&v)),
+        ));
+    }));
+    Some(root.join("frontend-v1"))
+}
+
 pub struct Checkpoint {
     slot: PathBuf,
     working: Option<PathBuf>,
 }
 
 impl Checkpoint {
-    pub fn prepare(config: &Config, trace: bool) -> Option<Self> {
-        let root = PathBuf::from(env::var_os("SKYFORGE_SEMANTIC_DIR")?);
+    pub fn prepare(config: &mut Config, trace: bool) -> Option<Self> {
+        let root = frontend_store(config)
+            .or_else(|| env::var_os("SKYFORGE_SEMANTIC_DIR").map(PathBuf::from))?;
         let local = config.opts.incremental.as_ref()?;
         if !root.is_absolute() || config.opts.crate_name.is_none() {
             return None;

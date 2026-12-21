@@ -75,6 +75,9 @@ fn read_maps(dir: &Path, root: &Path) -> Option<Vec<PathBuf>> {
 }
 
 impl Repo {
+    pub(crate) fn frontend_store(&self) -> PathBuf {
+        self.store.join("semantic")
+    }
     // Only reuse maps published after Git discovery. Restrict this shortcut to
     // conventional checkout roots. Subdirectories and other layouts use Git.
     fn pinned(root: PathBuf, key: u64) -> Option<Self> {

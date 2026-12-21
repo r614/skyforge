@@ -1,0 +1,294 @@
+//! Opt-in frozen no-run sessions. Only the original process creates the
+//! Cargo command. Later requests can ask for another cycle, never supply
+//! arguments, environment, source data or executable paths to that command.
+use crate::{fingerprint, runtime, variable};
+use std::{
+    env,
+    ffi::{OsStr, OsString},
+    fs::{self, File},
+    io::{self, Write},
+    path::{Path, PathBuf},
+    process::{self, Command, ExitCode, Stdio},
+    thread,
+    time::{Duration, Instant, SystemTime},
+};
+
+pub fn enabled(args: &[OsString]) -> bool {
+    variable("SKYFORGE_PERSIST").as_deref() == Some(OsStr::new("1"))
+        && args.iter().any(|a| a == "--no-run")
+        && !runtime::bundled()
+        && !crate::share::enabled()
+        && variable("SKYFORGE_SYSTEM").is_none()
+        && variable("SKYFORGE_SESSION_DRIVER").is_none()
+        && variable("CARGO_MAKEFLAGS").is_none()
+}
+
+fn root() -> io::Result<PathBuf> {
+    let home = variable(if cfg!(windows) {
+        "LOCALAPPDATA"
+    } else {
+        "HOME"
+    })
+    .map(PathBuf::from)
+    .filter(|p| p.is_absolute())
+    .ok_or_else(|| io::Error::other("missing user home for persistent sessions"))?;
+    let dir = home.join(".skyforge").join("sessions-v1");
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.recursive(true).create(&dir)?;
+    Ok(dir)
+}
+
+// No environment values or credentials are written to the rendezvous file.
+fn key(args: &[OsString], cmd: &Command) -> io::Result<String> {
+    let mut vars: Vec<_> = env::vars_os().collect();
+    vars.sort();
+    let exe = env::current_exe()?;
+    let fork = Path::new(cmd.get_program());
+    let driver = fork.with_file_name(format!("skyforge-rustc{}", env::consts::EXE_SUFFIX));
+    let time = |p: &Path| p.metadata()?.modified();
+    let identity = (
+        args,
+        vars,
+        env::current_dir()?,
+        &exe,
+        time(&exe)?,
+        fork,
+        time(fork)?,
+        time(&driver)?,
+        cmd.get_envs()
+            .filter(|(k, _)| *k != "SKYFORGE_BUILD")
+            .collect::<Vec<_>>(),
+    );
+    Ok(format!("{:016x}", fingerprint(identity)))
+}
+
+const POLL: Duration = Duration::from_millis(8);
+#[cfg(windows)]
+use crate::broker::windows::Host;
+#[cfg(not(windows))]
+use process::Child as Host;
+
+pub fn run(args: &[OsString]) -> io::Result<ExitCode> {
+    let cmd = runtime::session(args)?;
+    if !Path::new(cmd.get_program())
+        .with_file_name("skyforge-session-v1")
+        .is_file()
+    {
+        // Older prepared components lack the independent completion signal.
+        let mut cmd = cmd;
+        return Ok(crate::exit(cmd.stdin(Stdio::null()).status()?));
+    }
+    let root = root()?;
+    let prefix = format!("{}-", key(args, &cmd)?);
+    // An atomic rename claims exactly one idle process. Concurrent callers
+    // use a fresh foreground invocation instead of racing the same pipe.
+    let mut busy = false;
+    let mut live = 0;
+    for entry in fs::read_dir(&root)?.flatten() {
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let dir = entry.path();
+        let recent = dir
+            .join("alive")
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|m| m.elapsed().ok())
+            .is_some_and(|d| d < Duration::from_secs(5));
+        if !recent {
+            continue;
+        }
+        live += 1;
+        if !entry.file_name().to_string_lossy().starts_with(&prefix) {
+            continue;
+        }
+        // The last client can start a new process before the host has
+        // consumed its acknowledgement. Allow two polls for that handoff.
+        let idle = dir.join("idle");
+        let request = dir.join("request");
+        for attempt in 0..3 {
+            if attempt > 0 {
+                thread::sleep(POLL);
+            }
+            if fs::rename(&idle, &request).is_err() {
+                continue;
+            }
+            if variable("SKYFORGE_TRACE").is_some() {
+                eprintln!("skyforge: resumed prepared session");
+            }
+            return receive(&dir, None);
+        }
+        busy = true;
+    }
+    // Soft ceiling across unrelated projects. A racing launch may briefly
+    // exceed it. An occupied process never blocks another client's ticket.
+    if busy || live >= 2 {
+        let mut cmd = cmd;
+        return Ok(crate::exit(cmd.stdin(Stdio::null()).status()?));
+    }
+    let nonce = format!("{:016x}", fingerprint((process::id(), SystemTime::now())));
+    #[cfg(windows)]
+    let child = crate::broker::windows::host(&nonce, args)?;
+    #[cfg(not(windows))]
+    let child = {
+        let mut host = Command::new(env::current_exe()?);
+        host.arg("--skyforge-host")
+            .arg(&nonce)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            host.process_group(0);
+        }
+        host.spawn()?
+    };
+    receive(&root.join(format!("{prefix}{nonce}")), Some(child))
+}
+
+fn receive(dir: &Path, mut child: Option<Host>) -> io::Result<ExitCode> {
+    let mut alive = Instant::now();
+    loop {
+        if let Ok(status) = fs::read_to_string(dir.join("result")) {
+            let code = status.parse::<u8>().map_err(io::Error::other)?;
+            io::copy(&mut File::open(dir.join("out"))?, &mut io::stdout())?;
+            io::copy(&mut File::open(dir.join("err"))?, &mut io::stderr())?;
+            fs::remove_file(dir.join("result"))?;
+            return Ok(ExitCode::from(code));
+        }
+        if let Some(child) = child.as_mut() {
+            if child.try_wait()?.is_some() {
+                return Err(io::Error::other(
+                    "session host exited before reporting completion",
+                ));
+            }
+        }
+        if alive.elapsed() > Duration::from_secs(5) {
+            if !dir
+                .join("alive")
+                .metadata()?
+                .modified()?
+                .elapsed()
+                .is_ok_and(|age| age < Duration::from_secs(5))
+            {
+                return Err(io::Error::other("lost session host"));
+            }
+            alive = Instant::now();
+        }
+        thread::sleep(POLL);
+    }
+}
+
+pub fn host(nonce: &OsStr, args: &[OsString]) -> io::Result<ExitCode> {
+    let nonce = nonce
+        .to_str()
+        .ok_or_else(|| io::Error::other("invalid nonce"))?;
+    if nonce.len() != 16
+        || !nonce.bytes().all(|b| b.is_ascii_hexdigit())
+        || !args.first().is_some_and(|arg| arg == "test")
+        || !enabled(args)
+        || !crate::repeatable(args)
+    {
+        return Err(io::Error::other("invalid host"));
+    }
+    let mut cmd = runtime::session(args)?;
+    let dir = root()?.join(format!("{}-{nonce}", key(args, &cmd)?));
+    fs::create_dir(&dir)?;
+    let result = serve(&dir, &mut cmd);
+    let _ = fs::remove_dir_all(&dir);
+    result.map(|()| ExitCode::SUCCESS)
+}
+
+fn serve(dir: &Path, cmd: &mut Command) -> io::Result<()> {
+    let alive = dir.join("alive");
+    File::create_new(&alive)?;
+    let mut tick = Instant::now();
+    let mut pause = || -> io::Result<()> {
+        if tick.elapsed() >= Duration::from_secs(1) {
+            File::options()
+                .write(true)
+                .open(&alive)?
+                .set_modified(SystemTime::now())?;
+            tick = Instant::now();
+        }
+        thread::sleep(POLL);
+        Ok(())
+    };
+    let out = File::options()
+        .create_new(true)
+        .append(true)
+        .open(dir.join("out"))?;
+    let err = File::options()
+        .create_new(true)
+        .append(true)
+        .open(dir.join("err"))?;
+    let complete = dir.join("complete");
+    let result = dir.join("result");
+    let request = dir.join("request");
+    let idle = dir.join("idle");
+    let mut cargo = cmd
+        .env("SKYFORGE_INTERNAL_READY", dir)
+        .env("SKYFORGE_SESSION_IDLE", "15")
+        .stdin(Stdio::piped())
+        .stdout(out.try_clone()?)
+        .stderr(err.try_clone()?)
+        .spawn()?;
+    for cycle in 1..=32 {
+        let status = loop {
+            if complete.is_file() {
+                fs::remove_file(&complete)?;
+                break 0;
+            }
+            if let Some(status) = cargo.try_wait()? {
+                // Exiting without the independent completion marker cannot
+                // certify a successful build, even for an older Cargo fork.
+                break status.code().filter(|n| (1..=255).contains(n)).unwrap_or(1);
+            }
+            pause()?;
+        };
+        fs::write(dir.join("pending"), status.to_string())?;
+        fs::rename(dir.join("pending"), &result)?;
+        let start = Instant::now();
+        while result.exists() && start.elapsed() < Duration::from_secs(10) {
+            pause()?;
+        }
+        if status != 0 || cycle == 32 || result.exists() {
+            break;
+        }
+        // Windows append-only handles do not have truncate permission.
+        for name in ["out", "err"] {
+            File::options()
+                .write(true)
+                .truncate(true)
+                .open(dir.join(name))?;
+        }
+        File::create_new(&idle)?;
+        while !request.exists() {
+            if start.elapsed() >= Duration::from_secs(10) {
+                if let Err(error) = fs::remove_file(&idle) {
+                    if request.exists() {
+                        break;
+                    }
+                    return Err(error);
+                }
+                drop(cargo.stdin.take());
+                cargo.wait()?;
+                return Ok(());
+            }
+            pause()?;
+        }
+        fs::remove_file(&request)?;
+        cargo.stdin.as_mut().unwrap().write_all(b"\n")?;
+    }
+    drop(cargo.stdin.take());
+    cargo.wait()?;
+    Ok(())
+}

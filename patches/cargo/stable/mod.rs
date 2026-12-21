@@ -243,7 +243,13 @@ pub(crate) fn run<'gctx>(
                 u8::from(checks.driver),
             );
         }
-        eprintln!("skyforge: ready cycle={cycle}");
+        if let Some(dir) = std::env::var_os("SKYFORGE_INTERNAL_READY") {
+            // Separate channel: diagnostics are never a success signal.
+            io::stderr().flush().context("flushing session diagnostics")?;
+            std::fs::File::create_new(std::path::Path::new(&dir).join("complete"))?;
+        } else {
+            eprintln!("skyforge: ready cycle={cycle}");
+        }
         if !next(Duration::from_secs(timeout))? {
             return Ok(());
         }

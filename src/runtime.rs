@@ -181,6 +181,50 @@ pub fn session(args: &[OsString]) -> io::Result<Command> {
             "sessions use a private target directory; omit --target-dir",
         ));
     }
+    let sysroot = match direct_sysroot(&root) {
+        Some(path) => path,
+        None => probe_sysroot(args, REV, CARGO_REV)?,
+    };
+    session_command(args, fork, driver, sysroot)
+}
+
+// Never walk past a proxy or search for a different toolchain. Both tools
+// must come from the exact installation checked when building this component.
+fn direct_sysroot(root: &Path) -> Option<PathBuf> {
+    let bin = env::split_paths(&env::var_os("PATH")?).next()?;
+    if !bin.is_absolute() || bin.file_name()? != "bin" {
+        return None;
+    }
+    let cargo = bin.join(binary("cargo"));
+    if variable("CARGO").is_some_and(|v| Path::new(&v) != cargo) {
+        return None;
+    }
+    for (name, tool) in [
+        (MARKER, bin.join(binary("rustc"))),
+        ("skyforge-session-v1", cargo),
+    ] {
+        let record = fs::read_to_string(root.join(name)).ok()?;
+        let meta = tool.symlink_metadata().ok()?;
+        if !meta.is_file()
+            || record
+                != format!(
+                    "{} {}\n{}",
+                    meta.len(),
+                    meta.modified()
+                        .ok()?
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .ok()?
+                        .as_nanos(),
+                    tool.to_str()?
+                )
+        {
+            return None;
+        }
+    }
+    Some(bin.parent()?.to_owned())
+}
+
+fn probe_sysroot(args: &[OsString], rev: &str, cargo_rev: &str) -> io::Result<PathBuf> {
     // Independent probes. Always join the compiler probe, including when
     // Cargo fails to start, and never retain toolchain guesses between calls.
     let mut cargo_cmd = cargo(args)?;
@@ -197,10 +241,10 @@ pub fn session(args: &[OsString]) -> io::Result<Command> {
         || !cargo.status.success()
         || !String::from_utf8_lossy(&rustc.stdout)
             .lines()
-            .any(|l| l == REV)
+            .any(|l| l == rev)
         || !String::from_utf8_lossy(&cargo.stdout)
             .lines()
-            .any(|l| l == CARGO_REV)
+            .any(|l| l == cargo_rev)
     {
         return Err(io::Error::other("session needs the selected Rust 1.100.1 toolchain; use skyforge test for other versions"));
     }
@@ -215,7 +259,26 @@ pub fn session(args: &[OsString]) -> io::Result<Command> {
     if !root.status.success() || !sysroot.is_absolute() {
         return Err(io::Error::other("unable to locate selected sysroot"));
     }
+    Ok(sysroot)
+}
+
+fn session_command(
+    args: &[OsString],
+    fork: PathBuf,
+    driver: PathBuf,
+    sysroot: PathBuf,
+) -> io::Result<Command> {
     let mut cmd = Command::new(fork);
+    // Discover a trusted project group only on explicit opt-in. Cargo uses
+    // a sibling target for mapped sessions, including their fingerprints.
+    if variable("SKYFORGE_FRONTEND").as_deref() == Some(OsStr::new("1"))
+        && variable("SKYFORGE_FRONTEND_DIR").is_none()
+    {
+        cmd.env(
+            "SKYFORGE_FRONTEND_DIR",
+            crate::share::Repo::inspect()?.frontend_store(),
+        );
+    }
     prepend(&mut cmd, "PATH", [sysroot.join("bin")])?;
     #[cfg(target_os = "macos")]
     prepend(&mut cmd, "DYLD_LIBRARY_PATH", [sysroot.join("lib")])?;

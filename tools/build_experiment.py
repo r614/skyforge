@@ -487,6 +487,13 @@ def build(stage, *, partition=False, bitcode=False, candidates=False, owners=Fal
             tmp.write_bytes(f"{meta.st_size} {meta.st_mtime_ns}\n{rustc}".encode())
             tmp.replace(marker)
             paths = [marker, dest / exe.name]
+            cargo = rustc.with_name("cargo" + SUFFIX)
+            if "commit-hash: 3acc79c0c841844675bc53a605922dbfc441e750" in benchmark.output(env, cargo, "-Vv").splitlines():
+                pin = dest / "skyforge-session-v1"
+                stat = cargo.stat()
+                tmp.write_bytes(f"{stat.st_size} {stat.st_mtime_ns}\n{cargo}".encode())
+                tmp.replace(pin)
+                paths.append(pin)
             paths.extend(dest / p.relative_to(BIN) for p in tools
                          if p.parent == runtime or p.name == "skyforge-cargo" + SUFFIX)
             manifest = {"version": tomllib.loads((ROOT / "Cargo.toml").read_text())["package"]["version"],

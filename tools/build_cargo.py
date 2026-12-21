@@ -60,7 +60,7 @@ def prepare(env, source, revision, patch_files):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--stable", action="store_true", help="build the opt-in stable session executable")
-    parser.add_argument("--jobs", type=int, default=8)
+    parser.add_argument("--jobs", type=int, default=1)
     args = parser.parse_args()
     if not 1 <= args.jobs <= 256:
         parser.error("--jobs must be in 1..256")
@@ -76,7 +76,8 @@ def main():
         patches = [ROOT / "patches/cargo" / name for name in
                    ("0002-session.patch", "0003-session-sccache.patch", "0004-registry-cgu.patch",
                     "0005-warm-directories.patch", "0006-fresh-work.patch", "0007-segment-heap.patch",
-                    "0008-development-target.patch", "0009-fresh-units.patch")]
+                    "0008-development-target.patch", "0009-fresh-units.patch",
+                    "0010-frontend.patch")]
     env.update(RUSTUP_TOOLCHAIN=pin, CFG_RELEASE=release, CFG_RELEASE_CHANNEL=channel,
                CFG_VER_DESCRIPTION="Skyforge", CARGO_PROFILE_RELEASE_LTO="off")
     prepare(env, source, revision, patches)

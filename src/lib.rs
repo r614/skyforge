@@ -4,6 +4,7 @@ mod benchmark;
 mod broker;
 mod config;
 mod explain;
+mod persistent;
 mod pressure;
 mod protocol;
 #[cfg(windows)]
@@ -24,6 +25,7 @@ const HELP: &str = "cargo skyforge <cargo-command> [arguments...]
 cargo skyforge status
 cargo skyforge explain [share] <cargo-command> [arguments...]
 cargo skyforge compiler install [prepared-directory]
+cargo skyforge dev <build|test|run> [arguments...] (nightly Cranelift)
 cargo skyforge share [--remap-dependencies] <cargo-command> [arguments...]
 cargo skyforge session test --frozen [arguments...] (prepared stable installation)
 cargo skyforge stats
@@ -36,6 +38,8 @@ Examples:
 Set SKYFORGE_JOBS to cap active compiler wrappers across builds.
 Set SKYFORGE_ADAPTIVE=1 to reduce concurrency under pressure on Windows or Linux.
 Set SKYFORGE_REPEAT=1 to repeat compatible interactive frozen tests in a prepared session.
+Set SKYFORGE_PERSIST=1 for repeat invocations of test --frozen --no-run on trusted projects.
+Set SKYFORGE_FRONTEND=1 to share rustc query checkpoints across prepared sessions.
 The coordinator starts on demand and stops after 10 seconds idle.
 For ordinary cargo commands set RUSTC_WRAPPER=cargo-skyforge.
 Share uses Git worktrees or SKYFORGE_COPIES, incremental release builds, and remapped source paths.
@@ -104,6 +108,7 @@ fn subcommand(args: &[OsString]) -> io::Result<ExitCode> {
         Some("cargo") => {
             return Ok(exit(runtime::cargo(&args[1..])?.args(&args[1..]).status()?));
         }
+        Some("dev") => return development(&args[1..]),
         Some("session") if !runtime::bundled() => {
             return Ok(exit(runtime::session(&args[1..])?.status()?));
         }
@@ -129,6 +134,9 @@ fn subcommand(args: &[OsString]) -> io::Result<ExitCode> {
             return Ok(ExitCode::SUCCESS);
         }
         _ => {}
+    }
+    if args[0] == "test" && repeatable(args) && persistent::enabled(args) {
+        return persistent::run(args);
     }
     if args[0] == "test"
         && variable("SKYFORGE_REPEAT").as_deref() == Some(OsStr::new("1"))
@@ -193,13 +201,62 @@ fn subcommand(args: &[OsString]) -> io::Result<ExitCode> {
     Ok(exit(cargo.status()?))
 }
 
+fn development(args: &[OsString]) -> io::Result<ExitCode> {
+    let profile = match args.first().and_then(|s| s.to_str()) {
+        Some("test") => "test",
+        Some("build" | "run") => "dev",
+        _ => {
+            return Err(io::Error::other(
+                "use skyforge dev <test|build|run> with nightly Cranelift",
+            ))
+        }
+    };
+    for flag in args.iter().take_while(|a| *a != "--") {
+        let s = flag.to_string_lossy();
+        let release_short = s
+            .strip_prefix('-')
+            .filter(|s| !s.starts_with('-'))
+            .is_some_and(|s| {
+                s.chars()
+                    .take_while(|c| !matches!(c, 'p' | 'j' | 'F' | 'Z'))
+                    .any(|c| c == 'r')
+            });
+        if s == "--release" || s == "--profile" || s.starts_with("--profile=") || release_short {
+            return Err(io::Error::other(
+                "development codegen does not support release or custom profiles",
+            ));
+        }
+    }
+    // Cargo fingerprints profile backend settings. Keep the user's selected
+    // nightly and let Cargo choose the right host build-script backend.
+    let mut cmd = Command::new(variable("CARGO").unwrap_or_else(|| "cargo".into()));
+    schedule(&mut cmd)?;
+    cmd.env("SKYFORGE_SYSTEM", "1")
+        .env("SKYFORGE_BUILD", process::id().to_string())
+        .args(["-Zcodegen-backend", "--config"])
+        .arg(format!("profile.{profile}.codegen-backend=\"cranelift\""))
+        .args(args);
+    Ok(exit(cmd.status()?))
+}
+
 fn repeatable(args: &[OsString]) -> bool {
     // Keep automatic entry deliberately narrow. In particular, never
     // interpret a test-harness argument as a Cargo option.
     let mut frozen = false;
-    for arg in &args[1..] {
+    let mut flags = args[1..].iter();
+    while let Some(arg) = flags.next() {
         match arg.to_str() {
             Some("--frozen") => frozen = true,
+            Some("--test") => {
+                if !flags.next().and_then(|a| a.to_str()).is_some_and(|s| {
+                    !s.is_empty()
+                        && !s.starts_with('-')
+                        && s.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                }) {
+                    return false;
+                }
+            }
             Some("--release" | "--no-run" | "--lib" | "--workspace") => {}
             _ => return false,
         }
@@ -220,6 +277,8 @@ fn automatic_sessions_require_frozen_foreground_options() {
     assert!(eligible("test --release --frozen --lib --no-run"));
     assert!(!eligible("test --release"));
     assert!(!eligible("test -- --frozen"));
+    assert!(eligible("test --frozen --test integration_suite --no-run"));
+    assert!(!eligible("test --frozen --test --no-run"));
     assert!(!eligible("test --frozen --target my-target"));
 }
 
@@ -528,6 +587,7 @@ fn wrapper(compiler: &OsStr, original: &[OsString]) -> io::Result<ExitCode> {
 fn run() -> io::Result<ExitCode> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     match args.first().and_then(|s| s.to_str()) {
+        Some("--skyforge-host") if args.len() >= 3 => persistent::host(&args[1], &args[2..]),
         Some("--skyforge-broker") => {
             broker::serve()?;
             Ok(ExitCode::SUCCESS)

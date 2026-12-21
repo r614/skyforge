@@ -40,6 +40,50 @@ selections and shared history requests. Admission and child durations are
 summed across overlapping jobs. Direct child CPU is available on Windows.
 These counters cannot establish how much work rustc reused.
 
+## Reuse a prepared session across commands
+
+The 0.0.2 development build supports two independent experiments on
+trusted local projects. Both need the matching prepared Cargo and rustc
+components described below. Rebuild older components before enabling them.
+
+```sh
+export SKYFORGE_PERSIST=1
+export SKYFORGE_FRONTEND=1
+skyforge test --frozen --lib --no-run
+# Edit the source, then invoke the same command from the same directory.
+skyforge test --frozen --lib --no-run
+```
+
+* `SKYFORGE_PERSIST` keeps a prepared Cargo session and its eligible compiler
+  workers alive between separate CLI invocations. Only `test --frozen --no-run`
+  with optional `--release`, `--lib`, `--test NAME` or `--workspace` participates. Each
+  process receives its own diagnostics and status after compilation. Output
+  is buffered in a per-user session directory until the cycle finishes.
+  The host expires after ten idle seconds, a failed build or 32 cycles.
+  Different arguments, environments, directories and toolchain identities
+  select different sessions. A busy session or two existing live hosts
+  trigger a one-shot build. This limit is best effort across concurrent starts.
+* `SKYFORGE_FRONTEND` selects a project checkpoint store using Git or
+  `SKYFORGE_COPIES`. To select an absolute trusted location directly, set
+  `SKYFORGE_FRONTEND_DIR` instead. A new eligible incremental test compilation
+  can start with rustc's saved dependency graph and query cache. Cargo uses
+  a dedicated `frontend-v1` target namespace. This remaps the working directory
+  to `/skyforge/src`, including absolute `file!()` paths. Custom mappings
+  opt out. Existing private histories take precedence. No object files are
+  imported by this mode. The checkpoint store is outside the snapshot quota.
+
+Use `SKYFORGE_TRACE=1` to inspect checkpoint restores, query provider
+executions and session selection. `SKYFORGE_SESSION_TRACE=1` reports graph
+and worker reuse. Leave these experiments disabled for production validation.
+
+## Try Cranelift for development
+
+With a compatible nightly toolchain and its `rustc-codegen-cranelift`
+component selected, `skyforge dev test`, `skyforge dev build` and
+`skyforge dev run` request Cranelift via Cargo's unstable profile support.
+These commands use development profiles and reject release and custom
+profiles. Validate the final result with the project's normal release toolchain.
+
 ## Repeat tests in a session
 
 Starting with the 0.0.2 registry package, `skyforge compiler install`
