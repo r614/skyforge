@@ -5,7 +5,7 @@ edition = "2021"
 publish = false
 
 [dependencies]
-cargo-skyforge = { path = ".." }
+cargo-skyforge = { package = "skyforge", path = ".." }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

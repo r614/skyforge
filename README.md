@@ -27,12 +27,15 @@ release builds, <code>cargo test --no-run</code>.
 Install on Linux, macOS or Windows with Rust 1.85 or later.
 
 ```sh
-cargo install cargo-skyforge --locked
+cargo install skyforge --locked
 ```
 
 This installs `skyforge` and `cargo-skyforge` with scheduling and incremental
 sharing. The experimental compiler used in the benchmarks above requires a
 separate [source build](docs/usage.md#repeat-tests-in-a-session).
+
+If you installed the earlier `cargo-skyforge` package, run
+`cargo uninstall cargo-skyforge` first. Both packages install the same commands.
 
 Run this wherever you normally run Cargo.
 

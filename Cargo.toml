@@ -1,6 +1,7 @@
 [package]
-default-run = "cargo-skyforge"
-name = "cargo-skyforge"
+default-run = "skyforge"
+name = "skyforge"
+autobins = false
 version = "0.0.1"
 edition = "2021"
 rust-version = "1.85"
@@ -9,6 +10,17 @@ repository = "https://github.com/r614/skyforge"
 license = "MIT OR Apache-2.0"
 include = ["src/**", "tests/**", "README.md", "LICENSE-MIT", "LICENSE-APACHE", "Cargo.lock"]
 categories = ["development-tools::cargo-plugins"]
+
+[lib]
+name = "cargo_skyforge"
+
+[[bin]]
+name = "skyforge"
+path = "src/bin/skyforge.rs"
+
+[[bin]]
+name = "cargo-skyforge"
+path = "src/main.rs"
 
 [profile.release]
 strip = true
