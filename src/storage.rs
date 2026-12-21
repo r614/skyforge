@@ -12,6 +12,9 @@ pub struct Usage {
     pub histories: u64,
     pub sessions: u64,
     pub bitcode: u64,
+    pub unique_bitcode: u64,
+    pub latest_bitcode: u64,
+    pub baseline_bitcode_links: u64,
     pub objects: u64,
     pub unique_objects: u64,
     pub latest_objects: u64,
@@ -65,16 +68,17 @@ pub fn measure(path: &Path) -> io::Result<Usage> {
             };
             let extension = path.extension().and_then(OsStr::to_str);
             let object = matches!(extension, Some("o" | "obj"));
+            let bitcode = extension == Some("bc");
             usage.sessions += u64::from(name == "dep-graph.bin");
-            usage.bitcode += u64::from(extension == Some("bc"));
+            usage.bitcode += u64::from(bitcode);
             usage.objects += u64::from(object);
             usage.logical += length;
             // Count surviving baseline links in the newest finalized session
             // only. A fork may still contain an older, unmodified seed.
             if let Some(session) = path.parent() {
                 if let Some(lineage) = session.ancestors().nth(2).and_then(Path::file_name) {
-                    if lineage.to_string_lossy().starts_with("base-") && object {
-                        baseline.insert(id);
+                    if lineage.to_string_lossy().starts_with("base-") && (object || bitcode) {
+                        baseline.insert((id, bitcode));
                     } else if lineage.to_string_lossy().starts_with("tree-") {
                         if name == "dep-graph.bin" {
                             let selected = latest
@@ -84,30 +88,44 @@ pub fn measure(path: &Path) -> io::Result<Usage> {
                                 *selected = session.to_owned();
                             }
                         }
-                        if object {
-                            sessions.entry(session.to_owned()).or_default().push(id);
+                        if object || bitcode {
+                            sessions
+                                .entry(session.to_owned())
+                                .or_default()
+                                .push((id, bitcode));
                         }
                     }
                 }
             }
-            // A hard link can have any extension. Count each identity as
-            // an object if any name for it is an object, regardless of order.
-            let seen_object = files.entry(id).or_insert_with(|| {
+            // Aliases can have different extensions. Count each identity once
+            // per kind and its bytes only once, independent of traversal order.
+            let (seen_object, seen_bitcode) = files.entry(id).or_insert_with(|| {
                 usage.unique += length;
                 usage.allocated += allocated;
-                false
+                (false, false)
             });
             if object && !*seen_object {
                 usage.unique_objects += 1;
                 *seen_object = true;
             }
+            if bitcode && !*seen_bitcode {
+                usage.unique_bitcode += 1;
+                *seen_bitcode = true;
+            }
         }
     }
     for path in latest.values() {
-        if let Some(objects) = sessions.get(path) {
-            usage.latest_objects += objects.len() as u64;
-            usage.baseline_links +=
-                objects.iter().filter(|id| baseline.contains(*id)).count() as u64;
+        if let Some(products) = sessions.get(path) {
+            for entry in products {
+                let linked = u64::from(baseline.contains(entry));
+                if entry.1 {
+                    usage.latest_bitcode += 1;
+                    usage.baseline_bitcode_links += linked;
+                } else {
+                    usage.latest_objects += 1;
+                    usage.baseline_links += linked;
+                }
+            }
         }
     }
     Ok(usage)
@@ -252,6 +270,29 @@ pub(crate) fn local_ntfs(file: &fs::File) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bitcode_counts_only_links_in_the_latest_private_session() -> io::Result<()> {
+        let root = std::env::temp_dir().join(format!("skyforge-bc-{}", std::process::id()));
+        let base = root.join("base-cwd-v1/crate/s-first");
+        let old = root.join("tree-a/crate/s-1");
+        let new = root.join("tree-a/crate/s-2");
+        for dir in [&base, &old, &new] {
+            fs::create_dir_all(dir)?;
+            fs::write(dir.join("dep-graph.bin"), b"graph")?;
+        }
+        let file = base.join("unit.pre-lto.bc");
+        fs::write(&file, b"module")?;
+        fs::hard_link(&file, old.join("unit.pre-lto.bc"))?;
+        fs::hard_link(&file, new.join("unit.pre-lto.bc"))?;
+        fs::copy(&file, new.join("new.pre-lto.bc"))?;
+        let usage = measure(&root)?;
+        fs::remove_dir_all(root)?;
+        assert_eq!((usage.bitcode, usage.unique_bitcode), (4, 2));
+        assert_eq!((usage.latest_bitcode, usage.baseline_bitcode_links), (2, 1));
+        assert_eq!((usage.latest_objects, usage.baseline_links), (0, 0));
+        Ok(())
+    }
 
     #[test]
     fn distinguishes_links_from_copies() -> io::Result<()> {

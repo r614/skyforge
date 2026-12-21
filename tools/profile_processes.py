@@ -48,6 +48,13 @@ def measure(channel, command, trees, env):
                        linker_cpu_ms=sum(v for k, v in cpu.items() if k.startswith("link")) / 1000,
                        faults=usage["page_faults"], samples=usage["memory_samples"],
                        read_mib=usage["read_bytes"] / 2**20, write_mib=usage["write_bytes"] / 2**20)
+            transfers = usage["observed_io_bytes"]
+            for label, match in (("cargo", lambda n: n in ("cargo", "skyforge-cargo")),
+                                 ("compiler", lambda n: n.startswith("rustc/")),
+                                 ("linker", lambda n: n in ("link", "link/child"))):
+                counters = [v for name, v in transfers.items() if match(name)]
+                row[label + "_read_mib"] = sum(v[0] for v in counters) / 2**20
+                row[label + "_write_mib"] = sum(v[1] for v in counters) / 2**20
             for field in ("sampled_peak_private", "sampled_peak_ws", "sampled_peak_private_ws",
                           "retained_private", "retained_ws", "retained_private_ws"):
                 if field + "_bytes" in usage:
@@ -117,6 +124,8 @@ def profile(root, args):
                 settings.update(SKYFORGE_GRAPH_WRITES="checkpoint", SKYFORGE_CHECKPOINT_INTERVAL="3")
             if name == "skyforge" and args.hash_driver:
                 settings["SKYFORGE_PIN_DRIVER"] = "0"
+            if name == "skyforge" and args.trim:
+                settings["SKYFORGE_TRIM_WORKERS"] = "1"
             exe = cargo(settings) if name == "cargo" else args.launcher.resolve()
             command = [exe, "test", "--release", "--frozen", "--test", "test"]
             if args.share and name == "skyforge":
@@ -164,6 +173,7 @@ def profile(root, args):
                     print(json.dumps(dict(mode=name, kind=kind, round=n, processes=procs,
                                           copies=len(trees), run_tests=args.run_tests, calls_ms=latencies,
                                           share=args.share and name == "skyforge", objects=sharing,
+                                          trim=args.trim and name == "skyforge",
                                           cpus=args.cpus, frontend=args.frontend and name == "skyforge",
                                           checkpoint=args.checkpoint and name == "skyforge",
                                           **{k: round(v, 3) for k, v in row.items()})), flush=True)
@@ -187,6 +197,7 @@ if __name__ == "__main__":
     parser.add_argument("--itoa", type=Path, required=True)
     parser.add_argument("--proxy", action="store_true")
     parser.add_argument("--one", action="store_true", help="retain just one rustc worker")
+    parser.add_argument("--trim", action="store_true", help="request allocator trimming between compilations")
     parser.add_argument("--copies", type=int, choices=[1, 2], default=1,
                         help="prime separately, then measure simultaneous divergent edits")
     parser.add_argument("--run-tests", action="store_true", help="include the 11 tests in every timed command")

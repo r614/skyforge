@@ -516,7 +516,7 @@ def build(stage, *, partition=False, bitcode=False, candidates=False, owners=Fal
         dest = ROOT / "target/partition/release" if partition else DEST
         dest.mkdir(parents=True, exist_ok=True)
         marker = dest / "skyforge-partition-v2"
-        for version in (1, 2):
+        for version in (1, 2, 3):
             (dest / f"skyforge-session-v{version}").unlink(missing_ok=True)
         (dest / "skyforge-native-session-v1").unlink(missing_ok=True)
         (dest / "skyforge-partition-v1").unlink(missing_ok=True)
@@ -548,7 +548,7 @@ def build(stage, *, partition=False, bitcode=False, candidates=False, owners=Fal
         raise RuntimeError("unexpected experimental launcher version")
     DEST.mkdir(parents=True, exist_ok=True)
     marker = DEST / "skyforge-native-session-v1"
-    for version in (1, 2):
+    for version in (1, 2, 3):
         (DEST / f"skyforge-session-v{version}").unlink(missing_ok=True)
     marker.unlink(missing_ok=True)
     tools.extend(p for p in runtime.rglob("*") if p.is_file())

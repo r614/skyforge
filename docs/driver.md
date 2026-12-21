@@ -117,6 +117,24 @@ with divergent source and embedded files. It checks per-copy executable
 results, baseline object identity and content, session reuse, owner mismatch
 and a subsequent compile error.
 
+Use `--shared-only --race` to launch both cold requests together, then
+edit both copies at once. Only the pinned driver is eligible to hard-link
+finalized pre-LTO inputs on Linux or local NTFS. In
+[rustc 1.100.1](https://github.com/rust-lang/rust/blob/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/compiler/rustc_codegen_ssa/src/back/write.rs#L837-L868)
+changed modules are written into a fresh directory. Only
+[cached modules](https://github.com/rust-lang/rust/blob/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/compiler/rustc_codegen_ssa/src/back/write.rs#L2254-L2287)
+link from the previous directory. Earlier compiler layouts can truncate
+bitcode in place. The regular wrapper still makes a private copy or reflink.
+The rolling store keeps metadata and lock files private in both cases.
+`skyforge stats` reports bitcode separately from objects. It counts
+baseline links in each newest finalized session.
+
+For memory-constrained workloads, `SKYFORGE_TRIM_WORKERS=1` asks worker
+allocators to release unused pages between compiles. It uses
+[HeapOptimizeResources](https://learn.microsoft.com/en-us/windows/win32/api/heapapi/nf-heapapi-heapsetinformation)
+on Windows or [malloc_trim](https://man7.org/linux/man-pages/man3/malloc_trim.3.html)
+on glibc Linux. This is opt-in because repopulating pages can slow later edits.
+
 ## Reusing registry libraries
 
 After Cargo selects dirty units, the [executor](../patches/cargo/stable/executor.rs)

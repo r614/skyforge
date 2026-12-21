@@ -278,14 +278,15 @@ impl Repo {
     pub fn stats(&self) -> io::Result<()> {
         let stats = crate::storage::measure(&self.store)?;
         println!(
-            "store={}\nroots={} histories={} sessions={} objects={} bitcode={} logical_bytes={} unique_bytes={} allocated_bytes={} unique_objects={} latest_objects={} baseline_links={}",
+            "store={}\nroots={} histories={} sessions={} objects={} bitcode={} logical_bytes={} unique_bytes={} allocated_bytes={} unique_objects={} latest_objects={} baseline_links={} unique_bitcode={} latest_bitcode={} baseline_bitcode_links={}",
             self.store.display(),
             self.roots.len(),
             stats.histories,
             stats.sessions,
             stats.objects,
             stats.bitcode,
-            stats.logical, stats.unique, stats.allocated, stats.unique_objects, stats.latest_objects, stats.baseline_links
+            stats.logical, stats.unique, stats.allocated, stats.unique_objects, stats.latest_objects, stats.baseline_links,
+            stats.unique_bitcode, stats.latest_bitcode, stats.baseline_bitcode_links
         );
         Ok(())
     }
@@ -777,7 +778,7 @@ impl Plan {
                     source = choice;
                 } else {
                     source = "baseline";
-                    if let Err(e) = fork(&self.baseline, &self.dir) {
+                    if let Err(e) = fork(&self.baseline, &self.dir, false) {
                         eprintln!("skyforge: seed unavailable ({e}), using private history");
                     }
                 }
@@ -860,14 +861,13 @@ fn staging(dest: &Path) -> io::Result<PathBuf> {
     Ok(stage)
 }
 
-// Copy only from a closed, immutable producer. Rustc hard-links *all*
-// files into a working session, but codegen writes pre-LTO bitcode in
-// place. Sharing .bc across writers can cause wrong code or Windows 1224.
+// Older rustc versions pre-link the entire directory and overwrite .bc
+// in place. Only the pinned rolling store can opt into linking bitcode.
 // Native objects are installed by unlink-and-replace (rustc_fs_util).
-fn fork(base: &Path, dest: &Path) -> io::Result<()> {
+fn fork(base: &Path, dest: &Path, link_bitcode: bool) -> io::Result<()> {
     let stage = staging(dest)?;
     let mut try_clone = true;
-    let result = copy_snapshot(base, &stage, 0, &mut try_clone).and_then(|found| {
+    let result = copy_snapshot(base, &stage, 0, link_bitcode, &mut try_clone).and_then(|found| {
         if !found {
             return Err(io::Error::other("missing finalized session"));
         }
@@ -881,7 +881,13 @@ fn fork(base: &Path, dest: &Path) -> io::Result<()> {
 
 // Validate the seed during the one traversal that materializes it. No
 // directory index to refresh and no second scan of the staged tree.
-fn copy_snapshot(from: &Path, to: &Path, depth: usize, clone: &mut bool) -> io::Result<bool> {
+fn copy_snapshot(
+    from: &Path,
+    to: &Path,
+    depth: usize,
+    link_bitcode: bool,
+    clone: &mut bool,
+) -> io::Result<bool> {
     let mut found = false;
     for item in fs::read_dir(from)? {
         let item = item?;
@@ -897,12 +903,14 @@ fn copy_snapshot(from: &Path, to: &Path, depth: usize, clone: &mut bool) -> io::
                 continue;
             }
             fs::create_dir(&dst)?;
-            let child = copy_snapshot(&src, &dst, depth + 1, clone)?;
-            found |= child && (depth == 0 || name.to_string_lossy().starts_with("s-"));
+            let finalized = depth == 0 || name.as_encoded_bytes().starts_with(b"s-");
+            let child = copy_snapshot(&src, &dst, depth + 1, link_bitcode && finalized, clone)?;
+            found |= child && finalized;
         } else if kind.is_file() {
             found |= depth == 2 && name == "dep-graph.bin";
             if depth == 2
-                && matches!(src.extension().and_then(OsStr::to_str), Some("o" | "obj"))
+                && (matches!(src.extension().and_then(OsStr::to_str), Some("o" | "obj"))
+                    || (link_bitcode && name.as_encoded_bytes().ends_with(b".pre-lto.bc")))
                 && fs::hard_link(&src, &dst).is_ok()
             {
                 continue;
@@ -1009,7 +1017,7 @@ mod tests {
         });
         assert_eq!(fs::read_dir(&path).unwrap().count(), 1);
         let private = path.join("tree");
-        fork(&baseline, &private).unwrap();
+        fork(&baseline, &private, false).unwrap();
         let session = private.join("example/s-1-2-done");
         let winner = fs::read(session.join("dep-graph.bin")).unwrap();
         for file in ["part.pre-lto.bc", "part.o"] {

@@ -8,6 +8,21 @@ mod similarity;
 
 const PREVIOUS: &str = "base-cwd-v1-previous";
 
+// This namespace is exclusive to the pinned 1.100.1 driver. Its old
+// session is read-only: submit_pre_lto_module_to_llvm links green inputs,
+// while execute_optimize_work_item writes dirty inputs into a fresh
+// working directory. Revisit this invariant before changing the pin.
+fn link_bitcode(_guard: &fs::File) -> bool {
+    #[cfg(windows)]
+    {
+        crate::storage::local_ntfs(_guard)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        true
+    }
+}
+
 #[cfg(windows)]
 fn guard(base: &Path, publish: bool) -> io::Result<fs::File> {
     use std::os::windows::fs::OpenOptionsExt;
@@ -51,7 +66,7 @@ fn seed_with(
     if private.is_dir() {
         return "private";
     }
-    if let Ok(_reader) = guard(base, false) {
+    if let Ok(reader) = guard(base, false) {
         let previous = base.with_file_name(PREVIOUS);
         let mut choices = [base, previous.as_path()];
         if previous.is_dir()
@@ -62,7 +77,7 @@ fn seed_with(
         }
         for candidate in choices {
             if candidate.symlink_metadata().is_ok_and(|m| m.is_dir())
-                && fork(candidate, private).is_ok()
+                && fork(candidate, private, link_bitcode(&reader)).is_ok()
             {
                 return if candidate == base {
                     "baseline"
@@ -105,7 +120,7 @@ fn publish_with(
     if !due(base, interval) {
         return;
     }
-    let Ok(_publisher) = guard(base, true) else {
+    let Ok(publisher) = guard(base, true) else {
         return;
     };
     if !due(base, interval) {
@@ -126,7 +141,10 @@ fn publish_with(
     if fs::create_dir(&new).is_err() {
         return;
     }
-    if !matches!(super::copy_snapshot(private, &new, 0, &mut true), Ok(true)) {
+    if !matches!(
+        super::copy_snapshot(private, &new, 0, link_bitcode(&publisher), &mut true),
+        Ok(true)
+    ) {
         let _ = fs::remove_dir_all(new);
         return;
     }

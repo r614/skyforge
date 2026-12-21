@@ -34,6 +34,36 @@ Add `--one` for the second row. Use the committed revision for the
 corresponding component build. Job CPU has coarse resolution and may
 read zero for a short command.
 
+### Bitcode and idle memory
+
+After linking finalized bitcode, the [portable component](copies-linked.jsonl)
+kept 22 of 24 pre-LTO files and 20 of 24 objects linked to the baseline
+after the fourth pair of edits. Median wall time was 480 → 318 ms. The
+earlier 481 → 320 ms result gives no evidence of a warm latency win from
+hard links. The second checkout wrote 4.84 vs 4.91 MiB during serial setup.
+The late-checkout integration fixture retained 60 of 62 native objects and
+60 of 62 bitcode files. Across the store its distinct file lengths fell from
+14,437,395 to 13,849,931 bytes and allocated space from 14,811,536 to
+14,045,576 bytes. This includes private metadata. Test both publication
+and invalidation with `python tools/check_persistent.py --shared-only --race`.
+
+A fresh [query-only control](copies-v3-frontend.jsonl) measured 485 → 304 ms.
+The two Skyforge policies each read 20.5 MiB per edit wave, 12.4 MiB in
+the linker. This differs from earlier runs and measures logical transfers.
+The [MSVC experiment](copies-native-share.jsonl) before the bitcode change
+measured 491 → 326 ms with shared histories.
+
+These repeat runs compare returning free heap regions after each compiler
+request. Use the same portable command above with and without `--trim`.
+
+| Mode | Wall ms | Job CPU ms | Peak private WS MiB | Peak private commit MiB | Retained private WS MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [Regular](copies-retained.jsonl) | 516 → 339 | 1008 → 695 | 138 → 91 | 374 → 388 | 0 → 45 |
+| [Trim](copies-trimmed.jsonl) | 519 → 346 | 953 → 656 | 139 → 83 | 379 → 387 | 0 → 24 |
+
+The retained memory improvement was clearer than the effect on elapsed time.
+Both still used more peak private commit than their respective Cargo controls.
+
 ## Two simultaneous itoa edits with the prepared compiler
 
 Two disposable copies, one Cargo job per copy, logical CPUs 4, 6, 10 and

@@ -63,6 +63,38 @@ use rustc_data_structures::profiling::get_resident_set_size as retained;
 #[path = "eligibility.rs"]
 mod eligibility;
 
+// Return unused heap regions only between complete rustc invocations.
+// This never evicts live pages or changes the process working set limits.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn release_free_pages() {
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn HeapSetInformation(heap: *mut c_void, class: i32, info: *mut c_void, len: usize) -> i32;
+    }
+    // HEAP_OPTIMIZE_RESOURCES_INFORMATION, version 1 with no flags.
+    let mut info = [1_u32, 0];
+    // SAFETY: HeapOptimizeResources (3) accepts a null heap to trim all
+    // process heaps. The mutable pair of DWORDs lives through the call.
+    unsafe {
+        HeapSetInformation(
+            std::ptr::null_mut(),
+            3,
+            info.as_mut_ptr().cast(),
+            std::mem::size_of_val(&info),
+        );
+    }
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[allow(unsafe_code)]
+fn release_free_pages() {
+    extern crate libc;
+    // SAFETY: glibc's thread-safe trim only visits free allocator blocks.
+    unsafe { libc::malloc_trim(0) };
+}
+
 // Each 'R' reruns the original invocation. Cargo drains both pipes until the
 // NUL delimiter and matching status byte. JSON strings escape embedded NULs.
 // A missing marker (e.g. ICE) must fail the request. Only 2 permits fallback.
@@ -80,6 +112,14 @@ pub fn serve(args: &[String], native: bool) -> io::Result<ExitCode> {
             2
         } else {
             let (code, reusable) = super::compile(args, None, native, true);
+            #[cfg(any(windows, all(target_os = "linux", target_env = "gnu")))]
+            if reusable
+                && request < REQUESTS
+                && code == ExitCode::SUCCESS
+                && env::var_os("SKYFORGE_TRIM_WORKERS").as_deref() == Some("1".as_ref())
+            {
+                release_free_pages();
+            }
             let bytes = retained();
             if env::var_os("SKYFORGE_TRACE").is_some() {
                 let metric = if cfg!(windows) {

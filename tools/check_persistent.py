@@ -234,13 +234,15 @@ pub fn value() -> i32 {{ {value} }}
             time.sleep(1)
 
 
-def shared(exe, root, env):
+def shared(exe, root, env, race=False):
     """Full native sharing plus persistent Cargo, rustc and foreground tests."""
     import compare
     trees = [root / "copy a", root / "copy b"]
     home = root / "project-home"
     settings = dict(env, CARGO_HOME=str(home), SKYFORGE_COPIES=os.pathsep.join(map(str, trees)),
                     SKYFORGE_PORT=str(compare.port()), SKYFORGE_SESSION_TRACE="1")
+    if race:
+        settings.update(SKYFORGE_JOBS="2", SKYFORGE_BACKEND_JOBS="1", RUST_TEST_THREADS="1")
     common = "".join(
         f"mod m{i} {{ #[inline(never)] pub fn run(x:u32)->u32 {{ x.wrapping_add({i}) }} }}\n"
         for i in range(24))
@@ -268,14 +270,30 @@ include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/included.rs"));
         (tree / "src/lib.rs").write_text(common)
         run(["cargo", "generate-lockfile", "--offline"], tree, settings)
     session = [exe, "share", "test", "--release", "--lib", "--frozen"]
+
+    def compile_copy(idx):
+        return idx, *run(session, trees[idx], settings, required_stdout="test result: ok. 1 passed")
+
+    def builds():
+        for first in [11, 13]:
+            for idx, tree in enumerate(trees):
+                value = first + idx
+                (tree / "src/answer.txt").write_text(str(value))
+                (tree / "src/lib.rs").write_text(common + f"fn changed() -> u32 {{ {value} }}\n")
+            if race:
+                from concurrent.futures import ThreadPoolExecutor
+                with ThreadPoolExecutor(2) as pool:
+                    # Either process can win cold admission. Require exactly
+                    # one producer, then check both completed histories.
+                    yield from sorted(pool.map(compile_copy, range(2)),
+                                      key=lambda row: "source=producer" not in row[2])
+            else:
+                yield from map(compile_copy, range(2))
+
     history = {}
     baseline = None
     try:
-        for step, (idx, value) in enumerate([(0, 11), (1, 12), (0, 13), (1, 14)]):
-            tree = trees[idx]
-            (tree / "src/answer.txt").write_text(str(value))
-            (tree / "src/lib.rs").write_text(common + f"fn changed() -> u32 {{ {value} }}\n")
-            ms, log = run(session, tree, settings, required_stdout="test result: ok. 1 passed")
+        for step, (idx, ms, log) in enumerate(builds()):
             route = ["producer", "baseline", "private", "private"][step]
             assert f"source={route}" in log and "session cycle=" in log, log
             if step >= 2:
@@ -297,10 +315,16 @@ include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/included.rs"));
             native = products(crate)
             retained = sum(name.endswith(".o") and baseline.get(name) == stamp
                            for name, stamp in native.items())
+            bitcode = sum(name.endswith(".pre-lto.bc") and baseline.get(name) == stamp
+                          for name, stamp in native.items())
             report = [line for line in log.splitlines()
                       if "typeck_runs=" in line or "previous_products=" in line or "green_cgus=" in line]
             assert retained > 0, (step, report)
-            print("shared session", step, route, ms, "ms, native objects still linked to baseline", retained)
+            if step == 0:
+                can_link_bitcode = bitcode > 0
+            if can_link_bitcode or (os.name != "nt" and any(n.endswith(".pre-lto.bc") for n in baseline)):
+                assert bitcode > 0, (step, report)
+            print("shared session", step, route, ms, "ms, retained objects", retained, "bitcode", bitcode)
         # A checkout might be copied with its entire target directory. A
         # mismatched owner must select a different Cargo fingerprint tree,
         # even when the copied files would otherwise all appear fresh.
@@ -520,9 +544,12 @@ def main():
     parser.add_argument("--itoa", type=Path, help="local prepared itoa fixture for --timing")
     parser.add_argument("--auto", action="store_true", help="time automatic selection and default workers")
     parser.add_argument("--proxy", action="store_true", help="keep the normal PATH for rustup")
+    parser.add_argument("--race", action="store_true", help="start both copies together with --shared-only")
     args = parser.parse_args()
     if (args.itoa or args.auto or args.proxy) and not args.timing:
         parser.error("--itoa, --auto and --proxy require --timing")
+    if args.race and not args.shared_only:
+        parser.error("--race requires --shared-only")
     env = environment()
     if args.proxy:
         env["PATH"] = os.environ["PATH"]
@@ -532,7 +559,7 @@ def main():
         if args.foreground_only:
             return foreground(exe, root, env)
         if args.shared_only:
-            return shared(exe, root, env)
+            return shared(exe, root, env, args.race)
         if args.pin_only:
             return pinned_driver(root, env)
         if args.toolchain_only:
