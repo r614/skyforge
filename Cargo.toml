@@ -2,7 +2,7 @@
 default-run = "skyforge"
 name = "skyforge"
 autobins = false
-version = "0.0.1"
+version = "0.0.2"
 edition = "2021"
 rust-version = "1.85"
 description = "A shared compilation engine for Rust that coordinates concurrent Cargo builds and reuses incremental state"

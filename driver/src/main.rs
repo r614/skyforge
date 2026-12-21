@@ -64,6 +64,10 @@ fn link_slot(token: &str) -> io::Result<TcpStream> {
 
 fn acquire_link(token: Option<&str>) -> Option<TcpStream> {
     link_slot(token?).map(Some).unwrap_or_else(|e| {
+        if env::var_os("SKYFORGE_STRICT").as_deref() == Some("1".as_ref()) {
+            eprintln!("skyforge: link scheduling failed: {e}");
+            std::process::exit(1);
+        }
         eprintln!("skyforge: {e}, continuing without link scheduling");
         None
     })
@@ -112,6 +116,8 @@ fn warm_backend_cap(config: &Config) -> Option<usize> {
 }
 
 struct Driver {
+    #[cfg(skyforge_partition)]
+    remap_cwd: bool,
     inputs: Option<Arc<inputs::Stats>>,
     checkpoint: Option<semantic::Checkpoint>,
     reusable: bool,
@@ -125,6 +131,20 @@ struct Driver {
 impl Callbacks for Driver {
     fn config(&mut self, config: &mut Config) {
         rustc_driver::TimePassesCallbacks::default().config(config);
+        #[cfg(skyforge_partition)]
+        if self.remap_cwd {
+            // rustc already mapped the working directory while parsing the
+            // command. Use the equivalent cwd-only mapping for fingerprints.
+            if let [(from, to)] = config.opts.remap_path_prefix.as_slice() {
+                if env::current_dir().as_ref().ok() == Some(from)
+                    && to == std::path::Path::new("/skyforge/src")
+                    && config.opts.unstable_opts.remap_cwd_prefix.is_none()
+                {
+                    config.opts.unstable_opts.remap_cwd_prefix = Some(to.clone());
+                    config.opts.remap_path_prefix.clear();
+                }
+            }
+        }
         registry::configure(config);
         // Leave custom backends alone.
         if config.opts.unstable_opts.codegen_backend.is_some() {
@@ -509,7 +529,21 @@ fn compile(
             }
         }
     }
+    #[cfg(skyforge_partition)]
+    let mut routed;
+    #[cfg(skyforge_partition)]
+    let remap_cwd = args.get(1).is_some_and(|s| s == "--skyforge-remap-cwd");
+    #[cfg(skyforge_partition)]
+    let args = if remap_cwd {
+        routed = args.to_vec();
+        routed.remove(1);
+        &routed
+    } else {
+        args
+    };
     let mut driver = Driver {
+        #[cfg(skyforge_partition)]
+        remap_cwd,
         inputs: trace.then(Arc::default),
         checkpoint: None,
         reusable,

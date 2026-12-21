@@ -507,6 +507,59 @@ fn adding_an_unreserved_checkout_keeps_existing_flags() {
     assert!(build(1).contains("source=producer"));
 }
 
+// Run with SKYFORGE_TEST_PREPARED set to the prepared cargo-skyforge
+// executable (not the direct launcher) and the matching toolchain.
+#[test]
+fn prepared_driver_reuses_objects_in_a_late_checkout() {
+    let Some(bin) = std::env::var_os("SKYFORGE_TEST_PREPARED") else {
+        return;
+    };
+    let f = Fixture::create(bin.into(), 16, 1).unwrap();
+    let build = |i| {
+        let output = success(
+            f.build(i, true)
+                .env_remove("SKYFORGE_WORKTREES")
+                .output()
+                .unwrap(),
+        );
+        assert!(
+            output.contains("using prepared partition driver"),
+            "{output}"
+        );
+        assert!(output.contains("18 passed"), "{output}");
+        output
+    };
+    let add_include = |i: usize| {
+        let src = f.trees[i].join("src");
+        let mut lib = fs::read_to_string(src.join("lib.rs")).unwrap();
+        lib.push_str(r#"include!(concat!(env!("CARGO_MANIFEST_DIR"),"/src/path.rs"));"#);
+        fs::write(src.join("lib.rs"), lib).unwrap();
+        fs::write(src.join("path.rs"),r#"#[test] fn included() {
+            assert_eq!(std::path::Path::new(file!()),std::path::Path::new("/skyforge/src/src/path.rs"));
+        }"#).unwrap();
+    };
+    add_include(0);
+    assert!(build(0).contains("source=producer"));
+    let links = |stats: &str| {
+        stats
+            .split_whitespace()
+            .find_map(|s| s.strip_prefix("baseline_links=")?.parse::<usize>().ok())
+            .unwrap()
+    };
+    let before = links(&f.stats());
+    f.checkout().unwrap();
+    add_include(1);
+    assert!(build(1).contains("source=baseline"));
+    let stats = f.stats();
+    assert!(links(&stats) > before, "{stats}");
+    println!(
+        "new final-session object links={} {stats}",
+        links(&stats) - before
+    );
+    Fixture::edit(&f.trees[0], 42).unwrap();
+    assert!(build(0).contains("source=private"));
+}
+
 #[test]
 fn cached_mapping_is_used_only_for_verified_checkout_roots() {
     let f = Fixture::new(1, 1);

@@ -5,6 +5,7 @@ This is a local compiler experiment, excluded from the distributed bundle.
 """
 import argparse
 import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
@@ -461,7 +462,8 @@ def build(stage, *, partition=False, bitcode=False, candidates=False, owners=Fal
     if portable:
         dest = ROOT / "target/partition/release" if partition else DEST
         dest.mkdir(parents=True, exist_ok=True)
-        marker = dest / "skyforge-partition-v1"
+        marker = dest / "skyforge-partition-v2"
+        (dest / "skyforge-partition-v1").unlink(missing_ok=True)
         marker.unlink(missing_ok=True)
         if not LINUX and runtime.is_dir():
             tools.extend(p for p in runtime.rglob("*") if p.is_file())
@@ -484,6 +486,15 @@ def build(stage, *, partition=False, bitcode=False, candidates=False, owners=Fal
             tmp = stage / marker.name
             tmp.write_bytes(f"{meta.st_size} {meta.st_mtime_ns}\n{rustc}".encode())
             tmp.replace(marker)
+            paths = [marker, dest / exe.name]
+            paths.extend(dest / p.relative_to(BIN) for p in tools
+                         if p.parent == runtime or p.name == "skyforge-cargo" + SUFFIX)
+            manifest = {"version": tomllib.loads((ROOT / "Cargo.toml").read_text())["package"]["version"],
+                        "host": HOST, "revision": REV,
+                        "files": {p.relative_to(dest).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+                                  for p in paths}}
+            tmp.write_text(json.dumps(manifest, sort_keys=True), encoding="utf-8")
+            tmp.replace(dest / "skyforge-component.json")
         print(dest / exe.name)
         return
     launcher = stage / "skyforge.exe"

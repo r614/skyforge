@@ -10,6 +10,48 @@ use std::{
 };
 
 const BUNDLE: Option<&str> = option_env!("SKYFORGE_BUNDLE_HOST");
+const MARKER: &str = "skyforge-partition-v2";
+
+fn installed(exe: &Path) -> PathBuf {
+    exe.with_file_name(concat!(".skyforge-compiler-", env!("CARGO_PKG_VERSION")))
+}
+
+fn component(exe: &Path) -> PathBuf {
+    let local = exe.with_file_name(MARKER);
+    if local.is_file() || exe.with_file_name(binary("skyforge-rustc")).is_file() {
+        exe.parent().unwrap().to_owned()
+    } else {
+        installed(exe)
+    }
+}
+
+pub fn component_status() -> io::Result<()> {
+    let dir = component(&env::current_exe()?);
+    if dir.join(MARKER).is_file() && dir.join(binary("skyforge-rustc")).is_file() {
+        println!(
+            "Prepared driver present at {}. Selection depends on Cargo's compiler and flags.",
+            dir.display()
+        );
+    } else {
+        println!("Standard wrapper. No prepared partition driver detected.");
+    }
+    Ok(())
+}
+
+pub fn install(source: &Path) -> io::Result<()> {
+    let dir = installed(&env::current_exe()?);
+    let status = Command::new(if cfg!(windows) { "python" } else { "python3" })
+        .args(["-I", "-c", include_str!("install.py")])
+        .arg(source.canonicalize()?)
+        .arg(&dir)
+        .arg(env!("CARGO_PKG_VERSION"))
+        .status()?;
+    if !status.success() {
+        return Err(io::Error::other("component installation failed"));
+    }
+    println!("Installed compiler component at {}", dir.display());
+    Ok(())
+}
 
 pub fn bundled() -> bool {
     BUNDLE.is_some()
@@ -107,8 +149,9 @@ pub fn session(args: &[OsString]) -> io::Result<Command> {
         ));
     }
     let exe = env::current_exe()?;
-    let fork = exe.with_file_name(binary("skyforge-cargo"));
-    let driver = exe.with_file_name(binary("skyforge-rustc"));
+    let root = component(&exe);
+    let fork = root.join(binary("skyforge-cargo"));
+    let driver = root.join(binary("skyforge-rustc"));
     if !fork.is_file() || !driver.is_file() {
         return Err(io::Error::other(
             "use the prepared launcher from python tools/rustc.py --stable session-setup",
@@ -247,8 +290,14 @@ fn prepend(
 // Cargo already resolved the compiler, target and flags for this unit.
 // Match only a local installation prepared against that exact rustc.
 #[cfg(any(windows, target_os = "linux"))]
-pub fn partition_driver(compiler: &OsStr, args: &[OsString]) -> Option<Command> {
-    if !args.iter().any(|a| a == "--test") {
+pub fn partition_driver(compiler: &OsStr, args: &[OsString], sharing: bool) -> Option<Command> {
+    if !args.iter().any(|a| a == "--test")
+        && !(sharing
+            && matches!(
+                crate::value(args, "--crate-type").and_then(OsStr::to_str),
+                Some("lib" | "rlib" | "bin")
+            ))
+    {
         return None;
     }
     let name = binary("rustc");
@@ -283,8 +332,15 @@ pub fn partition_driver(compiler: &OsStr, args: &[OsString]) -> Option<Command> 
         return None;
     }
     let exe = env::current_exe().ok()?;
-    let marker = exe.with_file_name("skyforge-partition-v1");
-    let record = fs::read_to_string(marker).ok()?;
+    let (root, record) = match fs::read_to_string(exe.with_file_name(MARKER)) {
+        Ok(record) => (exe.parent()?.to_owned(), record),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let dir = installed(&exe);
+            let record = fs::read_to_string(dir.join(MARKER)).ok()?;
+            (dir, record)
+        }
+        Err(_) => return None,
+    };
     let meta = compiler.metadata().ok()?;
     let expected = format!(
         "{} {}\n{}",
@@ -296,7 +352,7 @@ pub fn partition_driver(compiler: &OsStr, args: &[OsString]) -> Option<Command> 
             .as_nanos(),
         compiler.to_str()?
     );
-    let driver = exe.with_file_name(binary("skyforge-rustc"));
+    let driver = root.join(binary("skyforge-rustc"));
     if record != expected || !driver.is_file() {
         return None;
     }

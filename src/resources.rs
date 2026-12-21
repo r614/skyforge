@@ -91,6 +91,22 @@ pub fn system() -> Option<(u64, u64, u64, u64)> {
     ))
 }
 
+pub fn sample(fields: &str, elapsed: std::time::Duration) -> Option<[u8; 16]> {
+    let read = |prefix| {
+        fields
+            .split_whitespace()
+            .find_map(|s| s.strip_prefix(prefix)?.parse::<u64>().ok())
+    };
+    let memory = read("peak_ws_bytes=")?;
+    let cores = read("cpu_us=")?
+        .saturating_mul(100)
+        .checked_div(u64::try_from(elapsed.as_micros()).ok()?)?;
+    let mut sample = [0; 16];
+    sample[..8].copy_from_slice(&memory.to_be_bytes());
+    sample[8..].copy_from_slice(&cores.to_be_bytes());
+    Some(sample)
+}
+
 pub fn run(cmd: &mut Command) -> io::Result<(ExitStatus, String)> {
     let mut child = cmd.spawn()?;
     let status = child.wait()?;

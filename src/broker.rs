@@ -14,6 +14,7 @@ use std::{
 };
 
 const MAX_CLIENTS: usize = 1024;
+static DROPPED: AtomicUsize = AtomicUsize::new(0);
 fn setting(name: &str, default: usize, max: usize) -> io::Result<usize> {
     let Some(value) = env::var_os(name) else {
         return Ok(default);
@@ -113,11 +114,44 @@ pub fn status() -> io::Result<()> {
 
 // Holding this stream is the lease. EOF releases the slot even after a crash.
 pub fn acquire(owner: u64, key: u64, heavy: bool, seed: bool) -> io::Result<TcpStream> {
+    acquire_cost(owner, key, heavy, seed, 0)
+}
+
+pub fn cost_key(args: &[std::ffi::OsString]) -> u64 {
+    if !cfg!(windows)
+        || env::var_os("SKYFORGE_COSTS").as_deref() != Some("1".as_ref())
+        || env::var_os("SKYFORGE_ADAPTIVE").as_deref() != Some("1".as_ref())
+    {
+        return 0;
+    }
+    crate::fingerprint((
+        crate::value(args, "--crate-name"),
+        env::var_os("CARGO_PKG_VERSION"),
+        crate::value(args, "--crate-type"),
+        crate::value(args, "--target"),
+        args.iter().any(|a| a == "--test"),
+    ))
+}
+
+#[cfg(windows)]
+pub fn report(mut lease: &TcpStream, sample: [u8; 16]) {
+    let _ = lease.write_all(&sample);
+}
+
+pub fn acquire_cost(
+    owner: u64,
+    key: u64,
+    heavy: bool,
+    seed: bool,
+    cost: u64,
+) -> io::Result<TcpStream> {
+    let mut profile = cost != 0 && key == 0 && !seed;
     setting("SKYFORGE_LINK_JOBS", 2, 256)?;
     limit()?;
     setting("SKYFORGE_IDLE_SECS", 10, 3600)?;
     let start = Instant::now();
     let mut launched = false;
+    let mut delay = Duration::from_millis(12);
     loop {
         // Windows can spend the full connect timeout on a closed loopback
         // port, including during launch. Retry short probes within the same
@@ -126,23 +160,31 @@ pub fn acquire(owner: u64, key: u64, heavy: bool, seed: bool) -> io::Result<TcpS
             Ok(mut s) => match request(
                 &mut s,
                 match (heavy, seed) {
+                    (true, _) if profile => b'l',
+                    (false, _) if profile => b'j',
                     (true, true) => b'B',
                     (false, true) => b'C',
                     (true, false) => b'L',
                     _ => b'J',
                 },
                 owner,
-                key,
-            ) {
-                Ok(()) => {
-                    wait_for_grant(&mut s)?;
-                    return Ok(s);
-                }
+                if profile { cost } else { key },
+            )
+            .and_then(|()| wait_for_grant(&mut s))
+            {
+                Ok(()) => return Ok(s),
                 Err(e)
                     if matches!(
                         e.kind(),
-                        io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
-                    ) && start.elapsed() < HANDSHAKE => {}
+                        io::ErrorKind::UnexpectedEof
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::BrokenPipe
+                            | io::ErrorKind::ConnectionAborted
+                    ) && start.elapsed() < HANDSHAKE =>
+                {
+                    // Older brokers close an unrecognized operation.
+                    profile = false;
+                }
                 Err(e) => return Err(e),
             },
             Err(e)
@@ -158,12 +200,14 @@ pub fn acquire(owner: u64, key: u64, heavy: bool, seed: bool) -> io::Result<TcpS
             }
             Err(e) => return Err(e),
         }
-        thread::sleep(Duration::from_millis(12));
+        thread::sleep(delay);
+        delay = (delay * 2).min(Duration::from_millis(120));
     }
 }
 
 #[derive(Clone, Copy)]
 struct Job {
+    profile: u64,
     id: u64,
     owner: u64,
     key: u64,
@@ -177,7 +221,7 @@ struct Pending {
 }
 enum Event {
     New(Pending),
-    Done(u64),
+    Done(u64, Option<[u8; 16]>),
     Status(TcpStream),
 }
 
@@ -195,16 +239,19 @@ fn receive(mut s: TcpStream, id: u64, tx: Sender<Event>) -> io::Result<()> {
         let _ = tx.send(Event::Status(s));
         return Ok(());
     }
-    if !matches!(buf[4], b'J' | b'L' | b'B' | b'C' | b'P') {
+    let profile = matches!(buf[4], b'j' | b'l');
+    if !profile && !matches!(buf[4], b'J' | b'L' | b'B' | b'C' | b'P') {
         return Ok(());
     }
+    let key = u64::from_be_bytes(buf[13..].try_into().unwrap());
     let job = Job {
         id,
-        heavy: matches!(buf[4], b'L' | b'B' | b'P'),
+        heavy: matches!(buf[4], b'L' | b'l' | b'B' | b'P'),
         phase: buf[4] == b'P',
         seed: matches!(buf[4], b'C' | b'B'),
         owner: u64::from_be_bytes(buf[5..13].try_into().unwrap()),
-        key: u64::from_be_bytes(buf[13..].try_into().unwrap()),
+        key: if profile { 0 } else { key },
+        profile: if profile { key } else { 0 },
     };
     s.write_all(&[WAIT])?;
     s.set_read_timeout(None)?;
@@ -215,8 +262,14 @@ fn receive(mut s: TcpStream, id: u64, tx: Sender<Event>) -> io::Result<()> {
         }))
         .is_ok()
     {
-        let _ = s.read(&mut [0]);
-        let _ = tx.send(Event::Done(id));
+        let sample = if profile {
+            let mut sample = [0; 16];
+            s.read_exact(&mut sample).ok().map(|_| sample)
+        } else {
+            let _ = s.read(&mut [0]);
+            None
+        };
+        let _ = tx.send(Event::Done(id, sample));
     }
     Ok(())
 }
@@ -238,6 +291,9 @@ fn choose(
 ) -> Option<usize> {
     let slots_full = active(running) >= jobs;
     let full = running.iter().filter(|a| a.heavy).count() >= links;
+    if slots_full && full {
+        return None;
+    }
     queued
         .enumerate()
         .filter(|(_, j)| !slots_full || j.phase)
@@ -274,6 +330,7 @@ pub fn serve() -> io::Result<()> {
             // Bound threads even if clients abandon the initial handshake.
             static CLIENTS: AtomicUsize = AtomicUsize::new(0);
             if CLIENTS.load(Ordering::Relaxed) >= MAX_CLIENTS {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
             CLIENTS.fetch_add(1, Ordering::Relaxed);
@@ -286,6 +343,7 @@ pub fn serve() -> io::Result<()> {
                 })
                 .is_err()
             {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
                 CLIENTS.fetch_sub(1, Ordering::Relaxed);
             }
         }
@@ -296,6 +354,9 @@ pub fn serve() -> io::Result<()> {
         env::var_os("SKYFORGE_ADAPTIVE").as_deref() == Some("1".as_ref()),
     );
     let mut running: Vec<Job> = vec![];
+    if cfg!(windows) && env::var_os("SKYFORGE_COSTS").as_deref() == Some("1".as_ref()) {
+        budget.enable_costs();
+    }
     let mut queued: Vec<Pending> = vec![];
     let mut last = Instant::now();
     let (mut grants, mut waits, mut peak) = (0u64, 0u64, 0);
@@ -317,8 +378,8 @@ pub fn serve() -> io::Result<()> {
             Err(RecvTimeoutError::Timeout) => {}
             Ok(Event::Status(mut s)) => {
                 let _ = write!(
-                    s, "skyforge pid={} jobs={jobs} link_jobs={links} active={} queued={} peak={peak} grants={grants} waits={waits} idle_secs={}{}",
-                    process::id(), active(&running), queued.len(), idle.as_secs(), budget.status()
+                    s, "skyforge pid={} jobs={jobs} link_jobs={links} active={} queued={} peak={peak} grants={grants} waits={waits} idle_secs={} dropped_clients={}{}",
+                    process::id(), active(&running), queued.len(), idle.as_secs(), DROPPED.load(Ordering::Relaxed), budget.status()
                 );
                 if running.is_empty() && last.elapsed() >= idle {
                     return Ok(());
@@ -329,6 +390,7 @@ pub fn serve() -> io::Result<()> {
             }
             Ok(Event::New(p)) => {
                 if queued.len() + running.len() >= MAX_CLIENTS {
+                    DROPPED.fetch_add(1, Ordering::Relaxed);
                     let _ = p.socket.shutdown(std::net::Shutdown::Both);
                     continue;
                 }
@@ -340,7 +402,12 @@ pub fn serve() -> io::Result<()> {
                 }
                 queued.push(p);
             }
-            Ok(Event::Done(id)) => {
+            Ok(Event::Done(id, sample)) => {
+                if let Some(raw) = sample {
+                    if let Some(job) = running.iter().find(|j| j.id == id) {
+                        budget.record(job.profile, raw);
+                    }
+                }
                 // Only one cold producer is needed. Once it exits, all queued
                 // followers can read rustc's latest committed session together.
                 // A failed producer just leaves followers to compile cold.
@@ -361,7 +428,7 @@ pub fn serve() -> io::Result<()> {
         }
         while let Some(i) = choose(
             &running,
-            budget.jobs,
+            budget.slots(running.iter().map(|j| j.profile)),
             budget.links,
             queued.iter().map(|p| p.job),
         ) {
@@ -380,6 +447,7 @@ mod tests {
     use super::*;
     fn job(owner: u64, key: u64) -> Job {
         Job {
+            profile: 0,
             id: 0,
             owner,
             key,
@@ -455,5 +523,28 @@ mod tests {
             Some(1)
         );
         assert_eq!(choose(&[job(1, 42)], 4, 2, [job(2, 42)].into_iter()), None);
+    }
+
+    #[test]
+    fn large_queue_preserves_key_exclusion_and_owner_fifo() {
+        let running: Vec<_> = (1..=32).map(|i| job(i, i)).collect();
+        let mut pending = vec![job(1, 0); 256];
+        pending[1] = job(100, 32);
+        pending[55] = job(101, 0);
+        pending[56] = job(102, 0);
+        assert_eq!(choose(&running, 33, 2, pending.iter().copied()), Some(55));
+        pending[99].phase = true;
+        pending[99].heavy = true;
+        assert_eq!(choose(&running, 33, 2, pending.iter().copied()), Some(99));
+    }
+
+    #[test]
+    fn no_scan_when_both_budgets_exhausted() {
+        let heavy = Job {
+            heavy: true,
+            ..job(1, 0)
+        };
+        let queued = std::iter::from_fn(|| panic!("unnecessary queue scan"));
+        assert_eq!(choose(&[heavy], 1, 1, queued), None);
     }
 }

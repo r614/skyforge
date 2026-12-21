@@ -4,6 +4,8 @@
 use crate::{fingerprint, value, variable};
 #[cfg(windows)]
 mod borrow;
+#[cfg(any(windows, target_os = "linux"))]
+mod rolling;
 use std::{
     env,
     ffi::{OsStr, OsString},
@@ -290,6 +292,10 @@ pub fn enabled() -> bool {
 
 pub struct Plan {
     pub args: Vec<OsString>,
+    #[cfg(any(windows, target_os = "linux"))]
+    cwd_map: Option<usize>,
+    #[cfg(any(windows, target_os = "linux"))]
+    managed: Option<rolling::cache::Lease>,
     dir: PathBuf,
     baseline: PathBuf,
     idx: usize,
@@ -366,6 +372,43 @@ pub fn dependency_args(args: &[OsString]) -> Option<Vec<OsString>> {
 }
 
 impl Plan {
+    #[cfg(any(windows, target_os = "linux"))]
+    pub fn use_partition_driver(&mut self) {
+        let Some(start) = self.cwd_map else { return };
+        let Some(unit) = self.dir.parent() else {
+            return;
+        };
+        let Ok(cwd) = env::current_dir() else { return };
+        let mapping = OsString::from(format!(
+            "--remap-path-prefix={}=/skyforge/src",
+            cwd.display()
+        ));
+        if !self.args[start..].contains(&mapping) {
+            return;
+        }
+        if let Some(limit) = rolling::cache::limit() {
+            let private = self.dir.with_extension("managed-v1");
+            let Ok(lease) = rolling::cache::Lease::claim(&private, limit) else {
+                // A collector or an orphaned compiler may own this history.
+                return;
+            };
+            self.managed = Some(lease);
+        }
+        self.baseline = unit.join("base-cwd-v1");
+        self.dir.set_extension(if self.managed.is_some() {
+            "managed-v1"
+        } else {
+            "cwd-v1"
+        });
+        self.cold_key = if self.dir.is_dir() || self.baseline.is_dir() {
+            0
+        } else {
+            fingerprint(&self.baseline)
+        };
+        self.args.truncate(start);
+        self.args.push(mapping);
+    }
+
     pub fn prepare(compiler: &OsStr, args: &[OsString]) -> io::Result<Option<Self>> {
         // Only redirect existing Cargo-supplied incremental flags on local
         // packages. Do not force -Cincremental on registry crates or probes.
@@ -465,6 +508,13 @@ impl Plan {
                 }
             }
         }
+        #[cfg(any(windows, target_os = "linux"))]
+        let cwd_map = (cwd == repo.root
+            && variable(MAP_DEPS).is_none()
+            && !changed
+                .iter()
+                .any(|arg| arg.to_string_lossy().starts_with("--remap-path-prefix")))
+        .then_some(changed.len());
         if !apply_mappings(&mut changed, &repo.roots) {
             return Ok(None);
         }
@@ -476,6 +526,10 @@ impl Plan {
         };
         Ok(Some(Self {
             args: changed,
+            #[cfg(any(windows, target_os = "linux"))]
+            cwd_map,
+            #[cfg(any(windows, target_os = "linux"))]
+            managed: None,
             dir,
             baseline,
             cold_key,
@@ -600,6 +654,28 @@ impl Plan {
     // published. The compiler always writes to a private directory.
     pub fn admit(&mut self, compiler: &OsStr) -> Option<OsString> {
         let start = variable("SKYFORGE_TRACE").map(|_| std::time::Instant::now());
+        #[cfg(any(windows, target_os = "linux"))]
+        if self.baseline.ends_with("base-cwd-v1") {
+            let source = rolling::seed(&self.baseline, &self.dir);
+            self.args[self.idx] = {
+                let mut path = OsString::from("incremental=");
+                path.push(&self.dir);
+                path
+            };
+            if start.is_some() {
+                let state = if has_seed(&self.dir) {
+                    "candidate"
+                } else {
+                    "cold"
+                };
+                eprintln!(
+                    "skyforge: {state} {} source={source}{}",
+                    self.dir.display(),
+                    crate::trace_tag()
+                );
+            }
+            return Some("--skyforge-remap-cwd".into());
+        }
         // Unlike temporary metadata links, green pre-LTO bitcode can
         // survive publication. Qualify *every* access, including warm
         // ones, before selecting this compiler-specific private tree.
@@ -671,6 +747,16 @@ impl Plan {
     }
 
     pub fn finish(&self, success: bool) {
+        #[cfg(any(windows, target_os = "linux"))]
+        if self.baseline.ends_with("base-cwd-v1") {
+            if success {
+                rolling::refresh(&self.baseline, &self.dir);
+            }
+            if let Some(lease) = &self.managed {
+                lease.finish();
+            }
+            return;
+        }
         #[cfg(windows)]
         if let Some(borrow) = &self.borrowed {
             if success {
@@ -827,6 +913,10 @@ mod tests {
                 }
                 Plan {
                     args: vec![],
+                    #[cfg(any(windows, target_os = "linux"))]
+                    cwd_map: None,
+                    #[cfg(any(windows, target_os = "linux"))]
+                    managed: None,
                     dir,
                     baseline: baseline.clone(),
                     idx: 0,

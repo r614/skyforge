@@ -84,6 +84,26 @@ class LinuxAccounting(unittest.TestCase):
 
 
 class Scaling(unittest.TestCase):
+    def test_release_commands_keep_same_workload(self):
+        self.assertEqual(len(set(scaling.ALL_TARGETS.values())), len(scaling.ALL_TARGETS))
+        for project in scaling.oss.PROJECTS.values():
+            args = scaling.command(project)[1:]
+            self.assertIn("--no-run", args)
+            for mode, prefix in (("cargo", ["cargo"]), ("sccache", ["cargo"]),
+                                 ("cli", ["installed"]), ("share", ["installed", "share"]),
+                                 ("prepared", [scaling.PREPARED])):
+                self.assertEqual(scaling.invocation(project, mode, "installed"), prefix + args)
+
+    def test_share_uses_whole_copy_cohort(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            trees = [str(root / f"a{i}") for i in range(4)]
+            (root / "manifest.json").write_text(json.dumps(dict(copies=True, trees=trees)))
+            env = {}
+            scaling.configure("share", root, None, env)
+            self.assertEqual(env["SKYFORGE_COPIES"].split(os.pathsep), trees)
+            self.assertEqual(env["CARGO_TARGET_DIR"], "target/skyforge")
+
     def test_stock_measurements(self):
         import bench_seeds as seeds
         self.assertEqual(list(seeds.design(7, 2, "borrowed")),

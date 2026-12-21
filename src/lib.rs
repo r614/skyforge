@@ -3,6 +3,7 @@ mod args;
 mod benchmark;
 mod broker;
 mod config;
+mod explain;
 mod pressure;
 mod protocol;
 #[cfg(windows)]
@@ -21,6 +22,8 @@ use std::{
 
 const HELP: &str = "cargo skyforge <cargo-command> [arguments...]
 cargo skyforge status
+cargo skyforge explain [share] <cargo-command> [arguments...]
+cargo skyforge compiler install <prepared-directory>
 cargo skyforge share [--remap-dependencies] <cargo-command> [arguments...]
 cargo skyforge session test --frozen [arguments...] (prepared stable installation)
 cargo skyforge stats
@@ -60,15 +63,19 @@ fn is_self(name: &OsStr) -> bool {
             .is_ok_and(|p| env::current_exe().ok().as_ref() == Some(&p))
 }
 
-fn schedule(cargo: &mut Command) -> io::Result<()> {
+fn schedule(cargo: &mut Command) -> io::Result<bool> {
+    let Ok(configured) = config::sccache() else {
+        eprintln!("skyforge: cannot safely compose Cargo configuration, running Cargo without scheduling or sharing");
+        return Ok(false);
+    };
     if let Some(wrapper) = variable("RUSTC_WRAPPER")
-        .or_else(config::sccache)
+        .or(configured)
         .filter(|w| !is_self(w))
     {
         cargo.env("SKYFORGE_INNER_WRAPPER", wrapper);
     }
     cargo.env("RUSTC_WRAPPER", runtime::wrapper()?);
-    Ok(())
+    Ok(true)
 }
 
 fn subcommand(args: &[OsString]) -> io::Result<ExitCode> {
@@ -83,7 +90,7 @@ fn subcommand(args: &[OsString]) -> io::Result<ExitCode> {
             return Ok(ExitCode::SUCCESS);
         }
         Some("-V" | "--version") => {
-            println!("cargo-skyforge {}", env!("CARGO_PKG_VERSION"));
+            println!("skyforge {}", env!("CARGO_PKG_VERSION"));
             return Ok(ExitCode::SUCCESS);
         }
         Some("enable") if args.len() == 1 => {
@@ -103,6 +110,15 @@ fn subcommand(args: &[OsString]) -> io::Result<ExitCode> {
             benchmark::run(&args[1..])?;
             return Ok(ExitCode::SUCCESS);
         }
+        Some("compiler") => {
+            if args.len() != 3 || args[1] != "install" {
+                return Err(io::Error::other(
+                    "use skyforge compiler install <trusted prepared directory>",
+                ));
+            }
+            runtime::install(Path::new(&args[2]))?;
+            return Ok(ExitCode::SUCCESS);
+        }
         Some("stats") => {
             share::Repo::inspect()?.stats()?;
             return Ok(ExitCode::SUCCESS);
@@ -113,11 +129,28 @@ fn subcommand(args: &[OsString]) -> io::Result<ExitCode> {
         }
         _ => {}
     }
+    let report = args[0] == "explain";
+    let args = if report { &args[1..] } else { args };
+    if args.is_empty() {
+        println!(
+            "skyforge {} (configured ceiling {} jobs)",
+            env!("CARGO_PKG_VERSION"),
+            broker::limit()?
+        );
+        runtime::component_status()?;
+        broker::status()?;
+        println!("Use skyforge explain [share] test --no-run to measure a build.");
+        return Ok(ExitCode::SUCCESS);
+    }
     let explicit = args[0] == "share";
     let args = if explicit { &args[1..] } else { args };
     let map_deps = explicit && args.first().is_some_and(|a| a == "--remap-dependencies");
     let args = if map_deps { &args[1..] } else { args };
     let mut cargo = runtime::cargo(args)?;
+    if !schedule(&mut cargo)? {
+        return Ok(exit(cargo.args(args).status()?));
+    }
+    broker::limit()?;
     if explicit || share::enabled() {
         if !matches!(
             args.first().and_then(|v| v.to_str()),
@@ -129,13 +162,11 @@ fn subcommand(args: &[OsString]) -> io::Result<ExitCode> {
         }
         share::Repo::discover()?.configure(&mut cargo, args, map_deps)?;
     }
-    schedule(&mut cargo)?;
     cargo
         .env("SKYFORGE_BUILD", process::id().to_string())
         .args(args);
-    // Also bound per-build jobserver parallelism unless explicitly configured.
-    if variable("CARGO_BUILD_JOBS").is_none() {
-        cargo.env("CARGO_BUILD_JOBS", broker::limit()?.to_string());
+    if report {
+        return Ok(exit(explain::Report::start(&mut cargo)?.run(&mut cargo)?));
     }
     Ok(exit(cargo.status()?))
 }
@@ -267,11 +298,21 @@ fn wrapper(compiler: &OsStr, original: &[OsString]) -> io::Result<ExitCode> {
         Command::new(compiler)
     };
     #[cfg(any(windows, target_os = "linux"))]
-    if compiling && inner.is_none() && expanded.is_none() {
-        if let Some(driver) = runtime::partition_driver(compiler, args) {
+    let routed = if compiling && (inner.is_none() || bypass) && expanded.is_none() {
+        if let Some(driver) = runtime::partition_driver(compiler, args, plan.is_some()) {
             cmd = driver;
+            if let Some(plan) = &mut plan {
+                plan.use_partition_driver();
+            }
+            true
+        } else {
+            false
         }
-    }
+    } else {
+        false
+    };
+    #[cfg(not(any(windows, target_os = "linux")))]
+    let routed = false;
     if cfg!(windows)
         && sccache
         && !bypass
@@ -294,7 +335,15 @@ fn wrapper(compiler: &OsStr, original: &[OsString]) -> io::Result<ExitCode> {
         }
     }
     let trace = compiling && variable("SKYFORGE_TRACE").is_some();
-    let mut start = trace.then(std::time::Instant::now);
+    let report = compiling.then(explain::destination).flatten();
+    let measure = trace || report.is_some();
+    let mut start = measure.then(std::time::Instant::now);
+    let mut setup_wait = std::time::Duration::ZERO;
+    let cost = if compiling && (inner.is_none() || bypass) {
+        broker::cost_key(args)
+    } else {
+        0
+    };
     let mut prepared = None;
 
     // Cargo probes rustc for target information before any real compilation.
@@ -311,15 +360,16 @@ fn wrapper(compiler: &OsStr, original: &[OsString]) -> io::Result<ExitCode> {
         let heavy = links_executable(args);
         let phased = heavy
             && (inner.is_none() || bypass)
-            && runtime::phased(compiler)
-            && variable("SKYFORGE_PHASE_LINK").as_deref() == Some(OsStr::new("1"));
+            && (routed || runtime::phased(compiler))
+            && variable("SKYFORGE_PHASE_LINK").map_or(routed, |v| v == "1");
         prepared = plan.as_mut().and_then(|p| {
             let setup = p.setup_key()?;
-            let begin = trace.then(std::time::Instant::now);
+            let begin = measure.then(std::time::Instant::now);
             // Release before requesting compiler capacity, even on a
             // single-slot broker. Scheduling failure uses normal admission.
             let _guard = broker::acquire(owner, setup, false, false).ok()?;
-            if let Some(begin) = begin {
+            setup_wait = begin.map_or(std::time::Duration::ZERO, |b| b.elapsed());
+            if let Some(begin) = begin.filter(|_| trace) {
                 eprintln!(
                     "skyforge: measurements seed_queue_us={}",
                     begin.elapsed().as_micros()
@@ -328,10 +378,10 @@ fn wrapper(compiler: &OsStr, original: &[OsString]) -> io::Result<ExitCode> {
             // admit can prepare a directory without returning a driver
             // argument. Remember either result to avoid a second attempt.
             let seed = p.admit(cmd.get_program());
-            start = trace.then(std::time::Instant::now);
+            start = measure.then(std::time::Instant::now);
             Some(seed)
         });
-        match broker::acquire(owner, key, heavy && !phased, seed) {
+        match broker::acquire_cost(owner, key, heavy && !phased, seed, cost) {
             Ok(lease) => {
                 if phased {
                     // A private argument cannot leak to a nested compiler or env!().
@@ -343,6 +393,9 @@ fn wrapper(compiler: &OsStr, original: &[OsString]) -> io::Result<ExitCode> {
                 Some(lease)
             }
             Err(e) if e.kind() == io::ErrorKind::InvalidInput => return Err(e),
+            Err(e) if variable("SKYFORGE_STRICT").as_deref() == Some(OsStr::new("1")) => {
+                return Err(e)
+            }
             Err(e) => {
                 eprintln!("skyforge: {e}, continuing without scheduling");
                 None
@@ -371,19 +424,38 @@ fn wrapper(compiler: &OsStr, original: &[OsString]) -> io::Result<ExitCode> {
         cmd.args(original);
         None
     };
-    let result = if let Some(admission) = admission {
+    #[cfg(windows)]
+    let mut sample = None;
+    let result = if admission.is_some() || cost != 0 {
         let child = std::time::Instant::now();
         #[cfg(windows)]
         let measured = resources::run(&mut cmd);
         #[cfg(not(windows))]
         let measured = cmd.status().map(|status| (status, ""));
         measured.map(|(status, fields)| {
-            eprintln!(
-                "skyforge: metrics admission_us={} child_us={} {fields}{}",
-                admission.as_micros(),
-                child.elapsed().as_micros(),
-                trace_tag()
-            );
+            #[cfg(windows)]
+            if cost != 0 && status.success() {
+                sample = resources::sample(&fields, child.elapsed());
+            }
+            if let Some(dir) = report {
+                explain::record(
+                    dir,
+                    admission.unwrap_or_default() + setup_wait,
+                    child.elapsed(),
+                    &fields,
+                    plan.is_some(),
+                    routed,
+                    _lease.is_none(),
+                );
+            }
+            if let Some(admission) = admission.filter(|_| trace) {
+                eprintln!(
+                    "skyforge: metrics admission_us={} child_us={} {fields}{}",
+                    admission.as_micros(),
+                    child.elapsed().as_micros(),
+                    trace_tag()
+                );
+            }
             status
         })
     } else {
@@ -393,6 +465,10 @@ fn wrapper(compiler: &OsStr, original: &[OsString]) -> io::Result<ExitCode> {
     // failure to spawn the compiler.
     if let Some(plan) = &plan {
         plan.finish(result.as_ref().is_ok_and(ExitStatus::success));
+    }
+    #[cfg(windows)]
+    if let (Some(lease), Some(sample)) = (_lease.as_ref(), sample) {
+        broker::report(lease, sample);
     }
     result.map(exit)
 }

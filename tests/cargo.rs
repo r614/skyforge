@@ -52,6 +52,53 @@ impl Drop for Sandbox {
 }
 
 #[test]
+fn project_job_limit_and_custom_wrapper_match_cargo() {
+    let port = port();
+    let sandbox =
+        Sandbox(env::temp_dir().join(format!("skyforge-config-{}-{port}", std::process::id())));
+    let dir = &sandbox.0;
+    fs::create_dir_all(dir.join(".cargo")).unwrap();
+    fs::write(dir.join("Cargo.toml"), "[package]\nname='fixture'\nversion='1.0.0'\nedition='2021'\n[lib]\npath='lib.rs'\n[workspace]\n").unwrap();
+    fs::write(dir.join("lib.rs"), "pub fn f() {}").unwrap();
+    fs::write(
+        dir.join("build.rs"),
+        r#"fn main(){ assert_eq!(std::env::var("NUM_JOBS").unwrap(), "1"); }"#,
+    )
+    .unwrap();
+    let config = dir.join(".cargo/config.toml");
+    fs::write(&config, "[build]\njobs=1\n").unwrap();
+    let run = |args: &[&str]| {
+        sky(&port)
+            .current_dir(dir)
+            .env_remove("CARGO_BUILD_JOBS")
+            .env_remove("CARGO_BUILD_RUSTC_WRAPPER")
+            .arg("skyforge")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for expected in [
+        "completed compiler wrappers=",
+        "completed compiler wrappers=0,",
+    ] {
+        let out = run(&["explain", "check", "--offline"]);
+        let log = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success() && log.contains(expected) && log.contains("object reuse unknown"),
+            "{log}"
+        );
+    }
+    fs::write(
+        &config,
+        "[build]\nrustc-wrapper='skyforge-missing-configured-wrapper'\n",
+    )
+    .unwrap();
+    let out = run(&["check", "--offline"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("skyforge-missing-configured-wrapper"));
+}
+
+#[test]
 fn concurrent_cargo_builds_have_independent_outputs_and_shutdown() {
     let port = port();
     assert!(status(&port).contains("stopped"));

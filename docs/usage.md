@@ -31,6 +31,15 @@ Use the same command in each checkout. Scheduling works in any Cargo project. Th
 
 If dependencies include generated Rust files under checkout-specific paths, you can also opt into `cargo skyforge share --remap-dependencies test --release --no-run`. This applies the same prefix list to otherwise unmapped compiler invocations, including build scripts and procedural macros. It can change the paths those programs observe. The first run uses a separate target directory and rebuilds dependencies. Existing Cargo flags and custom path maps are preserved.
 
+## Inspect a build
+
+Run `skyforge explain` for the local component and scheduler status.
+`skyforge explain share test --no-run` measures one build. It reports wall
+time, completed compiler wrappers, scheduling failures, prepared driver
+selections and shared history requests. Admission and child durations are
+summed across overlapping jobs. Direct child CPU is available on Windows.
+These counters cannot establish how much work rustc reused.
+
 ## Repeat tests in a session
 
 For quick edit and test cycles, the experimental Rust 1.100.1 build can keep Cargo's validated workspace and compilation units around. It also keeps up to two eligible rustc processes ready per session. Cargo still checks freshness and runs each selected test executable in a new process.
@@ -43,6 +52,19 @@ python tools/rustc.py --stable session-setup
 ```
 
 On x86-64 GNU/Linux and Windows MSVC this also prepares the [automatic partitioning driver](linux-codegen.md#try-it).
+With the matching 0.0.2 CLI, run `skyforge compiler install <directory>`
+using the directory containing the printed launcher. Python checks SHA-256
+digests and the local toolchain identity before installing a versioned
+component beside the CLI. Use only your own trusted build. The manifest
+cannot authenticate an external publisher. No downloads occur during builds.
+
+For eligible native incremental tests, libraries and binaries built with
+`share` from the checkout root, this driver uses rustc's working-directory
+mapping to seed a later checkout without reserving paths. The producer
+keeps its own history. A successful build may refresh one baseline per
+unit after 24 hours. Explicit remaps and dependency remapping use the
+original path lists. Prepared executable builds schedule the actual link
+phase separately unless `SKYFORGE_PHASE_LINK=0`.
 Skyforge checks the compiler and arguments Cargo actually supplies. It leaves
 explicit backend choices alone. Set `SKYFORGE_TRACE=1` to see when the driver
 is selected or `SKYFORGE_CGU_GROUPS=off` to disable automatic grouping.
@@ -136,7 +158,11 @@ Shared compiler state stays on disk after the coordinator exits. For frequent ed
 
 The first build sets the limits until shutdown. Check `status` before comparing runs. Lower the job limits if memory is tight. These limits cover whole compiler invocations. LLVM threads, test processes, build-script subprocesses and system RAM remain outside the scheduler's control. If the coordinator cannot be reached, the wrapper warns and compiles locally.
 
-The subcommand defaults Cargo's per-build job count to `SKYFORGE_JOBS`. An explicit `-j` or `CARGO_BUILD_JOBS` overrides that default. With a direct wrapper, Cargo retains its own job and target settings.
+Cargo controls per-build parallelism, including `build.jobs`. Skyforge applies
+its global budget separately. With unsupported wrapper settings or ambiguous
+configuration the subcommand warns and runs ordinary Cargo without sharing
+or scheduling. Set `SKYFORGE_STRICT=1` to fail on broker admission errors.
+`dropped_clients` counts connections refused by an overloaded broker.
 
 ### Adaptive scheduling
 
@@ -144,6 +170,11 @@ Start the coordinator with `SKYFORGE_ADAPTIVE=1` to try host-wide feedback.
 The coordinator samples CPU and available physical memory every half second
 while jobs run. The job settings remain upper bounds. Existing compilers
 finish normally. Only admission of new work changes.
+
+On Linux the broker also checks its cgroup v2 memory limits on standard
+mounts. On Windows, add `SKYFORGE_COSTS=1` to charge extra slots for
+expensive crates based on the last observed direct compiler CPU and peak
+working set. The broker retains at most 256 entries until shutdown.
 
 * Two consecutive samples at 95% CPU or above reduce capacity by one slot,
   down to half the configured limit.
@@ -189,7 +220,13 @@ If your project already supplies path remaps, Skyforge leaves them alone. A loca
 
 Set `SKYFORGE_TRACE=1` to see candidate selection and timing. Cargo can replay old diagnostics. A candidate does not establish that rustc loaded or reused it.
 
-There is no global disk quota yet. Rustc collects old sessions within each history. Stale histories and interrupted staging directories can accumulate. After stopping all builds using a store, remove only the directory shown by `stats` to reset it. `cargo clean` leaves the shared store intact. Version 2 stores are ignored.
+Set `SKYFORGE_CACHE_MIB` to a positive integer for a soft per-store logical
+size budget on prepared rolling baselines and managed checkout histories.
+Enabling it starts a separate managed lineage. Active claims, including
+claims left by interrupted wrappers, are skipped. Unmanaged histories,
+semantic checkpoints and ordinary Cargo outputs are outside the budget.
+After stopping all builds using a store, remove only the directory shown
+by `stats` to reset it. `cargo clean` leaves the shared store intact.
 
 ## Benchmarks and development
 

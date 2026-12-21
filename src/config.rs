@@ -9,20 +9,21 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub fn sccache() -> Option<OsString> {
+pub fn sccache() -> Result<Option<OsString>, ()> {
     // Cargo treats an empty RUSTC_WRAPPER as an explicit reset.
-    if env::var_os("RUSTC_WRAPPER").is_some()
-        || env::var_os("SKYFORGE_INNER_WRAPPER").is_some()
-        || env::args_os()
-            .take_while(|a| a != "--")
-            .any(|a| a == "--config" || a.to_string_lossy().starts_with("--config="))
+    if env::var_os("RUSTC_WRAPPER").is_some() || env::var_os("SKYFORGE_INNER_WRAPPER").is_some() {
+        return Ok(None);
+    }
+    if env::args_os()
+        .take_while(|a| a != "--")
+        .any(|a| a == "--config" || a.to_string_lossy().starts_with("--config="))
     {
-        return None;
+        return Err(());
     }
     if let Some(wrapper) = env::var_os("CARGO_BUILD_RUSTC_WRAPPER") {
-        return named(wrapper.to_str()?);
+        return classify(wrapper.to_str().ok_or(())?);
     }
-    let cwd = env::current_dir().ok()?;
+    let cwd = env::current_dir().map_err(|_| ())?;
     let home = env::var_os("CARGO_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
@@ -48,24 +49,32 @@ fn named(value: &str) -> Option<OsString> {
 
 // The closest definition wins, including an empty string or a different
 // wrapper. Never fall through to a parent on a read or interpretation error.
-fn discover(dirs: impl IntoIterator<Item = PathBuf>) -> Option<OsString> {
+fn classify(value: &str) -> Result<Option<OsString>, ()> {
+    if value.is_empty() {
+        Ok(None)
+    } else {
+        named(value).map(Some).ok_or(())
+    }
+}
+
+fn discover(dirs: impl IntoIterator<Item = PathBuf>) -> Result<Option<OsString>, ()> {
     for dir in dirs {
         for filename in ["config", "config.toml"] {
             let path = dir.join(filename);
             match fs::metadata(&path) {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Ok(m) if m.is_file() && m.len() <= 1024 * 1024 => {}
-                _ => return None,
+                _ => return Err(()),
             }
-            let text = fs::read_to_string(path).ok()?;
-            if let Some(value) = wrapper(&text).ok()? {
-                return named(&value);
+            let text = fs::read_to_string(path).map_err(|_| ())?;
+            if let Some(value) = wrapper(&text)? {
+                return classify(&value);
             }
             // Cargo prefers the extensionless file if both exist.
             break;
         }
     }
-    None
+    Ok(None)
 }
 
 fn wrapper(text: &str) -> Result<Option<String>, ()> {
@@ -85,7 +94,9 @@ fn wrapper(text: &str) -> Result<Option<String>, ()> {
             continue;
         };
         let key = key.trim();
-        if table.is_empty() && matches!(key, "include" | "build") {
+        if key.contains('\\')
+            || (table.is_empty() && matches!(key.trim_matches(['\'', '"']), "include" | "build"))
+        {
             return Err(());
         }
         let direct = table == "build" && key == "rustc-wrapper";
@@ -164,13 +175,13 @@ mod tests {
         let read = || discover([local.clone(), home.clone()]);
         fs::write(home.join("config.toml"), "[build]\nrustc-wrapper='sccache'")?;
         fs::write(local.join("config.toml"), "[build]\njobs=2")?;
-        assert_eq!(read(), Some("sccache".into()));
+        assert_eq!(read(), Ok(Some("sccache".into())));
         fs::write(local.join("config.toml"), "build.rustc-wrapper='other'")?;
-        assert_eq!(read(), None);
+        assert!(read().is_err());
         fs::write(local.join("config"), "build.rustc-wrapper='sccache'")?;
-        assert_eq!(read(), Some("sccache".into()));
+        assert_eq!(read(), Ok(Some("sccache".into())));
         fs::write(local.join("config"), "build.rustc-wrapper=''")?;
-        assert_eq!(read(), None);
+        assert_eq!(read(), Ok(None));
         fs::remove_dir_all(root)
     }
 }

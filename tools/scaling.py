@@ -25,6 +25,11 @@ from rustc import STABLE
 from session_bench import CARGO, DRIVER, LAUNCHER, Meter, Session
 
 TARGETS = {"cargo": "a", "sccache": "b", "session": "c"}
+ALL_TARGETS = {**TARGETS, "cli": "d", "share": "skyforge", "prepared": "e"}
+ROOT = Path(__file__).resolve().parents[1]
+SUFFIX = ".exe" if os.name == "nt" else ""
+CLI = ROOT / "target/release" / ("skyforge" + SUFFIX)
+PREPARED = ROOT / "target" / ("partition" if SUFFIX else "experiment") / "release" / CLI.name
 FEEDBACK_LAYOUTS = ("feedback", "pool")
 NAMED_LAYOUTS = ("adapt", "focus", "caller", *FEEDBACK_LAYOUTS)
 GROUP_LAYOUTS = ("record", "keep", *NAMED_LAYOUTS)
@@ -123,10 +128,16 @@ def edit(tree, project, original, token):
 
 
 def configure(mode, root, scope, env):
-    env["CARGO_TARGET_DIR"] = "target/" + TARGETS[mode]
+    env["CARGO_TARGET_DIR"] = "target/" + ALL_TARGETS[mode]
     if mode == "session":
         env.update(SKYFORGE_SESSION_TRACE="1", SKYFORGE_SESSION_IDLE="3600",
                    SKYFORGE_PORT=str(compare.port()))
+    if mode in ("cli", "share", "prepared"):
+        env["SKYFORGE_PORT"] = str(compare.port())
+    if mode == "share":
+        info = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+        if info.get("copies"):
+            env["SKYFORGE_COPIES"] = os.pathsep.join(info["trees"])
     if mode == "sccache":
         cache = root / "cache"
         cache.mkdir(exist_ok=True)
@@ -135,6 +146,24 @@ def configure(mode, root, scope, env):
 
 def command(project):
     return ["cargo", "test", "--release", "--offline", "--locked", *project.target, "--no-run"]
+
+
+def invocation(project, mode, cli):
+    args = command(project)
+    if mode in ("cli", "share"):
+        return [cli] + (["share"] if mode == "share" else []) + args[1:]
+    if mode == "prepared":
+        return [PREPARED, *args[1:]]
+    return args
+
+
+def identity(env, path, prepared=False):
+    files = [path, path.with_name("cargo-skyforge" + SUFFIX)]
+    if prepared:
+        files.extend([path.with_name("skyforge-rustc" + SUFFIX),
+                      path.with_name("skyforge-partition-v2")])
+    return dict(version=benchmark.output(env, path, "--version"),
+                sha256={p.name: sha(p) for p in files})
 
 
 def experiment(args):
@@ -251,7 +280,7 @@ def prime(args):
                     finally:
                         session.close()
                 else:
-                    us, out, _ = oss.timed_test(tree, child, command(project))
+                    us, out, _ = oss.timed_test(tree, child, invocation(project, mode, args.cli.resolve()))
                 verify(tree, child, image(tree, child["CARGO_TARGET_DIR"], out))
                 print(f"Verified {mode} {i + 1} in {us / 1e6:.2f}s", flush=True)
 
@@ -266,7 +295,7 @@ def storage(args):
         raise ValueError("choose a measured worktree count")
     trees = trees[:args.count]
     for mode in args.modes:
-        name = TARGETS[mode]
+        name = ALL_TARGETS[mode]
         outputs = [tree / "target" / name for tree in trees]
         if not all(p.is_dir() for p in outputs):
             raise ValueError(f"missing targets for {mode}")
@@ -467,7 +496,7 @@ def worker(cfg):
             env.update(cfg["options"])
         if cfg.get("disk_profile"):
             import disk_profile
-            drives = ((tree / "target" / TARGETS[mode]).resolve().drive for tree in trees)
+            drives = ((tree / "target" / ALL_TARGETS[mode]).resolve().drive for tree in trees)
             disk_sample = scope.enter_context(disk_profile.counters(drives))
         # Create the Job before configure() can launch sccache.
         if cfg.get("linux_cgroup"):
@@ -490,7 +519,7 @@ def worker(cfg):
         def invoke(tree):
             if sessions:
                 return sessions[tree].run(tree, env.copy(), command(project))
-            return oss.timed_test(tree, env, command(project))
+            return oss.timed_test(tree, env, invocation(project, mode, cfg["cli"]))
 
         for line in sys.stdin:
             request = json.loads(line)
@@ -1078,7 +1107,7 @@ def workspace_space(trees, modes, project):
         amounts = {}
         pattern = "skyforge-session*/*/release" if mode == "session" else "release"
         for tree in trees:
-            root = tree / "target" / TARGETS[mode]
+            root = tree / "target" / ALL_TARGETS[mode]
             profiles = [p for p in root.glob(pattern) if p.is_dir()]
             if not profiles:
                 raise RuntimeError(f"prime {mode} in {tree} before timing")
@@ -1204,6 +1233,10 @@ def run(args):
                 cargo=benchmark.output(env, "cargo", "-Vv"), rustc=benchmark.output(env, "rustc", "-vV"))
     if args.cpu_profile:
         data.update(psutil=psutil.__version__, memory_bytes=psutil.virtual_memory().total)
+    if {"cli", "share"}.intersection(args.modes):
+        data["cli"] = identity(env, args.cli.resolve())
+    if "prepared" in args.modes:
+        data["prepared"] = identity(env, PREPARED, True)
     if "sccache" in args.modes:
         data["sccache"] = benchmark.output(env, "sccache", "--version")
     if args.mold:
@@ -1255,7 +1288,7 @@ def run(args):
                     args.root / "base", tree, project, original, index, args.first_edit,
                     args.edit_pattern, len(trees))))
         for mode in args.modes:
-            cfg = dict(project=info["project"], root=str(args.root), mode=mode,
+            cfg = dict(project=info["project"], root=str(args.root), mode=mode, cli=str(args.cli.resolve()),
                        trees=list(map(str, trees)), cpu_profile=args.cpu_profile,
                        diagnose=args.diagnose, timeline=args.timeline, linux_cgroup=args.linux_cgroup,
                        disk_profile=args.disk_profile, options=options)
@@ -1441,7 +1474,7 @@ def summaries(path):
             or pattern not in rotating.PATTERNS
             or (pattern != "single" and info["project"] != "cargo")
             or len(set(info["modes"])) != len(info["modes"])
-            or not set(info["modes"]).issubset(TARGETS)
+            or not set(info["modes"]).issubset(ALL_TARGETS)
             or info["command"] != command(oss.PROJECTS[info["project"]])):
         raise ValueError(f"invalid comparison header in {path}")
     expected = {(mode, trial, case) for mode in info["modes"]
@@ -1797,7 +1830,8 @@ def main():
     setup.add_argument("--count", type=int, default=10, choices=range(1, 33))
     warm = commands.add_parser("prime")
     warm.add_argument("--root", type=Path, required=True)
-    warm.add_argument("--modes", nargs="+", choices=TARGETS, default=list(TARGETS))
+    warm.add_argument("--cli", type=Path, default=CLI)
+    warm.add_argument("--modes", nargs="+", choices=ALL_TARGETS, default=list(TARGETS))
     warm.add_argument("--start", type=int, default=0)
     warm.add_argument("--count", type=int, default=10)
     warm.add_argument("--batch", type=int, default=2)
@@ -1809,7 +1843,8 @@ def main():
                        help="count allocated and exclusively held retired files in idle targets")
     measure = commands.add_parser("run")
     measure.add_argument("--root", type=Path, required=True)
-    measure.add_argument("--modes", nargs="+", choices=TARGETS, default=list(TARGETS))
+    measure.add_argument("--cli", type=Path, default=CLI)
+    measure.add_argument("--modes", nargs="+", choices=ALL_TARGETS, default=list(TARGETS))
     measure.add_argument("--count", type=int, required=True)
     measure.add_argument("--rounds", type=int, default=6)
     measure.add_argument("--first-edit", type=int, default=1)

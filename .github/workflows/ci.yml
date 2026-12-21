@@ -68,6 +68,10 @@ jobs:
       - run: python tools/check_pair_view.py
       - run: rustup toolchain install 1.100.1 --profile minimal --component rustc-dev,llvm-tools-preview
       - run: python tools/rustc.py --stable session-setup
+      - run: cargo test --locked --test share prepared_driver_reuses_objects_in_a_late_checkout
+        env:
+          RUSTUP_TOOLCHAIN: '1.100.1'
+          SKYFORGE_TEST_PREPARED: ${{ github.workspace }}/target/${{ runner.os == 'Windows' && 'partition' || 'experiment' }}/release/cargo-skyforge${{ matrix.suffix }}
       - if: runner.os == 'Linux'
         run: python tools/rustc.py --stable worker --rounds 1
       - if: runner.os == 'Linux'
