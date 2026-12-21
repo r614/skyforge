@@ -209,6 +209,85 @@ def automatic(exe, root, env):
     time.sleep(11)
 
 
+def pinned_driver(root, env):
+    if os.name != "nt":
+        return
+    # Only touch our disposable driver copy. No worker retains an image
+    # mapping, so a write denial here must come from the validator.
+    folder = root / "bin"
+    folder.mkdir()
+    for name in ["skyforge.exe", "cargo-skyforge.exe", "skyforge-cargo.exe",
+                 "skyforge-rustc.exe", "skyforge-session-v1", "skyforge-partition-v2"]:
+        shutil.copy2(FOLDER / name, folder / name)
+    driver = folder / "skyforge-rustc.exe"
+    tree = root / "pinned"
+    tree.mkdir()
+    (tree / "Cargo.toml").write_text(
+        '[package]\nname="pinned"\nversion="0.1.0"\nedition="2021"\n'
+        '[workspace]\n[lib]\npath="lib.rs"\n')
+    (tree / "lib.rs").write_text("#[test] fn test() {}")
+    settings = dict(env, SKYFORGE_RUSTC_WORKERS="0", SKYFORGE_TEST_RUNTIME="0",
+                    SKYFORGE_SESSION_TRACE="1", CARGO_HOME=str(root / "pinned-home"))
+    run(["cargo", "generate-lockfile", "--offline"], tree, settings)
+    cmd = [folder / "skyforge.exe", "test", "--lib", "--frozen", "--no-run"]
+    _, log = run(cmd, tree, settings)
+    assert "pinned session driver" in log, log
+    _, log = run(cmd, tree, settings)
+    assert "graph_hit=1" in log, log
+    try:
+        with driver.open("r+b"):
+            raise RuntimeError("driver writer was allowed during a pin")
+    except PermissionError:
+        pass
+    before = driver.stat()
+    replacement = folder / "replacement.exe"
+    shutil.copy2(driver, replacement)
+    os.utime(replacement, ns=(before.st_atime_ns, before.st_mtime_ns))
+    driver.rename(folder / "original.exe")
+    replacement.rename(driver)
+    after = driver.stat()
+    assert (before.st_size, before.st_mtime_ns) == (after.st_size, after.st_mtime_ns)
+    assert before.st_ino != after.st_ino
+    _, log = run(cmd, tree, settings)
+    assert "resumed prepared session" in log, log
+    assert "pinned compiler changed" in log and "graph_hit=0" in log, log
+    _, log = run(cmd, tree, settings)
+    assert "graph_hit=1" in log, log
+    print("Pinned driver rejected an in-place writer and caught same-size, same-time replacement.")
+    time.sleep(11)
+
+
+def toolchain(exe, root, env):
+    # Let the installed rustup proxies select the real toolchain. Avoid any
+    # automatic installation when checking the nonmatching selection.
+    tree = root / "toolchain"
+    tree.mkdir()
+    (tree / "Cargo.toml").write_text(
+        '[package]\nname="selection"\nversion="0.1.0"\nedition="2021"\n'
+        '[workspace]\n[lib]\npath="lib.rs"\n')
+    (tree / "lib.rs").write_text("#[test] fn test() {}")
+    proxy = Path(shutil.which("rustup")).parent
+    rustc = Path(subprocess.check_output(
+        [proxy / ("rustup" + SUFFIX), "which", "--toolchain", STABLE, "rustc"],
+        text=True).strip())
+    sysroot = rustc.parent.parent
+    settings = dict(env, SKYFORGE_SESSION_TRACE="1", CARGO_HOME=str(root / "tool-home"),
+                    RUSTUP_TOOLCHAIN=sysroot.name, RUSTUP_HOME=str(sysroot.parent.parent),
+                    RUSTUP_AUTO_INSTALL="0", PATH=os.pathsep.join(map(str, [FOLDER, proxy, env["PATH"]])))
+    run(["cargo", "generate-lockfile", "--offline"], tree, settings)
+    for prefix in ([exe], ["cargo", "skyforge"]):
+        cmd = [*prefix, "test", "--no-run", "--lib"]
+        _, log = run(cmd, tree, settings)
+        assert "session cycle=" in log, log
+        _, log = run(cmd, tree, settings)
+        assert "resumed prepared session" in log and "graph_hit=1" in log, log
+    _, log = run([exe, "test", "--no-run", "--lib"], tree,
+                 dict(settings, RUSTUP_TOOLCHAIN="missing-skyforge-test"), False)
+    assert "missing-skyforge-test" in log and "session cycle=" not in log, log
+    print("Direct and Cargo subcommand resumed. An unavailable toolchain stayed unavailable.")
+    time.sleep(11)
+
+
 def itoa(tree, fixture):
     import scaling
     _, project, original, trees = scaling.load(fixture, scaling.environment(fixture))
@@ -274,7 +353,8 @@ def timing(exe, root, env, fixture=None, auto=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     group = parser.add_mutually_exclusive_group()
-    for option in ("frontend-only", "automatic-only", "session-only", "timing"):
+    for option in ("frontend-only", "automatic-only", "session-only", "pin-only", "toolchain-only",
+                   "timing"):
         group.add_argument("--" + option, action="store_true")
     parser.add_argument("--itoa", type=Path, help="local prepared itoa fixture for --timing")
     parser.add_argument("--auto", action="store_true", help="time automatic selection and default workers")
@@ -288,6 +368,10 @@ def main():
     exe = FOLDER / ("skyforge" + SUFFIX)
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         root = Path(tmp)
+        if args.pin_only:
+            return pinned_driver(root, env)
+        if args.toolchain_only:
+            return toolchain(exe, root, env)
         if args.timing:
             fixture = args.itoa.resolve() if args.itoa else None
             return timing(exe, root, env, fixture, args.auto)
@@ -298,6 +382,9 @@ def main():
             persistent(exe, root, env)
         if not args.frontend_only and not args.session_only:
             automatic(exe, root, env)
+        if not (args.frontend_only or args.session_only or args.automatic_only):
+            pinned_driver(root, env)
+            toolchain(exe, root, env)
 
 
 if __name__ == "__main__":

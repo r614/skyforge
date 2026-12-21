@@ -1,5 +1,94 @@
 # Windows 0.0.2 follow-up
 
+## Where a 296 ms edit went
+
+Using the same itoa edit as below, we traced a new [296 ms
+invocation](edit-performance.jsonl) (one worker, edit 2). The earlier
+sample lacked the phase markers. Times in this table partition wall
+time for a single invocation. They are rounded to the nearest tenth.
+
+| Step | ms |
+| --- | ---: |
+| CLI and IPC outside the Cargo cycle | 14.4 |
+| Cargo preparation | 2.1 |
+| Other build work outside the two compiler requests | 24.4 |
+| Library rustc request, including archiving | 60.5 |
+| Test expansion and analysis | 30.5 |
+| Test backend submission | 37.9 |
+| Test backend join | 67.3 |
+| Test link | 46.5 |
+| Other test compilation work | 12.3 |
+
+The test kept 10 of 11 pre-LTO files and 9 of 11 objects by identity,
+mtime and bytes. The edited generic function has five instantiations.
+Even eliminating the entire CLI, IPC and graph preparation would leave
+about 280 ms. A 10× improvement on a 457 ms build gives the **whole**
+command 45.7 ms, roughly the cost of linking alone in this sample.
+
+### Matched process trees
+
+Windows 11, Rust 1.100.1 MSVC, i9-12900K, one itoa checkout, one build
+job. Both arms in each pair ran on logical CPUs 6 and 12. The benchmark
+restricts its own affinity only when asked. Skyforge does not change
+affinity or process priority. With the same tracing, the median two-worker
+edit was [285.5 ms on those cores](edit-performance.jsonl) and
+[524.5 ms on CPUs 20 and 22](edit-efficiency.jsonl). Absolute times
+across trials are sensitive to placement.
+
+Four alternating warm pairs per run, same release settings, test execution
+outside the timed interval. Each row shows medians for Cargo → Skyforge.
+The first row measures the portable driver before the driver file guard.
+The other rows use an experimental MSVC compiler with the guard and direct
+link inputs. Each comparison has its own Cargo control.
+
+| Run | Edit ms | Unchanged ms | Tree CPU ms | Compiler CPU ms | Link CPU ms | Peak private resident MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| [Portable](session-performance.jsonl) | 457 → 285.5 | 81 → 14.5 | 406 → 281 | 219 → 211 | 78 → 47 | 67.8 → 46.9 |
+| [Native, full saves](job-native-save.jsonl) | 495.5 → 279 | 84.5 → 14.5 | 484 → 289 | 297 → 219 | 78 → 39 | 67.1 → 46.5 |
+| [Native, periodic saves](job-native-final.jsonl) | 473.5 → 279.5 | 83 → 20.5 | 430 → 258 | 258 → 188 | 78 → 39 | 67.3 → 41.0 |
+
+These are small, single-checkout trials. The Job CPU counter includes the
+observer. Compiler and linker CPU are sampled by process and can miss
+short-lived processes. With full saves the native arm used 4.2 vs 21.5 MiB
+logical reads and 2.1 vs 4.1 MiB logical writes. Peak private commit was
+191.1 vs 192.3 MiB. Summed working sets were **higher** at 196.2 vs
+143.2 MiB and may count shared pages repeatedly. Skyforge retained 22.4 MiB
+private resident after an edit until idle shutdown. Cargo exited.
+
+### Passing unchanged objects to the linker
+
+A separate control changes just the input path policy in the same
+experimental driver, with the same release and ThinLTO settings. Six warm
+edits per arm. Counts below sum file links over the edits. Times are
+medians. Each output ran all 11 tests. Both policies kept nine objects
+and reoptimized two units on every edit.
+
+| Save policy | Hard links | Materialization ms | Command ms |
+| --- | ---: | ---: | ---: |
+| [Every edit](borrow-final-save.jsonl) | 108 → 54 | 11.88 → 6.04 | 267.07 → 262.69 |
+| [Every third edit](borrow-final-check.jsonl) | 72 → 18 | 7.68 → 0.38 | 263.56 → 253.26 |
+
+The driver holds rustc's read lock through the link and pins the selected
+local NTFS files. MSVC still creates a fresh executable. No changed object
+is skipped and this does not enable MSVC `/INCREMENTAL`. Saving every edit
+remains the default. Use the prepared setup and fixture below, select
+appropriate logical CPU numbers for your host, then run these one at a time.
+
+```sh
+python tools/profile_edit.py --itoa target/probe-itoa --modes one auto --cpus 6 12
+python tools/profile_processes.py --itoa target/probe-itoa --cpus 6 12
+python tools/build_experiment.py --bitcode --host-units 1
+```
+
+Pass the path to the printed driver's sibling `skyforge.exe` in LAUNCHER.
+
+```sh
+python tools/profile_processes.py --itoa target/probe-itoa --launcher LAUNCHER --cpus 6 12
+python tools/profile_processes.py --itoa target/probe-itoa --launcher LAUNCHER --cpus 6 12 --checkpoint
+python tools/check_link_inputs.py --itoa target/probe-itoa --launcher LAUNCHER --cpus 6 12
+python tools/check_link_inputs.py --itoa target/probe-itoa --launcher LAUNCHER --cpus 6 12 --checkpoint
+```
+
 ## Automatic persistence and function isolation
 
 Same itoa revision and single-job protocol as the earlier 296 ms result

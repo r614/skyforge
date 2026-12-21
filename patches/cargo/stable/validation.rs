@@ -37,6 +37,7 @@ pub struct Guard {
     cwd: PathBuf,
     home: PathBuf,
     compiler: PathBuf,
+    pinned: Option<batch::Pinned>,
     streamed_compiler: Option<blake3::Hash>,
     inputs: Inputs,
     shared: Option<batch::Registry>,
@@ -59,6 +60,7 @@ impl Start {
             cwd: cwd.clone(),
             home: home.clone(),
             compiler: paths::resolve_executable(Path::new(&compiler))?,
+            pinned: None,
             streamed_compiler: None,
             inputs: Inputs::default(),
             shared: None,
@@ -110,7 +112,22 @@ impl Start {
             }
         }
         guard.ancestors(&cwd)?;
-        if env::var_os("SKYFORGE_STREAM_DRIVER").as_deref() == Some("1".as_ref()) {
+        // A short-lived detached host owns the sibling driver. Only hold
+        // that exact executable. Never pin project files, a configured
+        // wrapper or the user's rustc. Recheck the path on every request.
+        if cfg!(windows)
+            && env::var_os("SKYFORGE_INTERNAL_READY").is_some()
+            && env::var_os("SKYFORGE_SESSION_DRIVER").as_deref() == Some("1".as_ref())
+            && env::var_os("SKYFORGE_PIN_DRIVER").as_deref() != Some("0".as_ref())
+            && guard.compiler == env::current_exe()?.with_file_name("skyforge-rustc.exe")
+        {
+            guard.pinned = batch::Pinned::capture(&guard.compiler);
+        }
+        if guard.pinned.is_some() {
+            if env::var_os("SKYFORGE_SESSION_TRACE").is_some() {
+                eprintln!("skyforge: pinned session driver");
+            }
+        } else if env::var_os("SKYFORGE_STREAM_DRIVER").as_deref() == Some("1".as_ref()) {
             guard.streamed_compiler = Some(hash_compiler(&guard.compiler)?);
         } else {
             let compiler = guard.compiler.clone();
@@ -435,6 +452,9 @@ impl Guard {
             paths::resolve_executable(Path::new(&compiler))? == self.compiler,
             "compiler selection changed"
         );
+        if let Some(pin) = &self.pinned {
+            ensure!(pin.matches(&self.compiler), "pinned compiler changed");
+        }
         let checks = match &self.shared {
             Some(registry) => registry.check()?,
             None => Checks::default(),

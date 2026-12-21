@@ -1,5 +1,6 @@
-//! Bind an overlapping validation to the same NTFS data stream. Identity
-//! selects a group only. Every group still reads and hashes the entire file.
+//! Bind an overlapping validation to the same NTFS data stream. Groups
+//! hash their driver's bytes. A detached session can instead hold a
+//! continuous deny-write handle spanning first resolution through reuse.
 use blake3::{Hash, Hasher};
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -12,7 +13,7 @@ pub(super) struct Driver {
 
 impl Driver {
     pub(super) fn capture(path: &Path, expected: Hash, key: &mut Hasher) -> Option<Self> {
-        let (_, identity) = open(path)?;
+        let (_, identity) = open(path, false)?;
         key.update(b"D");
         super::field(key, path);
         key.update(identity.as_bytes());
@@ -25,22 +26,41 @@ impl Driver {
     }
 
     pub(super) fn pin(&self) -> Option<(File, Hash)> {
-        let (file, identity) = open(&self.path)?;
+        let (file, identity) = open(&self.path, false)?;
         (identity == self.identity).then_some((file, self.expected))
     }
 }
 
+// A new file with the same name, size and timestamp must invalidate the
+// graph. Keep the old handle open so NTFS cannot recycle its file ID.
+// Sharing DELETE permits atomic compiler replacement between invocations.
+pub(in super::super) struct Pinned {
+    _file: File,
+    identity: Hash,
+}
+
+impl Pinned {
+    pub(in super::super) fn capture(path: &Path) -> Option<Self> {
+        let (file, identity) = open(path, true)?;
+        Some(Self { _file: file, identity })
+    }
+
+    pub(in super::super) fn matches(&self, path: &Path) -> bool {
+        open(path, true).is_some_and(|(_, id)| id == self.identity)
+    }
+}
+
 #[cfg(not(windows))]
-fn open(_: &Path) -> Option<(File, Hash)> {
+fn open(_: &Path, _: bool) -> Option<(File, Hash)> {
     None
 }
 
 #[cfg(windows)]
-fn open(path: &Path) -> Option<(File, Hash)> {
+fn open(path: &Path, allow_replace: bool) -> Option<(File, Hash)> {
     use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
     use std::ptr::null_mut;
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_SHARE_READ, FileIdInfo,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FileIdInfo,
         GetFileInformationByHandleEx, GetFinalPathNameByHandleW, GetVolumeInformationByHandleW,
         VOLUME_NAME_NT,
     };
@@ -53,11 +73,11 @@ fn open(path: &Path) -> Option<(File, Hash)> {
     {
         return None;
     }
-    // Deny writes and deletes for the duration of this check only. A
-    // conflicting open, including a writable mapping, forces private hashing.
+    // Always deny writes. Overlapping validators must also exclude deletes
+    // during their handshake. A conflicting writer forces private hashing.
     let file = File::options()
         .read(true)
-        .share_mode(FILE_SHARE_READ)
+        .share_mode(FILE_SHARE_READ | if allow_replace { FILE_SHARE_DELETE } else { 0 })
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)
         .ok()?;

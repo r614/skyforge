@@ -33,17 +33,18 @@ pub(in super::super) fn reserve<'tcx>(
     if !supported(tcx) || env::var("SKYFORGE_CGU_ISOLATION").as_deref() == Ok("one") {
         return Vec::new();
     }
-    let automatic = match env::var("SKYFORGE_FUNCTIONS") {
-        Ok(v) if v == "1" => false,
-        Err(env::VarError::NotPresent)
-            if cfg!(skyforge_partition)
-                && env::var("SKYFORGE_SESSION_DRIVER").as_deref() == Ok("1")
-                && tcx.sess.opts.optimize != rustc_session::config::OptLevel::No =>
-        {
-            true
-        }
+    let automatic = match env::var("SKYFORGE_FUNCTIONS").as_deref() {
+        Ok("1") => false,
+        Ok("auto") => true,
+        Err(env::VarError::NotPresent) if cfg!(skyforge_partition) => true,
         _ => return Vec::new(),
     };
+    if automatic
+        && (env::var("SKYFORGE_SESSION_DRIVER").as_deref() != Ok("1")
+            || tcx.sess.opts.optimize == rustc_session::config::OptLevel::No)
+    {
+        return Vec::new();
+    }
     let old = tcx.dep_graph.previous_work_products();
     if old.is_empty() || (automatic && !units.iter().any(|unit| unit.items().len() >= MIN_ROOTS)) {
         return Vec::new();

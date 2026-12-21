@@ -1,7 +1,7 @@
 diff --git a/rustc_incremental/src/lib.rs b/rustc_incremental/src/lib.rs
 --- a/rustc_incremental/src/lib.rs
 +++ b/rustc_incremental/src/lib.rs
-@@ -2,10 +2,13 @@
+@@ -2,10 +2,14 @@
  
  // tidy-alphabetical-start
  #![deny(missing_docs)]
@@ -12,13 +12,39 @@ diff --git a/rustc_incremental/src/lib.rs b/rustc_incremental/src/lib.rs
  
 +extern crate rustc_driver as _;
 +pub mod graph;
++pub use persist::pin_for_link;
  mod assert_dep_graph;
  mod diagnostics;
  mod persist;
+diff --git a/rustc_incremental/src/persist/mod.rs b/rustc_incremental/src/persist/mod.rs
+--- a/rustc_incremental/src/persist/mod.rs
++++ b/rustc_incremental/src/persist/mod.rs
+@@ -11,6 +11,7 @@
+ mod save;
+ mod work_product;
+ 
++pub use fs::pin_for_link;
+ pub use fs::{finalize_session_directory, in_incr_comp_dir_sess, in_old_incr_comp_dir_sess};
+ pub use load::{load_query_result_cache, setup_dep_graph};
+ pub(crate) use save::save_dep_graph;
 diff --git a/rustc_incremental/src/persist/fs.rs b/rustc_incremental/src/persist/fs.rs
 --- a/rustc_incremental/src/persist/fs.rs
 +++ b/rustc_incremental/src/persist/fs.rs
-@@ -287,5 +287,12 @@
+@@ -188,6 +188,13 @@
+     crate_dir.join(&directory_name[0..dash_indices[2]]).with_extension(&LOCK_FILE_EXT[1..])
+ }
+ 
++/// Extend a live session's shared read lock through the native link.
++/// The original compiler lock must still be held when acquiring this one.
++/// Never create a lock file for a directory that has been collected.
++pub fn pin_for_link(session: &Path) -> std::io::Result<flock::Lock> {
++    flock::Lock::try_lock(&lock_file_path(session), false, false)
++}
++
+ /// Returns the path for a given filename within the incremental compilation directory
+ /// in the previous session.
+ pub fn in_old_incr_comp_dir_sess(
+@@ -287,5 +294,12 @@
      let mut incr_comp_session = incr_comp_session.unwrap();
 +    if crate::graph::discard(sess, &incr_comp_session) {
 +        // Only this compiler's locked working directory. If interrupted,

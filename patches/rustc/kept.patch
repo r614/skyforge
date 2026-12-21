@@ -34,10 +34,10 @@ diff --git a/driver/src/main.rs b/driver/src/main.rs
 -                sess, incr, outputs, info, &mut result.0, &result.1, names, link::move_if_vacant,
 +                sess, incr, outputs, info, &mut result.0, &result.1, names, &mut kept, link::move_if_vacant,
              );
-+            if kept.active() {
-+                assert!(self.kept.set(kept).is_ok());
-+            }
          }
++        if kept.active() {
++            assert!(self.kept.set(kept).is_ok());
++        }
          rustc_interface::phases::mark("anchored");
          if self.trace {
 @@ -441,18 +447,22 @@

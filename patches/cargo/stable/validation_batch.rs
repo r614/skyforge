@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 #[path = "validation_driver.rs"]
 mod driver;
+pub(super) use driver::Pinned;
 
 pub(super) struct Registry {
     inputs: Inputs,

@@ -242,6 +242,42 @@ def compiler_flags(generate, profile, native, units):
     return flags
 
 
+def stage_tools(stage, dest, tools):
+    for path in tools:
+        output = dest / path.relative_to(BIN)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        if output.is_file() and not output.is_symlink() and output.samefile(path):
+            continue
+        # Replace names atomically. Never overwrite another component
+        # through a hard link, or write through a running executable.
+        staged = stage / "siblings" / path.relative_to(BIN)
+        staged.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.link(path, staged)
+        except OSError:
+            shutil.copy2(path, staged)
+        staged.replace(output)
+
+
+def toolchain_records(stage, dest, marker, rustc, env):
+    # The last record enables the automatic host. Write it only after all
+    # executables are in place and the matching upstream Cargo is present.
+    tmp = stage / marker.name
+    meta = rustc.stat()
+    tmp.write_bytes(f"{meta.st_size} {meta.st_mtime_ns}\n{rustc}".encode())
+    tmp.replace(marker)
+    cargo = rustc.with_name("cargo" + SUFFIX)
+    pin = dest / "skyforge-session-v1"
+    if ((dest / ("skyforge-cargo" + SUFFIX)).is_file()
+            and "commit-hash: 3acc79c0c841844675bc53a605922dbfc441e750"
+            in benchmark.output(env, cargo, "-Vv").splitlines()):
+        stat = cargo.stat()
+        tmp.write_bytes(f"{stat.st_size} {stat.st_mtime_ns}\n{cargo}".encode())
+        tmp.replace(pin)
+        return [pin]
+    return []
+
+
 def build(stage, *, partition=False, bitcode=False, candidates=False, owners=False, expansion=False, parser=False,
           frontend=False, lazy=False, host_generate=None, host_profile=None, host_native=False, host_units=None,
           query_view=False, sysroot_view=False, recycle_inputs=False, walks=False, lookups=False):
@@ -474,37 +510,17 @@ def build(stage, *, partition=False, bitcode=False, candidates=False, owners=Fal
         dest = ROOT / "target/partition/release" if partition else DEST
         dest.mkdir(parents=True, exist_ok=True)
         marker = dest / "skyforge-partition-v2"
+        (dest / "skyforge-session-v1").unlink(missing_ok=True)
+        (dest / "skyforge-native-session-v1").unlink(missing_ok=True)
         (dest / "skyforge-partition-v1").unlink(missing_ok=True)
         marker.unlink(missing_ok=True)
         if not LINUX and runtime.is_dir():
             tools.extend(p for p in runtime.rglob("*") if p.is_file())
-        for path in tools:
-            # Replace a name atomically. Never overwrite a live executable.
-            output = dest / path.relative_to(BIN)
-            output.parent.mkdir(parents=True, exist_ok=True)
-            if output.is_file() and output.samefile(path):
-                continue
-            staged = stage / path.relative_to(BIN)
-            staged.parent.mkdir(parents=True, exist_ok=True)
-            try:
-                os.link(path, staged)
-            except OSError:
-                shutil.copy2(path, staged)
-            staged.replace(output)
+        stage_tools(stage, dest, tools)
         exe.replace(dest / exe.name)
         if overlay:
-            meta = rustc.stat()
             tmp = stage / marker.name
-            tmp.write_bytes(f"{meta.st_size} {meta.st_mtime_ns}\n{rustc}".encode())
-            tmp.replace(marker)
-            paths = [marker, dest / exe.name]
-            cargo = rustc.with_name("cargo" + SUFFIX)
-            if "commit-hash: 3acc79c0c841844675bc53a605922dbfc441e750" in benchmark.output(env, cargo, "-Vv").splitlines():
-                pin = dest / "skyforge-session-v1"
-                stat = cargo.stat()
-                tmp.write_bytes(f"{stat.st_size} {stat.st_mtime_ns}\n{cargo}".encode())
-                tmp.replace(pin)
-                paths.append(pin)
+            paths = [marker, dest / exe.name, *toolchain_records(stage, dest, marker, rustc, env)]
             paths.extend(dest / p.relative_to(BIN) for p in tools
                          if p.parent == runtime or p.name == "skyforge-cargo" + SUFFIX)
             manifest = {"version": tomllib.loads((ROOT / "Cargo.toml").read_text())["package"]["version"],
@@ -524,13 +540,16 @@ def build(stage, *, partition=False, bitcode=False, candidates=False, owners=Fal
     if benchmark.output(env, launcher, "--version") != benchmark.output(env, BIN / "skyforge.exe", "--version"):
         raise RuntimeError("unexpected experimental launcher version")
     DEST.mkdir(parents=True, exist_ok=True)
-    for path in tools:
-        if path.name != launcher.name:
-            shutil.copy2(path, DEST / path.name)
-    shutil.copytree(runtime, DEST / runtime.name, dirs_exist_ok=True)
+    marker = DEST / "skyforge-native-session-v1"
+    (DEST / "skyforge-session-v1").unlink(missing_ok=True)
+    marker.unlink(missing_ok=True)
+    tools.extend(p for p in runtime.rglob("*") if p.is_file())
+    stage_tools(stage, DEST, (p for p in tools if p.name != launcher.name))
     exe.replace(DEST / exe.name)
     launcher.replace(DEST / launcher.name)
     (DEST / "skyforge-seed-v1").touch()
+    if bitcode:
+        toolchain_records(stage, DEST, marker, rustc, env)
     print(DEST / exe.name)
 
 

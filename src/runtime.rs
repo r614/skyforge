@@ -12,6 +12,7 @@ use std::{
 const BUNDLE: Option<&str> = option_env!("SKYFORGE_BUNDLE_HOST");
 const MARKER: &str = "skyforge-partition-v2";
 const SESSION: &str = "skyforge-session-v1";
+const NATIVE_SESSION: &str = "skyforge-native-session-v1";
 
 pub fn prepared() -> bool {
     env::current_exe().is_ok_and(|exe| component(&exe).join(SESSION).is_file())
@@ -160,7 +161,33 @@ pub fn session(args: &[OsString]) -> io::Result<Command> {
 }
 
 pub fn persistent_session(args: &[OsString]) -> io::Result<Command> {
-    checked_session(args, variable("SKYFORGE_PERSIST").is_none())
+    let mut cmd = checked_session(args, variable("SKYFORGE_PERSIST").is_none())?;
+    // The deeper MSVC experiment has its own session marker. It cannot
+    // substitute a compiler in the ordinary wrapper. Keep explicit
+    // foreground session experiments independent of these defaults.
+    if args.iter().any(|s| s == "--release")
+        && Path::new(cmd.get_program())
+            .with_file_name(NATIVE_SESSION)
+            .is_file()
+        && variable("SKYFORGE_MSVC_INCREMENTAL").is_none()
+        && variable("SKYFORGE_OBJECT_STAGE").is_none()
+    {
+        for (key, value) in [
+            ("SKYFORGE_BATCH_CGU", "borrow"),
+            ("SKYFORGE_CGU_GROUPS", "caller"),
+            ("SKYFORGE_FUNCTIONS", "auto"),
+        ] {
+            if variable(key).is_none() {
+                cmd.env(key, value);
+            }
+        }
+        if variable("SKYFORGE_GRAPH_WRITES").as_deref() == Some(OsStr::new("checkpoint"))
+            && variable("SKYFORGE_BORROW_BITCODE").is_none()
+        {
+            cmd.env("SKYFORGE_BORROW_BITCODE", "1");
+        }
+    }
+    Ok(cmd)
 }
 
 fn checked_session(args: &[OsString], automatic: bool) -> io::Result<Command> {
@@ -203,7 +230,8 @@ fn checked_session(args: &[OsString], automatic: bool) -> io::Result<Command> {
 }
 
 // Never walk past a compiler or wrapper to find a more convenient match.
-// Ask rustup for the current directory's selection on every invocation.
+// Ask rustup for the current selection unless the caller supplied its
+// fully qualified toolchain and home (common for Cargo subcommands).
 fn direct_sysroot(root: &Path) -> Option<PathBuf> {
     let rustc = path_tool("rustc")?;
     let cargo = match variable("CARGO") {
@@ -218,10 +246,14 @@ fn direct_sysroot(root: &Path) -> Option<PathBuf> {
     if !alias(&rustc, &proxy)? {
         return None;
     }
-    let which = |tool: &str| {
+    let cargo_proxy = cargo.parent() == proxy.parent();
+    if cargo_proxy && !alias(&cargo, &proxy)? {
+        return None;
+    }
+    let compiler = explicit_compiler().or_else(|| {
         let output = Command::new(&proxy)
             .env("RUSTUP_AUTO_INSTALL", "0")
-            .args(["which", tool])
+            .args(["which", "rustc"])
             .output()
             .ok()?;
         if !output.status.success() {
@@ -229,23 +261,35 @@ fn direct_sysroot(root: &Path) -> Option<PathBuf> {
         }
         let path = PathBuf::from(std::str::from_utf8(&output.stdout).ok()?.trim_end());
         path.is_absolute().then_some(path)
-    };
-    if cargo.parent() == proxy.parent() {
-        if !alias(&cargo, &proxy)? {
-            return None;
-        }
-        let (compiler, selected) = std::thread::scope(|scope| {
-            let child = std::thread::Builder::new()
-                .spawn_scoped(scope, || which("cargo"))
-                .ok()?;
-            let compiler = which("rustc");
-            let selected = child.join().ok()?;
-            Some((compiler?, selected?))
-        })?;
-        return verified(root, &compiler, &selected);
+    })?;
+    // Both proxies use the same selection. Only accept the recorded
+    // official distribution with its own Cargo present. Never follow
+    // rustup's fallback Cargo for a partial or custom toolchain.
+    if cargo_proxy {
+        verified(root, &compiler, &compiler.with_file_name(binary("cargo")))
+    } else {
+        verified(root, &compiler, &cargo)
     }
-    // A Cargo subcommand may already receive the resolved CARGO path.
-    verified(root, &which("rustc")?, &cargo)
+}
+
+fn explicit_compiler() -> Option<PathBuf> {
+    let home = PathBuf::from(variable("RUSTUP_HOME")?);
+    let selected = variable("RUSTUP_TOOLCHAIN")?;
+    let host = match (env::consts::OS, env::consts::ARCH) {
+        ("windows", "x86_64") if cfg!(target_env = "msvc") => "x86_64-pc-windows-msvc",
+        ("linux", "x86_64") if cfg!(target_env = "gnu") => "x86_64-unknown-linux-gnu",
+        _ => return None,
+    };
+    // Short names depend on rustup's configured default host.
+    if !home.is_absolute() || selected != OsStr::new(&format!("1.100.1-{host}")) {
+        return None;
+    }
+    Some(
+        home.join("toolchains")
+            .join(selected)
+            .join("bin")
+            .join(binary("rustc")),
+    )
 }
 
 fn path_tool(name: &str) -> Option<PathBuf> {
@@ -289,7 +333,12 @@ fn verified(root: &Path, rustc: &Path, cargo: &Path) -> Option<PathBuf> {
     if cargo.parent()? != bin || bin.file_name()? != "bin" {
         return None;
     }
-    for (name, tool) in [(MARKER, rustc), (SESSION, cargo)] {
+    let marker = if root.join(MARKER).is_file() {
+        MARKER
+    } else {
+        NATIVE_SESSION
+    };
+    for (name, tool) in [(marker, rustc), (SESSION, cargo)] {
         let record = fs::read_to_string(root.join(name)).ok()?;
         let meta = tool.symlink_metadata().ok()?;
         if !meta.is_file()

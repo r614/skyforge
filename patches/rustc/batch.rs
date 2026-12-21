@@ -120,6 +120,12 @@ impl Plan {
             return stage::kept::Source::read(source, name).map(Prepared::Slot);
         }
         let candidate = self.pool.as_ref();
+        if let Some(pool) = candidate.filter(|p| p.borrowed()) {
+            return match pool.selected(source) {
+                Some(pin) => Ok(Prepared::Kept(pin)),
+                None => self.ordinary(source, name).map(Prepared::Journal),
+            };
+        }
         if self.journal && (candidate.is_none() || self.bound[index]) {
             return self.ordinary(source, name).map(Prepared::Journal);
         }
@@ -197,7 +203,7 @@ impl Plan {
 fn batching() -> bool {
     matches!(
         env::var("SKYFORGE_BATCH_CGU").as_deref(),
-        Ok("after" | "overlap" | "fused" | "scratch" | "retain" | "slots")
+        Ok("after" | "overlap" | "fused" | "scratch" | "retain" | "slots" | "borrow")
     )
 }
 
@@ -212,6 +218,21 @@ pub(super) fn eligible(tcx: TyCtxt<'_>) -> bool {
     let opts = &tcx.sess.opts;
     (batching() || ((feedback() || audit::enabled()) && tcx.sess.lto() == config::Lto::ThinLocal))
         && opts.test
+        && (env::var("SKYFORGE_BATCH_CGU").as_deref() != Ok("borrow")
+            || (opts.unstable_opts.link_native_libraries
+                && opts.debuginfo == config::DebugInfo::None
+                && opts.cg.linker.is_none()
+                && opts.cg.linker_flavor.is_none()
+                && opts.cg.linker_features == Default::default()
+                && opts.cg.link_args.is_empty()
+                && !opts.unstable_opts.export_executable_symbols
+                && opts.unstable_opts.sanitizer.is_empty()
+                && opts.unstable_opts.pre_link_args.is_empty()
+                && opts.unstable_opts.temps_dir.is_none()
+                && env::var_os("SKYFORGE_RUST_LLD").is_none()
+                && env::var_os("SKYFORGE_MSVC_INCREMENTAL").is_none()
+                && env::var_os("LINK").is_none()
+                && env::var_os("_LINK_").is_none()))
         && (!matches!(
             env::var("SKYFORGE_BATCH_CGU").as_deref(),
             Ok("retain" | "slots")
@@ -353,6 +374,7 @@ pub(super) fn join(
         // rustc_codegen_ssa after all copies and LLVM jobs have succeeded.
         inputs.fresh = plan.fresh;
         inputs.refreshed = plan.refreshed;
+        let borrowed = plan.pool.as_ref().is_some_and(|pool| pool.borrowed());
         kept.pool = plan.pool;
         let mut created = 0usize;
         let mut compared = 0usize;
@@ -406,6 +428,9 @@ pub(super) fn join(
         if env::var_os("SKYFORGE_TRACE").is_some()
             || env::var_os("SKYFORGE_SESSION_TRACE").is_some()
         {
+            if borrowed {
+                eprintln!("skyforge: measurements borrowed_objects={}", kept.modules.len());
+            }
             if !plan.slots
                 && matches!(
                     env::var("SKYFORGE_BATCH_CGU").as_deref(),
@@ -595,9 +620,20 @@ impl WriteBackendMethods for Batch {
             let journal = digest && stage.as_deref() == Ok("journal");
             let mode = env::var("SKYFORGE_BATCH_CGU");
             let slots = journal && mode.as_deref() == Ok("slots");
-            let pool = (slots || (direct || journal) && mode.as_deref() == Ok("retain"))
-                .then(|| stage::kept::Pool::open(crate::views::local_ntfs, slots))
-                .flatten();
+            let pool = if !digest
+                && mode.as_deref() == Ok("borrow")
+                && copies.len() <= 512
+                && c.output_filenames.temp_path_for_cgu(OutputType::Object, "probe").is_absolute()
+            {
+                stage::kept::Pool::borrow(
+                    c.old_incr_comp_session_dir.as_deref().unwrap(),
+                    crate::views::local_ntfs,
+                )
+            } else if slots || (direct || journal) && mode.as_deref() == Ok("retain") {
+                stage::kept::Pool::open(crate::views::local_ntfs, slots)
+            } else {
+                None
+            };
             let slots = slots && pool.is_some();
             let (refreshed, bound) = if journal && !slots {
                 stage::journal_inputs(

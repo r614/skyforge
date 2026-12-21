@@ -61,6 +61,7 @@ impl Source {
 pub struct Pool {
     dir: PathBuf,
     _guard: File,
+    session: Option<rustc_data_structures::flock::Lock>,
     existing: BTreeSet<String>,
     slots: bool,
     // One CAS reserves both a slot and its byte budget.
@@ -68,6 +69,62 @@ pub struct Pool {
 }
 
 impl Pool {
+    /// Borrow directly from rustc's chosen session. The existing compiler
+    /// reader lock protects the handoff to this second shared lock. It
+    /// remains held until the backend (including LINK) has finished.
+    pub fn borrow(old: &Path, local_ntfs: fn(&File) -> bool) -> Option<Self> {
+        if !old.is_absolute() || old.to_str().is_none() || super::current().is_some() {
+            return None;
+        }
+        let guard = File::options()
+            .read(true)
+            .share_mode(READ | WRITE)
+            .custom_flags(BACKUP_SEMANTICS | OPEN_REPARSE_POINT)
+            .open(old)
+            .ok()?;
+        let meta = guard.metadata().ok()?;
+        if !meta.is_dir() || meta.file_attributes() & REPARSE_POINT != 0 || !local_ntfs(&guard) {
+            return None;
+        }
+        Some(Self {
+            dir: old.to_owned(),
+            session: Some(rustc_incremental::pin_for_link(old).ok()?),
+            _guard: guard,
+            existing: BTreeSet::new(),
+            slots: false,
+            remaining: AtomicU64::new(0),
+        })
+    }
+
+    pub fn borrowed(&self) -> bool {
+        self.session.is_some()
+    }
+
+    pub fn selected(&self, source: &Path) -> Option<Input> {
+        if !self.borrowed()
+            || source.parent()? != self.dir
+            || source.as_os_str().encode_wide().count() >= 260
+        {
+            return None;
+        }
+        // Deny writes and pin the ID now. The compiler can still create
+        // the next incremental name. Input::check reopens and denies delete
+        // at LINK entry and refuses a replacement, even at the same path.
+        let file = open(source, READ | DELETE).ok()?;
+        let meta = file.metadata().ok()?;
+        if meta.permissions().readonly() {
+            return None;
+        }
+        Some(Input {
+            path: source.to_owned(),
+            id: cleanup::identity_of(&meta)?,
+            _guard: file,
+            modified: meta.modified().ok(),
+            new: false,
+            compared: false,
+        })
+    }
+
     pub fn open(local_ntfs: fn(&File) -> bool, slots: bool) -> Option<Self> {
         let out = super::current()?;
         if !out.is_absolute() || out.to_str().is_none() {
@@ -138,6 +195,7 @@ impl Pool {
         Some(Self {
             dir,
             _guard: guard,
+            session: None,
             existing,
             slots,
             remaining: AtomicU64::new((u64::from(available) << 32) | bytes),
@@ -352,6 +410,7 @@ impl Inputs {
         let use_allocator = !info.dependency_formats[&CrateType::Executable]
             .iter()
             .any(|&l| l == Linkage::Dynamic);
+        let borrowed = self.pool.as_ref()?.borrowed();
         let mut prefix = Vec::new();
         let mut names = BTreeSet::new();
         let mut push = |path: &Path| -> Option<()> {
@@ -387,6 +446,9 @@ impl Inputs {
                     .chain(m.global_asm_object.take())
                 {
                     rustc_session::output::check_file_is_writeable(&path, sess);
+                    if borrowed {
+                        pending.track(&path);
+                    }
                     if self.project.contains(&path) {
                         if let Some((dest, guard)) = self.pool.as_ref()?.temporary(&path, pending) {
                             guards.push(guard);
@@ -409,6 +471,9 @@ impl Inputs {
                 .into_iter()
                 .chain(allocator.global_asm_object.take())
             {
+                if borrowed {
+                    pending.track(&path);
+                }
                 push(&path)?;
             }
         }

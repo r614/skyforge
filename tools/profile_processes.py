@@ -9,6 +9,7 @@ import tempfile
 import time
 
 from check_persistent import FOLDER, SUFFIX, cargo, environment, itoa, run, verify_itoa
+from profile_edit import limit_cpus
 from session_bench import Meter
 
 
@@ -55,7 +56,11 @@ def profile(root, args):
             settings = dict(env)
             if name == "skyforge":
                 settings["SKYFORGE_PORT"] = str(compare.port())
-            exe = cargo(settings) if name == "cargo" else FOLDER / ("skyforge" + SUFFIX)
+            if name == "skyforge" and args.checkpoint:
+                settings.update(SKYFORGE_GRAPH_WRITES="checkpoint", SKYFORGE_CHECKPOINT_INTERVAL="3")
+            if name == "skyforge" and args.hash_driver:
+                settings["SKYFORGE_PIN_DRIVER"] = "0"
+            exe = cargo(settings) if name == "cargo" else args.launcher.resolve()
             command = [exe, "test", "--release", "--frozen", "--test", "test", "--no-run"]
             caller, child = ctx.Pipe()
             proc = ctx.Process(target=measure, args=(child, command, root, settings))
@@ -100,8 +105,15 @@ if __name__ == "__main__":
     parser.add_argument("--itoa", type=Path, required=True)
     parser.add_argument("--proxy", action="store_true")
     parser.add_argument("--one", action="store_true", help="retain just one rustc worker")
+    parser.add_argument("--cpus", type=int, nargs="+", help="limit both arms to the same logical CPUs")
+    parser.add_argument("--launcher", type=Path, default=FOLDER / ("skyforge" + SUFFIX))
+    parser.add_argument("--checkpoint", action="store_true", help="use every third full save on the native driver")
+    parser.add_argument("--hash-driver", action="store_true", help="reread the driver for every command")
     args = parser.parse_args()
     if os.name != "nt":
         parser.error("process-tree accounting uses Windows Jobs")
+    if args.checkpoint and not args.launcher.with_name("skyforge-native-session-v1").is_file():
+        parser.error("--checkpoint needs the experimental --bitcode build")
+    limit_cpus(args.cpus)
     with tempfile.TemporaryDirectory() as tmp:
         profile(Path(tmp), args)

@@ -70,6 +70,13 @@ fn development() -> Result<(), &'static str> {
 }
 
 fn main() -> std::process::ExitCode {
+    // Detached requests need the same environment in every client and
+    // the host. The host creates one checkpoint tag for its lifetime.
+    if cfg!(skyforge_bitcode)
+        && env::args_os().nth(1).is_some_and(|arg| arg == "test" || arg == "--skyforge-host")
+    {
+        return cargo_skyforge::main();
+    }
     if let Err(message) = development() {
         eprintln!("skyforge: {message}");
         return std::process::ExitCode::FAILURE;

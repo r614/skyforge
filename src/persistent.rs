@@ -231,6 +231,11 @@ pub fn host(nonce: &OsStr, args: &[OsString]) -> io::Result<ExitCode> {
     }
     let mut cmd = runtime::persistent_session(args)?;
     let dir = root()?.join(format!("{}-{nonce}", key(args, &cmd)?));
+    if variable("SKYFORGE_GRAPH_WRITES").as_deref() == Some(OsStr::new("checkpoint")) {
+        // A counter is meaningful inside this host only. Generate its tag
+        // after computing the rendezvous key shared by all clients.
+        cmd.env("SKYFORGE_CHECKPOINT_SESSION", nonce);
+    }
     fs::create_dir(&dir)?;
     let result = serve(&dir, &mut cmd);
     let _ = fs::remove_dir_all(&dir);
