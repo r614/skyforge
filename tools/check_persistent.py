@@ -491,10 +491,13 @@ def itoa(tree, fixture, *, body=False, logic=False):
     import scaling
     _, project, original, trees = scaling.load(fixture, scaling.environment(fixture))
     assert project == scaling.oss.PROJECTS["itoa"]
-    for name in ("Cargo.toml", "Cargo.lock", "skyforge.expected"):
+    for name in ("Cargo.toml", "Cargo.lock"):
         shutil.copyfile(trees[0] / name, tree / name)
-    for name in ("src", "tests"):
-        shutil.copytree(trees[0] / name, tree / name)
+    # Only the base source is checked against the pinned digest. The first
+    # editable checkout may contain a prior experiment or a partial edit.
+    # The first update creates its own expected value in this private copy.
+    shutil.copytree(fixture / "base" / "src", tree / "src")
+    shutil.copytree(trees[0] / "tests", tree / "tests")
     if body or logic:
         # Same library and test harness. Hold the returned literal fixed.
         # Change either two range bounds or an operator on the runtime bytes.

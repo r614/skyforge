@@ -20,6 +20,38 @@ import scaling
 BASE = Path(__file__).resolve().parents[1] / "docs/results/windows"
 
 
+class FixtureIsolation(unittest.TestCase):
+    def test_private_itoa_copy_starts_from_the_pinned_source(self):
+        from check_persistent import itoa
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            project = scaling.oss.PROJECTS["itoa"]
+            source = root / "base" / project.source
+            source.parent.mkdir(parents=True)
+            original = project.needle + "\n"
+            source.write_bytes(original.encode())
+            sibling = root / "a0"
+            (sibling / "src").mkdir(parents=True)
+            (sibling / "tests").mkdir()
+            for name in ("Cargo.toml", "Cargo.lock", project.source, "skyforge.expected"):
+                (sibling / name).write_bytes(b"prior edit")
+            tree = root / "trial"
+            tree.mkdir()
+            with (patch("scaling.load", return_value=({}, project, original, [sibling])),
+                  patch("scaling.environment", return_value={})):
+                update = itoa(tree, root)
+            self.assertFalse((tree / "skyforge.expected").exists())
+            update(0)
+            update(1)
+            self.assertEqual((tree / "skyforge.expected").read_text(), "0003e9")
+            self.assertEqual((sibling / project.source).read_bytes(), b"prior edit")
+            self.assertEqual((sibling / "skyforge.expected").read_bytes(), b"prior edit")
+            self.assertEqual(source.read_bytes(), original.encode())
+            (tree / project.source).write_bytes(b"local change")
+            with self.assertRaisesRegex(RuntimeError, "unexpected edit"):
+                update(2)
+
+
 class LinuxAccounting(unittest.TestCase):
     def test_linux_study_commands(self):
         with tempfile.TemporaryDirectory() as tmp:
