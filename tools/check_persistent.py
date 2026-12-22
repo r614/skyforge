@@ -460,23 +460,45 @@ def pinned_driver(root, env):
 
 
 def toolchain(exe, root, env):
-    # Let the installed rustup proxies select the real toolchain. Avoid any
-    # automatic installation when checking the nonmatching selection.
+    # Use the installed rustup and toolchain. Avoid automatic installation
+    # when checking the nonmatching selection.
     tree = root / "toolchain"
     tree.mkdir()
     (tree / "Cargo.toml").write_text(
         '[package]\nname="selection"\nversion="0.1.0"\nedition="2021"\n'
         '[workspace]\n[lib]\npath="lib.rs"\n')
     (tree / "lib.rs").write_text("#[test] fn test() {}")
-    proxy = Path(shutil.which("rustup")).parent
+    rustup = Path(shutil.which("rustup"))
     rustc = Path(subprocess.check_output(
-        [proxy / ("rustup" + SUFFIX), "which", "--toolchain", STABLE, "rustc"],
+        [rustup, "which", "--toolchain", STABLE, "rustc"],
         text=True).strip())
     sysroot = rustc.parent.parent
+    # A runner image can contain independent copies of rustup. Build both
+    # layouts using the actual proxy binary, without touching the installation.
+    proxy = root / "proxy"
+    proxy.mkdir()
+    local = proxy / ("rustup" + SUFFIX)
+    compiler = proxy / ("rustc" + SUFFIX)
+    shutil.copy2(rustup, local)
+    (proxy / ("cargo" + SUFFIX)).hardlink_to(local)
+    shutil.copy2(rustup, compiler)
     settings = dict(env, SKYFORGE_SESSION_TRACE="1", CARGO_HOME=str(root / "tool-home"),
                     RUSTUP_TOOLCHAIN=sysroot.name, RUSTUP_HOME=str(sysroot.parent.parent),
                     RUSTUP_AUTO_INSTALL="0", PATH=os.pathsep.join(map(str, [FOLDER, proxy, env["PATH"]])))
+    settings["LOCALAPPDATA" if os.name == "nt" else "HOME"] = str(root / "profile")
     run(["cargo", "generate-lockfile", "--offline"], tree, settings)
+    # An independent compiler must remain in control even if its bytes match.
+    _, log = run([exe, "test", "--no-run", "--lib"], tree, settings)
+    assert "session cycle=" not in log and "skyforge: metrics" in log, log
+    # Exercise the host's real proxies when they have a shared identity.
+    # Otherwise create that layout privately to test positive selection.
+    aliases = [rustup.with_name(name + SUFFIX) for name in ("cargo", "rustc")]
+    if all(path.is_file() and path.samefile(rustup) for path in aliases):
+        settings["PATH"] = os.pathsep.join(map(str, [FOLDER, rustup.parent, env["PATH"]]))
+    else:
+        print("Host rustup proxies do not share a file identity. Testing private hard links.")
+        compiler.unlink()
+        compiler.hardlink_to(local)
     for prefix in ([exe], ["cargo", "skyforge"]):
         cmd = [*prefix, "test", "--no-run", "--lib"]
         _, log = run(cmd, tree, settings)
@@ -486,8 +508,8 @@ def toolchain(exe, root, env):
     _, log = run([exe, "test", "--no-run", "--lib"], tree,
                  dict(settings, RUSTUP_TOOLCHAIN="missing-skyforge-test"), False)
     assert "missing-skyforge-test" in log and "session cycle=" not in log, log
-    print("Direct and Cargo subcommand resumed. An unavailable toolchain stayed unavailable.")
-    time.sleep(11)
+    run([exe, "session", "shutdown"], tree, settings, required_stdout="skipped 0 busy sessions")
+    print("Verified copied compiler fallback, linked rustup proxies and unavailable toolchain.")
 
 
 def itoa(tree, fixture, *, body=False, logic=False, mask=False):
