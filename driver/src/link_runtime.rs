@@ -73,6 +73,7 @@ pub(super) fn configure(config: &mut Config, trace: bool) {
     if opts.externs.get(&name).is_some() {
         return;
     }
+    let started = trace.then(std::time::Instant::now);
     let rlib = match prepare(&name, out) {
         Ok(rlib) => rlib,
         Err(error) => {
@@ -82,6 +83,12 @@ pub(super) fn configure(config: &mut Config, trace: bool) {
             return;
         }
     };
+    if let Some(started) = started {
+        eprintln!(
+            "skyforge: measurements runtime_check_us={}",
+            started.elapsed().as_micros()
+        );
+    }
     // Cargo must re-evaluate a harness when its runtime disappears, and
     // returning to ordinary Cargo must restore standard linking.
     let deployed = out.join(library(&name));
@@ -245,8 +252,18 @@ fn prepare(name: &str, out: &Path) -> io::Result<PathBuf> {
         return Err(invalid());
     }
     for path in [&rlib].into_iter().chain(import.iter()).chain([&dll]) {
+        let digest = fields.next().ok_or_else(invalid)?;
+        #[cfg(target_os = "linux")]
+        if path == &dll {
+            let dest = out.join(path.file_name().unwrap());
+            if dest.try_exists()? && env::var_os("SKYFORGE_STREAM_RUNTIME").is_none_or(|v| v != "0")
+            {
+                check_installed(path, &dest, digest)?;
+                continue;
+            }
+        }
         let data = fs::read(path)?;
-        if fields.next() != Some(&format!("{:x}", Sha256::digest(&data))) {
+        if digest != format!("{:x}", Sha256::digest(&data)) {
             return Err(invalid());
         }
         if path == &dll {
@@ -254,6 +271,37 @@ fn prepare(name: &str, out: &Path) -> io::Result<PathBuf> {
         }
     }
     Ok(rlib)
+}
+
+// The normal warm path. Check both files in full without allocating a
+// second runtime-sized buffer. Never replace a conflicting project file.
+#[cfg(target_os = "linux")]
+fn check_installed(source: &Path, dest: &Path, digest: &str) -> io::Result<()> {
+    let unexpected = || io::Error::other("unexpected runtime file in output directory");
+    let mut source = fs::File::open(source)?;
+    let meta = dest.symlink_metadata()?;
+    if !meta.is_file() || meta.len() != source.metadata()?.len() {
+        return Err(unexpected());
+    }
+    let mut deployed = fs::File::open(dest)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0; 32 * 1024];
+    let mut copy = [0; 32 * 1024];
+    loop {
+        let n = source.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        deployed.read_exact(&mut copy[..n])?;
+        if buf[..n] != copy[..n] {
+            return Err(unexpected());
+        }
+        hasher.update(&buf[..n]);
+    }
+    if deployed.read(&mut copy[..1])? != 0 || digest != format!("{:x}", hasher.finalize()) {
+        return Err(unexpected());
+    }
+    Ok(())
 }
 
 /// Private per-output copies let the executable run outside Cargo, avoid

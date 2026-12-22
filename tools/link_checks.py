@@ -60,7 +60,7 @@ def check(driver, toolchain, root, rounds, incremental, gnu_tools=False):
         ["rustup", "which", "--toolchain", toolchain, "cargo"], text=True).strip())
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(("RUSTC", "RUSTFLAGS", "CARGO_", "SKYFORGE_", "RUST_TEST_"))}
-    env.update(CARGO_HOME=str(root / "home"), RUSTC=str(driver),
+    env.update(CARGO_HOME=str(root / "home"), RUSTC=str(driver), CARGO_BUILD_JOBS="1",
                PATH=str(cargo.parent) + os.pathsep + env["PATH"],
                CARGO_INCREMENTAL="1", RUSTUP_TOOLCHAIN=toolchain, SKYFORGE_TRACE="1")
     if linux:
@@ -161,6 +161,9 @@ def check(driver, toolchain, root, rounds, incremental, gnu_tools=False):
                       wall_us=wall, runtime=imports_runtime)
         if not fresh and mode != "stock":
             result["link_us"] = int(re.findall(r"\blink_us=(\d+)", text)[-1])
+            checks = re.findall(r"\bruntime_check_us=(\d+)", text)
+            if checks:
+                result["runtime_check_us"] = int(checks[-1])
         if mode == "incremental":
             full = "performing full link" in text
             result.update(full_link=full, update=not full and "modules have changed" in text,
@@ -231,6 +234,27 @@ def check(driver, toolchain, root, rounds, incremental, gnu_tools=False):
     aux.write_text("pub fn verify() {}", encoding="ascii")
     edit("restored")
     run("split", target, "ordinary edit")
+    if linux:
+        # Keep the identity, length and timestamp. Verify the last byte
+        # is checked and that a foreign file never gets overwritten.
+        before = dll.stat()
+        data = bytearray(dll.read_bytes())
+        data[-1] ^= 1
+        dll.write_bytes(data)
+        os.utime(dll, ns=(before.st_atime_ns, before.st_mtime_ns))
+        edit("same size")
+        run("split", target, "conflict in final byte", conflicting=True)
+        if dll.read_bytes() != data:
+            raise RuntimeError("overwrote a modified runtime")
+        dll.unlink()
+        private = root / "private-copy"
+        private.write_bytes((runtime / dll.name).read_bytes())
+        dll.symlink_to(private)
+        edit("link")
+        run("split", target, "redirected runtime", conflicting=True)
+        if not dll.is_symlink():
+            raise RuntimeError("replaced a redirected runtime")
+        dll.unlink()
     dll.write_bytes(b"unexpected data")
     edit("invalid")
     run("split", target, "conflicting DLL", conflicting=True)
