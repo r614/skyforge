@@ -73,7 +73,12 @@ jobs:
       - run: python tools/check_persistent.py --probes-only
       - run: python tools/rustc.py --stable session-setup
       - run: python tools/check_session_shutdown.py
-      - run: python tools/check_session_reset.py
+      - name: Check reset with the compiler installed below the CLI
+        shell: bash
+        run: |
+          cargo +1.100.1 install --locked --path . --root target/installed
+          target/installed/bin/skyforge${{ matrix.suffix }} compiler install target/${{ runner.os == 'Windows' && 'partition' || 'experiment' }}/release
+          python tools/check_session_reset.py --launcher target/installed/bin/skyforge${{ matrix.suffix }}
       - run: python tools/check_reuse.py target/${{ runner.os == 'Windows' && 'partition' || 'experiment' }}/release/skyforge${{ matrix.suffix }} --resolution-only
       - run: python tools/check_macro_workers.py
       - run: python tools/check_archives.py

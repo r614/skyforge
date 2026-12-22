@@ -10,6 +10,7 @@ use std::{
 };
 
 const BUNDLE: Option<&str> = option_env!("SKYFORGE_BUNDLE_HOST");
+const INSTALLED: &str = concat!(".skyforge-compiler-", env!("CARGO_PKG_VERSION"));
 const MARKER: &str = "skyforge-partition-v2";
 const SESSION: &str = "skyforge-session-v3";
 const NATIVE_SESSION: &str = "skyforge-native-session-v1";
@@ -19,7 +20,7 @@ pub fn prepared() -> bool {
 }
 
 fn installed(exe: &Path) -> PathBuf {
-    exe.with_file_name(concat!(".skyforge-compiler-", env!("CARGO_PKG_VERSION")))
+    exe.with_file_name(INSTALLED)
 }
 
 fn component(exe: &Path) -> PathBuf {
@@ -82,14 +83,41 @@ fn binary(name: &str) -> String {
 }
 
 pub fn wrapper() -> io::Result<PathBuf> {
-    let path = env::current_exe()?;
-    Ok(
-        if direct() || path.file_stem() == Some(OsStr::new("skyforge-rustc")) {
-            path.with_file_name(binary("cargo-skyforge"))
-        } else {
-            path
-        },
-    )
+    env::current_exe().map(wrapper_path)
+}
+
+fn wrapper_path(mut exe: PathBuf) -> PathBuf {
+    match exe.file_stem().and_then(OsStr::to_str) {
+        Some("skyforge-rustc") => {
+            // A prepared tree keeps all binaries together. An installed driver
+            // lives one level below the CLI and its coordinator. Never search
+            // PATH or arbitrary ancestors for an executable to start.
+            if exe.parent().and_then(Path::file_name) == Some(OsStr::new(INSTALLED)) {
+                exe.pop();
+            }
+        }
+        Some("skyforge") => {}
+        _ => return exe,
+    }
+    exe.set_file_name(binary("cargo-skyforge"));
+    exe
+}
+
+#[test]
+fn coordinator_lives_beside_the_cli_in_both_layouts() {
+    let bin = Path::new("a path with spaces").join("bin");
+    let cli = bin.join(binary("skyforge"));
+    let wrapper = bin.join(binary("cargo-skyforge"));
+    let driver = binary("skyforge-rustc");
+    assert_eq!(wrapper_path(cli.clone()), wrapper);
+    assert_eq!(wrapper_path(wrapper.clone()), wrapper);
+    assert_eq!(wrapper_path(bin.join(&driver)), wrapper);
+    assert_eq!(wrapper_path(installed(&cli).join(&driver)), wrapper);
+    let other = bin.join(format!("{INSTALLED}-other"));
+    assert_eq!(
+        wrapper_path(other.join(driver)),
+        other.join(binary("cargo-skyforge"))
+    );
 }
 
 fn runtime() -> io::Result<PathBuf> {
