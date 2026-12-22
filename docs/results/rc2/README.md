@@ -7,6 +7,8 @@ measure which edits kept every downstream native object.
 improved arithmetic edit time but made the formatting loop slower.
 [Isolating one integer operation](scalar.md) kept every test object
 through arithmetic edits and measured the runtime cost of the extra call.
+The [mask and comparison checks](scalar.md#masks-and-comparison-thresholds)
+also cover changes in source positions and edits to two constants in one function.
 [Reusing diagnostic paths](compiler.md#reusing-public-paths-in-diagnostics)
 reduced frontend time and peak memory with mixed wall-time results.
 The [Windows memory report](windows-memory.md) measures private commit

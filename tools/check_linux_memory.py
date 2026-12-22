@@ -34,6 +34,8 @@ CASES = {
     "jobs-outline-split": ["--cargo-default-jobs", "--logic", "--outline", "--split-runtime"],
     "jobs-scalar": ["--cargo-default-jobs", "--logic", "--scalar"],
     "jobs-scalar-split": ["--cargo-default-jobs", "--logic", "--scalar", "--split-runtime"],
+    "jobs-mask": ["--cargo-default-jobs", "--mask"],
+    "jobs-mask-scalar": ["--cargo-default-jobs", "--mask", "--scalar"],
     "jobs-logic": ["--cargo-default-jobs", "--logic"],
     "jobs-no-paths": ["--cargo-default-jobs", "--logic", "--no-visible-paths"],
     "jobs-logic-data": ["--cargo-default-jobs", "--logic", "--literal-data"],

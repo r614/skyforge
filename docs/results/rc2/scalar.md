@@ -5,10 +5,13 @@ to invalidate the test object's machine code as well. Keeping that
 operation in a small private function let rustc retain **11 of 11**
 test objects through each edit. The library still compiles and the
 test still links. This is an opt-in [development experiment](../../driver.md#isolating-integer-operations).
-A call can slow down the generated program.
+A call can slow down the generated program. The [follow-up](#masks-and-comparison-thresholds)
+extends the experiment to masks and thresholds, and shows where
+source positions still cost a recompilation.
 
 ## Two simultaneous edits
 
+The first version handled operations on pairs of integer locals.
 Each row compares Cargo to a prepared `skyforge share test` session
 on the same two logical CPUs (6 and 12 on an i9-12900K). Cargo chose
 its own job count. Each copy had its own warm target. The harness
@@ -124,4 +127,85 @@ python3 tools/check_linux_memory.py --itoa target/rc2-itoa --cpus 6 12 --rounds 
 python tools/profile_processes.py --itoa target/rc2-itoa --logic --share --cpus 6 12 --rounds 4 --copies 2 --cargo-default-jobs --prime-first cargo
 python tools/profile_processes.py --itoa target/rc2-itoa --logic --share --cpus 6 12 --rounds 4 --copies 2 --cargo-default-jobs --prime-first cargo --scalar
 python tools/profile_processes.py --itoa target/rc2-itoa --logic --share --cpus 6 12 --rounds 4 --copies 2 --cargo-default-jobs --prime-first cargo --scalar --launcher target/rc2-scalar/skyforge.exe --development slots
+```
+
+## Masks and comparison thresholds
+
+The second version of the opt-in policy accepts a literal right operand
+and all six integer comparisons. It requires a typed reference to the
+private function in rustc's list of mentioned items and checks the
+constant value as well as the instruction and types. Changing the
+policy version invalidates the old Cargo unit and rustc history.
+
+### Changing a mask
+
+The two copies used the same setup as above. Instead of changing the
+operator, each edit changed the integer in `(a ^ 17) % 3` to one of 16,
+19 or 17. The harness checks that the resulting slice changed as
+expected. Each pair had four warm edit waves. These measurements use
+the new [worker memory settings](windows-memory.md).
+
+| System and policy | Wall ms, Cargo → Skyforge | Speedup | CPU ms | Peak MiB | Retained MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [WSL2, automatic](v2-pair-linux.jsonl) | 147 → 119 | 1.23× | 279 → 209 | 92 → 81 | 0 → 21 |
+| [WSL2, scalar](v2-pair-linux.jsonl) | 158 → 74 | 2.15× | 296 → 132 | 91 → 84 | 0 → 21 |
+| [Windows, scalar](v2-pair-win.jsonl) | 523 → 258 | 2.02× | 914 → 445 | 380 → 361 | 0 → 34 |
+| [Windows, scalar and development links](v2-slots-win.jsonl) | 535 → 245 | 2.18× | 945 → 414 | 372 → 382 | 0 → 33 |
+
+Windows measures sampled private commit in the Job. Private working
+set peaked at 138 → 63 MiB for scalar and 138 → 60 MiB with the
+development linker. The second pair required 11 MiB more peak
+commit than Cargo. These are separately primed runs.
+
+WSL2 measures cgroup peak charge and
+sampled retained anonymous memory. In the scalar arm peak anonymous
+memory went from 70 to 52 MiB, while the peak sum of process RSS
+rose from 320 to 426 MiB. Shared pages can appear in several processes.
+The peak charge for scalar was 3 MiB higher than for automatic.
+
+### Where the edit time went
+
+Each cell compares the automatic prepared compiler with scalar in
+one checkout, using four warm edits. These traces measure the test
+compiler except for overall command wall time. Phase medians need
+not sum to the median wall time.
+
+| System | Wall ms | Frontend ms | Submit ms | Join ms | Link ms | Compiler CPU ms | Retained test objects |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [Windows](v2-mask-win.jsonl) | 289 → 220 | 29.4 → 29.7 | 55.0 → 12.4 | 42.8 → 12.4 | 51.5 → 50.9 | 156 → 86 | 9/10 → 11/11 |
+| [WSL2](v2-mask-linux.jsonl) | 106 → 63 | 12.1 → 12.2 | 29.6 → 3.8 | 17.6 → 0.1 | 15.2 → 14.5 | 62 → 22 | 9/10 → 11/11 |
+
+Most of the savings came from downstream code generation. On WSL2
+the library compiler's own CPU time rose from 16.3 to 17.7 ms.
+Every edit still needed a link.
+
+### Code and runtime checks
+
+The [Windows](v2-shapes-win.jsonl) and [WSL2](v2-shapes-linux.jsonl)
+probes compile a consumer with ordinary rustc, check two different
+masks in the same block, compare values on either side of the
+threshold and inspect the four actual calls in optimized MIR.
+Same-width edits and a reversion retained all eight consumer objects.
+Removing a space retained seven. Increasing `1_234` to `10_000`
+also retained seven. Rustc can still invalidate work when source
+positions move. [Windows](v2-modes-win.jsonl) and
+[WSL2](v2-modes-linux.jsonl) also passed the mode-switching checks.
+
+Repeating the original operator runtime loop with this version
+(8 samples of 524,288 iterations each), the edited path slowed from
+4.24 to 4.49 ms on Windows and from 5.38 to 5.48 ms on WSL2.
+The ordinary formatting path went from 2.72 to 2.69 ms on Windows
+and from 2.67 to 2.70 ms on WSL2. These execution measurements
+apply to the operator fixture. They do not measure mask performance.
+
+Use the same prerequisites as above. Run `check_scalar.py` and
+`check_literal_data.py` again, then run the applicable commands separately.
+
+```sh
+python tools/profile_edit.py --itoa target/rc2-itoa --cpus 6 12 --mask --modes auto scalar
+# Linux
+python3 tools/check_linux_memory.py --itoa target/rc2-itoa --cpus 6 12 --rounds 4 --cases jobs-mask jobs-mask-scalar
+# Windows
+python tools/profile_processes.py --itoa target/rc2-itoa --mask --share --cpus 6 12 --rounds 4 --copies 2 --cargo-default-jobs --prime-first cargo --scalar
+python tools/profile_processes.py --itoa target/rc2-itoa --mask --share --cpus 6 12 --rounds 4 --copies 2 --cargo-default-jobs --prime-first cargo --scalar --launcher target/experiment/release/skyforge.exe --development slots
 ```

@@ -1,0 +1,45 @@
+{"operator": "+", "factored": 3, "objects": 8, "retained": 0, "verified_pairs": 49}
+{"operator": "^", "factored": 3, "objects": 8, "retained": 8, "verified_pairs": 49}
+{"operator": "|", "factored": 3, "objects": 8, "retained": 8, "verified_pairs": 49}
+{"operator": "-", "factored": 3, "objects": 8, "retained": 8, "verified_pairs": 49}
+{"operator": "&", "factored": 3, "objects": 8, "retained": 8, "verified_pairs": 49}
+{"operator": "*", "factored": 3, "objects": 8, "retained": 8, "verified_pairs": 49}
+{"operator": "+", "factored": 3, "objects": 8, "retained": 8, "verified_pairs": 49}
+{"comparison": "<", "revision": 0, "masks": [43690, 48059], "threshold": 1234, "factored": 4, "calls": 4, "objects": 8, "retained": 0, "verified_limits": 8}
+{"comparison": ">", "revision": 1, "masks": [43691, 48057], "threshold": 1235, "factored": 4, "calls": 4, "objects": 8, "retained": 8, "verified_limits": 8}
+{"comparison": "<=", "revision": 2, "masks": [43692, 48055], "threshold": 1236, "factored": 4, "calls": 4, "objects": 8, "retained": 8, "verified_limits": 8}
+{"comparison": ">=", "revision": 3, "masks": [43693, 48053], "threshold": 1237, "factored": 4, "calls": 4, "objects": 8, "retained": 8, "verified_limits": 8}
+{"comparison": "==", "revision": 4, "masks": [43694, 48051], "threshold": 1238, "factored": 4, "calls": 4, "objects": 8, "retained": 8, "verified_limits": 8}
+{"comparison": "!=", "revision": 5, "masks": [43695, 48049], "threshold": 1239, "factored": 4, "calls": 4, "objects": 8, "retained": 8, "verified_limits": 8}
+{"comparison": "<", "revision": 6, "masks": [43690, 48059], "threshold": 1234, "factored": 4, "calls": 4, "objects": 8, "retained": 8, "verified_limits": 8}
+{"comparison": "<", "revision": 7, "masks": [43690, 48059], "threshold": 1234, "factored": 2, "calls": 4, "objects": 8, "retained": 7, "verified_limits": 8}
+{"comparison": "<", "revision": 8, "masks": [43690, 48059], "threshold": 10000, "factored": 1, "calls": 4, "objects": 8, "retained": 7, "verified_limits": 8}
+{"control": "ordinary", "factored": 0}
+{"control": "old_marker", "factored": 0}
+{"control": "extra_metadata", "factored": 0}
+{"control": "checked", "factored": 0}
+{"control": "debug", "factored": 0}
+{"control": "active_attribute", "factored": 2}
+{"control": "removed_generic", "factored": 0}
+{"control": "invalid_or_shadowed", "factored": 1}
+{"control": "overload", "factored": 0}
+{"control": "multi", "factored": 2}
+{"diagnostic": "types", "checked": true}
+{"diagnostic": "overflow", "checked": true}
+{"diagnostic": "division", "checked": true}
+{"mode": "ordinary", "step": 1, "calls": 524288, "regular_ns": 2878100, "edited_ns": 4339600, "image": 138752}
+{"mode": "scalar", "step": 1, "calls": 524288, "regular_ns": 3173300, "edited_ns": 4280400, "image": 138752}
+{"mode": "scalar", "step": 2, "calls": 524288, "regular_ns": 2674800, "edited_ns": 4550600, "image": 138752}
+{"mode": "ordinary", "step": 2, "calls": 524288, "regular_ns": 2631800, "edited_ns": 4179400, "image": 138752}
+{"mode": "ordinary", "step": 3, "calls": 524288, "regular_ns": 2727300, "edited_ns": 4238300, "image": 138752}
+{"mode": "scalar", "step": 3, "calls": 524288, "regular_ns": 2603800, "edited_ns": 4697200, "image": 138752}
+{"mode": "scalar", "step": 4, "calls": 524288, "regular_ns": 2706300, "edited_ns": 4924900, "image": 138752}
+{"mode": "ordinary", "step": 4, "calls": 524288, "regular_ns": 2718100, "edited_ns": 4236100, "image": 138752}
+{"mode": "ordinary", "step": 5, "calls": 524288, "regular_ns": 2581100, "edited_ns": 4008800, "image": 138752}
+{"mode": "scalar", "step": 5, "calls": 524288, "regular_ns": 2700500, "edited_ns": 4394500, "image": 138752}
+{"mode": "scalar", "step": 6, "calls": 524288, "regular_ns": 2655100, "edited_ns": 4467900, "image": 138752}
+{"mode": "ordinary", "step": 6, "calls": 524288, "regular_ns": 2738200, "edited_ns": 4511400, "image": 138752}
+{"mode": "ordinary", "step": 7, "calls": 524288, "regular_ns": 4426000, "edited_ns": 4236100, "image": 138752}
+{"mode": "scalar", "step": 7, "calls": 524288, "regular_ns": 2713300, "edited_ns": 4445100, "image": 138752}
+{"mode": "scalar", "step": 8, "calls": 524288, "regular_ns": 2586700, "edited_ns": 4502500, "image": 138752}
+{"mode": "ordinary", "step": 8, "calls": 524288, "regular_ns": 2644300, "edited_ns": 4257200, "image": 138752}

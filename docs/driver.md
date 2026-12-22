@@ -603,27 +603,31 @@ has its own tracked Cargo and rustc metadata. Unset both variables
 to restore ordinary compilation.
 
 The [preparation pass](../driver/src/library/scalar/prepare.rs) considers
-simple `+`, `-`, `*`, `^`, `|` and `&` expressions inside generic functions
-and inherent methods. It leaves the expression in place for normal
-name resolution, type checking, lints and optimization. Each suggested
-helper is local to a separate block. At most four sites per function
+simple integer arithmetic (`+`, `-`, `*`), bitwise operations (`^`, `|`, `&`)
+and comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`) inside generic functions
+and inherent methods. The right operand can be another local or a
+plain integer literal, including a mask or comparison threshold.
+Rustc checks and optimizes the original expression. Each proposed
+helper is private to a separate block. At most four sites per function
 and 32 per crate get candidates. The existing workspace library checks
-apply. Debug info, overflow checks, debug assertions, coverage and
-profile instrumentation disable this pass.
+apply. Debug info, overflow checks, debug assertions, sanitizers,
+coverage and profile instrumentation disable this pass.
 
 The [MIR provider](../driver/src/library/scalar.rs) requires the
-helper to consist of one total integer instruction on its arguments
-and a return. Only an identical operation on locals of that concrete
-integer type in the original optimized MIR can become a call.
-If either check fails, rustc keeps the original instructions.
+helper to consist of one total integer instruction and a return.
+Rustc must have recorded the typed helper reference before
+optimization. The pass checks the exact operation, integer type,
+result type and any constant operand against the optimized MIR of
+the generic caller. A failed check leaves the instructions alone.
 Rustc owns the helper's symbol, incremental dependencies and code
 generation. `scalar_candidates` and `factored` in the trace count
 proposals and newly computed replacements separately.
 
 The [two-copy experiment](results/rc2/scalar.md) kept all the
-downstream native objects across arithmetic edits. A frequently
-executed helper can make the program slower. Leave this option
-off for production builds and performance validation.
+downstream native objects across arithmetic and same-width mask
+edits. Changes in source positions can still invalidate objects.
+A frequently executed helper can make the program slower. Leave
+this option off for production builds and performance validation.
 
 ### Isolating an edited function
 

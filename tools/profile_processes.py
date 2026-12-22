@@ -194,7 +194,7 @@ def profile(root, args):
         project, selection, edits = "itoa", ("--test", "test"), []
         for tree in trees:
             tree.mkdir()
-            edits.append(itoa(tree, args.itoa.resolve(), body=args.body, logic=args.logic))
+            edits.append(itoa(tree, args.itoa.resolve(), body=args.body, logic=args.logic, mask=args.mask))
     env.update(SKYFORGE_JOBS=str(args.copies), RUST_TEST_THREADS="1")
     first = args.prime_first or ("cargo" if args.fixture else "skyforge")
     # Comparing prepared modes needs different source and target roots to
@@ -207,7 +207,7 @@ def profile(root, args):
         shutil.copytree(home / "registry/index", other_home / "registry/index")
         for tree in controls:
             tree.mkdir()
-            edits.append(itoa(tree, args.itoa.resolve(), body=args.body, logic=args.logic))
+            edits.append(itoa(tree, args.itoa.resolve(), body=args.body, logic=args.logic, mask=args.mask))
         copies[control] = (controls, other_home)
     observers = {}
     scopes = ExitStack()
@@ -329,7 +329,7 @@ def profile(root, args):
                                           share=args.share and prepared, objects=sharing,
                                           workers=(args.workers or "auto") if name == "skyforge" else (
                                               "auto" if prepared else None),
-                                          body=args.body, logic=args.logic,
+                                          body=args.body, logic=args.logic, mask=args.mask,
                                           cargo_default_jobs=args.cargo_default_jobs,
                                           outline=args.outline and name == "skyforge",
                                           scalar=args.scalar and name == "skyforge",
@@ -390,6 +390,7 @@ if __name__ == "__main__":
     fixtures = parser.add_mutually_exclusive_group(required=True)
     fixtures.add_argument("--itoa", type=Path)
     edit = parser.add_mutually_exclusive_group()
+    edit.add_argument("--mask", action="store_true", help="edit a mask on a byte of the itoa result")
     edit.add_argument("--logic", action="store_true", help="change arithmetic on runtime bytes in the itoa probe")
     edit.add_argument("--body", action="store_true", help="edit slice bounds in the itoa probe")
     parser.add_argument("--cargo-default-jobs", action="store_true",
@@ -445,8 +446,8 @@ if __name__ == "__main__":
     parser.add_argument("--literal-data", action="store_true", help="store returned text and eligible slice bounds in the defining library")
     parser.add_argument("--imports", action="store_true", help="co-locate a generic definition with its sole importer")
     args = parser.parse_args()
-    if (args.body or args.logic) and not args.itoa:
-        parser.error("--body and --logic require --itoa")
+    if (args.body or args.logic or args.mask) and not args.itoa:
+        parser.error("--body, --logic and --mask require --itoa")
     if args.compare_skyforge and (not args.itoa or not args.share or args.run_tests):
         parser.error("--compare-skyforge requires --itoa --share with separate correctness checks")
     if (args.prime_first == "cargo" and args.compare_skyforge) or (

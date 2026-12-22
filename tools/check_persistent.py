@@ -488,7 +488,7 @@ def toolchain(exe, root, env):
     time.sleep(11)
 
 
-def itoa(tree, fixture, *, body=False, logic=False):
+def itoa(tree, fixture, *, body=False, logic=False, mask=False):
     import scaling
     _, project, original, trees = scaling.load(fixture, scaling.environment(fixture))
     assert project == scaling.oss.PROJECTS["itoa"]
@@ -499,16 +499,22 @@ def itoa(tree, fixture, *, body=False, logic=False):
     # The first update creates its own expected value in this private copy.
     shutil.copytree(fixture / "base" / "src", tree / "src")
     shutil.copytree(trees[0] / "tests", tree / "tests")
-    if body or logic:
+    if body or logic or mask:
         # Same library and test harness. Hold the returned literal fixed.
-        # Change either two range bounds or an operator on the runtime bytes.
+        # Change only the range, operator or integer mask on each edit.
         with (tree / project.tests).open("a", encoding="utf-8") as tests:
             tests.write('\n#[test] fn fixed_branch() { '
                         'assert_eq!(itoa::Buffer::new().format(63085124u64), "fixed"); }\n')
 
         def change(n):
             start = n % 3
-            if logic:
+            if mask:
+                # The first byte is '5'. (53 ^ n) % 3 yields 0, 1, 2.
+                value = (17, 16, 19)[start]
+                selection = ("let a = string.as_bytes()[0] as usize; "
+                             f"let offset = (a ^ {value}) % 3; "
+                             "return &string[offset..offset + 6];")
+            elif logic:
                 # For '5' and '4' the sum, xor and or are 105, 1 and 53.
                 # Their residues are 0, 1 and 2. No literal endpoints change.
                 op = ("+", "^", "|")[start]

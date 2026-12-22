@@ -50,6 +50,19 @@ class FixtureIsolation(unittest.TestCase):
             (tree / project.source).write_bytes(b"local change")
             with self.assertRaisesRegex(RuntimeError, "unexpected edit"):
                 update(2)
+            masks = root / "masks"
+            masks.mkdir()
+            (sibling / project.tests).write_bytes(b"")
+            with (patch("scaling.load", return_value=({}, project, original, [sibling])),
+                  patch("scaling.environment", return_value={})):
+                change = itoa(masks, root, mask=True)
+            for i in range(4):
+                change(i)
+                mask = (17, 16, 19)[i % 3]
+                self.assertIn(f"(a ^ {mask})", (masks / project.source).read_text())
+                offset = (ord("5") ^ mask) % 3
+                self.assertEqual((masks / "skyforge.expected").read_bytes(), b"54123789"[offset:offset + 6])
+            self.assertEqual(source.read_bytes(), original.encode())
 
 
 class LinuxAccounting(unittest.TestCase):

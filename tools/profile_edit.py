@@ -119,7 +119,7 @@ def profile(root, args):
     for mode in args.modes:
         tree = root / mode
         tree.mkdir()
-        update = itoa(tree, args.itoa.resolve(), body=args.body, logic=args.logic)
+        update = itoa(tree, args.itoa.resolve(), body=args.body, logic=args.logic, mask=args.mask)
         env = dict(environment(), SKYFORGE_SESSION_TRACE="1", CARGO_INCREMENTAL="1",
                    CARGO_HOME=str(home), SKYFORGE_PORT=port)
         if args.self_profile:
@@ -234,7 +234,7 @@ def profile(root, args):
                 if mode in SCALAR:
                     row["scalar_candidates"] = sum(numbers(log, "scalar_candidates"))
                     row["factored"] = sum(numbers(log, "factored"))
-                    if args.logic:
+                    if args.logic or args.mask:
                         assert row["factored"] == 1, log[-2800:]
                 row["typed_ranges"] = sum(numbers(log, "typed_ranges"))
                 if mode in DATA:
@@ -258,7 +258,7 @@ def profile(root, args):
                 observed = sorted(set(map(int, re.findall(r"\blogical_\w+=(\d+)", log))))
                 if args.cpus and os.name == "nt":
                     assert observed and set(observed) <= set(args.cpus), observed
-                print(json.dumps(dict(mode=mode, edit=n, body=args.body, logic=args.logic, cpus_seen=observed, **row)), flush=True)
+                print(json.dumps(dict(mode=mode, edit=n, body=args.body, logic=args.logic, mask=args.mask, cpus_seen=observed, **row)), flush=True)
                 samples[mode].append(row)
             history[mode] = current
     for mode, rows in samples.items():
@@ -271,6 +271,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--itoa", required=True, type=Path)
     edit = parser.add_mutually_exclusive_group()
+    edit.add_argument("--mask", action="store_true", help="edit a mask on a byte of the itoa result")
     edit.add_argument("--logic", action="store_true", help="change arithmetic on runtime bytes in the itoa probe")
     edit.add_argument("--body", action="store_true", help="edit slice bounds and keep the returned literal fixed")
     parser.add_argument("--modes", nargs="+", default=["one", "auto"],

@@ -23,45 +23,71 @@ pub(super) fn install(providers: &mut queries::Providers) {
     }
 }
 
-// The only admissible helper body is one total integer operation
-// on its two arguments, written straight to the return place. Match
-// the actual instruction after all normal checks, never its spelling.
-// Projected places, unchecked operations, overflow tuples, floats and
-// overloaded calls all fall through.
+// Require a total primitive operation and an unprojected local result.
+// A literal operand is part of the instruction's identity. The two
+// operands must have exactly the same concrete integer type, even when
+// the result is a bool. Reject checked or unchecked overflow operations.
 #[derive(PartialEq)]
 struct Operation<'tcx> {
     kind: mir::BinOp,
-    ty: rustc_middle::ty::Ty<'tcx>,
+    input: rustc_middle::ty::Ty<'tcx>,
+    immediate: Option<mir::Const<'tcx>>,
 }
 
 impl<'tcx> Operation<'tcx> {
-    fn read(
-        body: &mir::Body<'tcx>,
-        stmt: &mir::Statement<'tcx>,
-    ) -> Option<(Self, [mir::Local; 3])> {
+    fn read(body: &mir::Body<'tcx>, stmt: &mir::Statement<'tcx>, helper: bool) -> Option<Self> {
         let mir::StatementKind::Assign(pair) = &stmt.kind else {
             return None;
         };
         let (dst, mir::Rvalue::BinaryOp(op, args)) = &**pair else {
             return None;
         };
-        use mir::BinOp::*;
-        if !matches!(op, Add | Sub | Mul | BitXor | BitOr | BitAnd) {
-            return None;
-        }
-        let left = args.0.place()?.as_local()?;
-        let right = args.1.place()?.as_local()?;
         let out = dst.as_local()?;
-        let ty = body.local_decls[out].ty;
-        if !ty.is_integral() || body.local_decls[left].ty != ty || body.local_decls[right].ty != ty
-        {
+        let left = args.0.place()?.as_local()?;
+        if helper && (out != mir::RETURN_PLACE || left.as_u32() != 1) {
             return None;
         }
-        Some((Self { kind: *op, ty }, [out, left, right]))
+        let input = body.local_decls[left].ty;
+        let result = body.local_decls[out].ty;
+        use mir::BinOp::*;
+        let valid_output = match op {
+            Add | Sub | Mul | BitXor | BitOr | BitAnd => result == input,
+            Eq | Ne | Lt | Le | Gt | Ge => result.is_bool(),
+            _ => false,
+        };
+        if !input.is_integral() || !valid_output {
+            return None;
+        }
+        let immediate = match &args.1 {
+            mir::Operand::Constant(c) => {
+                let mir::Const::Val(_, ty) = c.const_ else {
+                    return None;
+                };
+                if ty != input || (helper && body.arg_count != 1) {
+                    return None;
+                }
+                c.const_.try_to_scalar_int()?;
+                Some(c.const_)
+            }
+            arg => {
+                let right = arg.place()?.as_local()?;
+                if body.local_decls[right].ty != input
+                    || (helper && (body.arg_count != 2 || right.as_u32() != 2))
+                {
+                    return None;
+                }
+                None
+            }
+        };
+        Some(Self {
+            kind: *op,
+            input,
+            immediate,
+        })
     }
 
     fn helper(body: &mir::Body<'tcx>) -> Option<Self> {
-        if body.basic_blocks.len() != 1 || body.arg_count != 2 {
+        if body.tainted_by_errors.is_some() || body.basic_blocks.len() != 1 {
             return None;
         }
         let block = &body.basic_blocks[mir::START_BLOCK];
@@ -71,8 +97,7 @@ impl<'tcx> Operation<'tcx> {
         if !matches!(block.terminator().kind, mir::TerminatorKind::Return) {
             return None;
         }
-        let (instruction, places) = Self::read(body, stmt)?;
-        (places.map(|place| place.as_u32()) == [0, 1, 2]).then_some(instruction)
+        Self::read(body, stmt, true)
     }
 
     fn find(&self, body: &mir::Body<'tcx>, span: Span) -> Option<(mir::BasicBlock, usize)> {
@@ -84,7 +109,7 @@ impl<'tcx> Operation<'tcx> {
                 // The optimized span may include the surrounding parentheses.
                 // It only selects a site. Both typed operations must match.
                 if stmt.source_info.span.contains(span)
-                    && Self::read(body, stmt).is_some_and(|(instruction, _)| instruction == *self)
+                    && Self::read(body, stmt, false).as_ref() == Some(self)
                 {
                     return Some((bb, n));
                 }
@@ -125,10 +150,12 @@ fn helper(tcx: TyCtxt<'_>, stmt: &hir::Stmt<'_>) -> Option<LocalDefId> {
 
 fn optimized<'tcx>(tcx: TyCtxt<'tcx>, id: LocalDefId) -> &'tcx mir::Body<'tcx> {
     let body = ORIGINAL.get().unwrap()(tcx, id);
-    if !matches!(
-        tcx.def_kind(id),
-        hir::def::DefKind::Fn | hir::def::DefKind::AssocFn
-    ) {
+    if body.tainted_by_errors.is_some()
+        || !matches!(
+            tcx.def_kind(id),
+            hir::def::DefKind::Fn | hir::def::DefKind::AssocFn
+        )
+    {
         return body;
     }
     let Some(source) = tcx.hir_maybe_body_owned_by(id) else {
@@ -137,14 +164,26 @@ fn optimized<'tcx>(tcx: TyCtxt<'tcx>, id: LocalDefId) -> &'tcx mir::Body<'tcx> {
     let hir::ExprKind::Block(block, _) = source.value.kind else {
         return body;
     };
+    let Some(items) = body.mentioned_items.as_deref() else {
+        return body;
+    };
     let mut changes = Vec::new();
     for stmt in block.stmts {
         let Some(leaf) = helper(tcx, stmt) else { break };
+        if !tcx.generics_of(id).own_requires_monomorphization() {
+            return body;
+        }
         let Some(instruction) = Operation::helper(tcx.optimized_mir(leaf)) else {
             continue;
         };
         if let Some((bb, n)) = instruction.find(body, stmt.span) {
-            changes.push((bb, n, leaf));
+            // Only call a function rustc recorded before its MIR passes.
+            let span = body.basic_blocks[bb].statements[n].source_info.span;
+            let func = mir::Operand::function_handle(tcx, leaf.to_def_id(), &[], span);
+            let mentioned = mir::MentionedItem::Fn(func.ty(body, tcx));
+            if items.iter().any(|item| item.node == mentioned) {
+                changes.push((bb, n, func));
+            }
         }
     }
     if changes.is_empty() {
@@ -161,7 +200,7 @@ fn optimized<'tcx>(tcx: TyCtxt<'tcx>, id: LocalDefId) -> &'tcx mir::Body<'tcx> {
     // debug annotations to the continuation without changing scopes.
     let mut updated = body.clone();
     let blocks = updated.basic_blocks.as_mut();
-    for (bb, n, leaf) in changes.into_iter().rev() {
+    for (bb, n, func) in changes.into_iter().rev() {
         let block = &mut blocks[bb];
         let rest = block.statements.split_off(n + 1);
         let stmt = block.statements.pop().unwrap();
@@ -177,13 +216,16 @@ fn optimized<'tcx>(tcx: TyCtxt<'tcx>, id: LocalDefId) -> &'tcx mir::Body<'tcx> {
             std::mem::replace(&mut block.after_last_stmt_debuginfos, stmt.debuginfos);
         let index = blocks.push(next);
         let span = stmt.source_info.span;
-        let func = mir::Operand::function_handle(tcx, leaf.to_def_id(), &[], span);
         blocks[bb].terminator = Some(mir::Terminator {
             source_info: stmt.source_info,
             attributes: Default::default(),
             kind: mir::TerminatorKind::Call {
                 func,
-                args: Box::new([a, b].map(|node| Spanned { node, span })),
+                args: if matches!(b, mir::Operand::Constant(_)) {
+                    Box::new([Spanned { node: a, span }])
+                } else {
+                    Box::new([a, b].map(|node| Spanned { node, span }))
+                },
                 destination,
                 target: Some(index),
                 // helper() proved a single non-panicking primitive operation

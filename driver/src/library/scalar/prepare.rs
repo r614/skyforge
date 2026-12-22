@@ -4,6 +4,7 @@ use super::{FN, TAG};
 use crate::literal::{expression, primitive};
 use rustc_ast::{
     ast::*,
+    token,
     visit::{self, Visitor},
 };
 use rustc_data_structures::fx::FxHashMap;
@@ -20,8 +21,14 @@ pub(in crate::library) fn enabled(sess: &Session, attrs: &[Attribute]) -> bool {
         && !sess.instrument_coverage()
         && !opts.cg.profile_generate.enabled()
         && opts.cg.profile_use.is_none()
+        && opts.cg.profile_sample_use.is_none()
         && !opts.cg.linker_plugin_lto.enabled()
-        && opts.unstable_opts.sanitizer.is_empty()
+        && opts.unstable_opts.instrument_xray.is_none()
+        && matches!(
+            opts.unstable_opts.instrument_mcount,
+            rustc_session::config::InstrumentMcount::Disabled
+        )
+        && sess.sanitizers().is_empty()
         && attrs
             .iter()
             .all(|a| a.has_name(sym::no_std) || allowed(sess, a))
@@ -66,12 +73,36 @@ fn allowed(sess: &Session, a: &Attribute) -> bool {
     })
 }
 
+struct Site {
+    span: Span,
+    op: BinOp,
+    ty: Symbol,
+    immediate: Option<token::Lit>,
+}
+
+// Never add an overflowing literal or a trivially out-of-range
+// comparison to the private function. Assume the narrowest pointer
+// width for the syntax check. The actual MIR type still has to match.
+fn max_value(name: Symbol) -> Option<u128> {
+    Some(match name {
+        sym::u8 => u8::MAX as u128,
+        sym::u16 | sym::usize => u16::MAX as u128,
+        sym::u32 => u32::MAX as u128,
+        sym::u64 => u64::MAX as u128,
+        sym::i8 => i8::MAX as u128,
+        sym::i16 | sym::isize => i16::MAX as u128,
+        sym::i32 => i32::MAX as u128,
+        sym::i64 => i64::MAX as u128,
+        _ => return None,
+    })
+}
+
 // These are syntactic hints, not type inference. A shadowed local or
 // type can yield a bad candidate. Both actual MIR types must agree.
 #[derive(Default)]
 struct Candidates {
     hints: FxHashMap<Symbol, Symbol>,
-    sites: Vec<(Span, BinOp, Symbol)>,
+    sites: Vec<Site>,
 }
 
 impl Candidates {
@@ -85,22 +116,8 @@ impl Candidates {
         let Some(Ident { name, .. }) = path.as_single_argless_ident() else {
             return;
         };
-        if matches!(
-            name,
-            sym::usize
-                | sym::u32
-                | sym::u64
-                | sym::i32
-                | sym::i64
-                | sym::u16
-                | sym::i16
-                | sym::u8
-                | sym::i8
-                | sym::isize
-        ) {
-            if self.hints.len() < 64 {
-                self.hints.insert(id.name, name);
-            }
+        if self.hints.len() < 64 && max_value(name).is_some() {
+            self.hints.insert(id.name, name);
         }
     }
 
@@ -110,6 +127,47 @@ impl Candidates {
         };
         let id = path.as_single_argless_ident()?;
         self.hints.get(&id.name).copied()
+    }
+
+    fn site(&self, expr: &Expr) -> Option<Site> {
+        let ExprKind::Binary(op, x, y) = &expr.kind else {
+            return None;
+        };
+        use BinOpKind::*;
+        if !op.node.is_comparison() && !matches!(op.node, Add | Sub | Mul | BitXor | BitOr | BitAnd)
+        {
+            return None;
+        }
+        let ty = self.ty(x)?;
+        let immediate = if self.ty(y) == Some(ty) {
+            None
+        } else {
+            let ExprKind::Lit(lit) = y.kind else {
+                return None;
+            };
+            if !y.attrs.is_empty()
+                || y.span.from_expansion()
+                || lit.kind != token::LitKind::Integer
+                || lit.suffix.is_some_and(|s| s != ty)
+            {
+                return None;
+            }
+            let LitKind::Int(n, _) = LitKind::from_token_lit(lit).ok()? else {
+                return None;
+            };
+            let max = max_value(ty)?;
+            let n = n.get();
+            if n > max || (op.node.is_comparison() && (n == 0 || n == max)) {
+                return None;
+            }
+            Some(lit)
+        };
+        Some(Site {
+            span: expr.span,
+            op: *op,
+            ty,
+            immediate,
+        })
     }
 }
 
@@ -131,22 +189,8 @@ impl<'a> Visitor<'a> for Candidates {
         if expr.span.from_expansion() || !expr.attrs.is_empty() || self.sites.len() >= 4 {
             return;
         }
-        if let ExprKind::Binary(op, x, y) = &expr.kind {
-            if matches!(
-                op.node,
-                BinOpKind::Add
-                    | BinOpKind::Sub
-                    | BinOpKind::Mul
-                    | BinOpKind::BitXor
-                    | BinOpKind::BitOr
-                    | BinOpKind::BitAnd
-            ) {
-                if let Some(ty) = self.ty(x) {
-                    if self.ty(y) == Some(ty) {
-                        self.sites.push((expr.span, *op, ty));
-                    }
-                }
-            }
+        if let Some(site) = self.site(expr) {
+            self.sites.push(site);
         }
         if !matches!(expr.kind, ExprKind::Closure(..) | ExprKind::ConstBlock(..)) {
             visit::walk_expr(self, expr);
@@ -165,19 +209,23 @@ pub(in crate::library) fn prepare(f: &mut Fn, budget: &mut usize) {
     let n = c.sites.len();
     *budget -= n;
     if n > 0 {
-        let mut stmts = c
-            .sites
-            .into_iter()
-            .map(|(span, op, ty)| declaration(span, op, ty))
-            .collect::<Vec<_>>();
+        let mut stmts = c.sites.into_iter().map(declaration).collect::<Vec<_>>();
         stmts.extend(std::mem::take(&mut block.stmts));
         block.stmts = stmts.into_iter().collect();
     }
 }
 
-// Equivalent to let _ = { fn op(x: u32, y: u32) -> u32 { x ^ y } op };
-// A separate block hides the item from local name resolution.
-fn declaration(span: Span, op: BinOp, ty: Symbol) -> Stmt {
+// Equivalent to let _: fn(u32, u32) -> u32 = { fn op(...) { ... } op };
+// A separate block hides the item from local name resolution. Coerce
+// to a function pointer so rustc records the reference in MentionedItems
+// before optimizations, even if the original expression later disappears.
+fn declaration(site: Site) -> Stmt {
+    let Site {
+        span,
+        op,
+        ty,
+        immediate,
+    } = site;
     let id = DUMMY_NODE_ID;
     let ident = |name: &str| Ident::new(Symbol::intern(name), span);
     let pat = |name| {
@@ -199,7 +247,16 @@ fn declaration(span: Span, op: BinOp, ty: Symbol) -> Stmt {
     };
     let x = "__sf#x";
     let y = "__sf#y";
-    let body = expression(span, ExprKind::Binary(op, path(x), path(y)));
+    let rhs = match immediate {
+        Some(lit) => expression(span, ExprKind::Lit(lit)),
+        None => path(y),
+    };
+    let output = if op.node.is_comparison() {
+        sym::bool
+    } else {
+        ty
+    };
+    let body = expression(span, ExprKind::Binary(op, path(x), rhs));
     let block = |stmts| {
         Box::new(Block {
             stmts,
@@ -216,8 +273,10 @@ fn declaration(span: Span, op: BinOp, ty: Symbol) -> Stmt {
             header: FnHeader::default(),
             span,
             decl: Box::new(FnDecl {
-                inputs: [param(x), param(y)].into_iter().collect(),
-                output: FnRetTy::Ty(primitive(span, ty)),
+                inputs: std::iter::once(param(x))
+                    .chain(immediate.is_none().then(|| param(y)))
+                    .collect(),
+                output: FnRetTy::Ty(primitive(span, output)),
             }),
         },
         body: Some(block([item(StmtKind::Expr(body))].into_iter().collect())),
@@ -225,6 +284,17 @@ fn declaration(span: Span, op: BinOp, ty: Symbol) -> Stmt {
         define_opaque: None,
         eii_impl: None,
     };
+    let pointer = Box::new(Ty {
+        id,
+        span,
+        kind: TyKind::FnPtr(Box::new(FnPtrTy {
+            safety: Safety::Default,
+            ext: Extern::None,
+            generic_params: Default::default(),
+            decl: f.sig.decl.clone(),
+            decl_span: span,
+        })),
+    });
     let decl = Item {
         attrs: Default::default(),
         id,
@@ -248,7 +318,7 @@ fn declaration(span: Span, op: BinOp, ty: Symbol) -> Stmt {
         id,
         span,
         pat: pat(TAG),
-        ty: None,
+        ty: Some(pointer),
         kind: LocalKind::Init(init),
         attrs: Default::default(),
         super_: None,

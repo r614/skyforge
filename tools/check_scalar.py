@@ -9,7 +9,7 @@ from check_persistent import FOLDER, SUFFIX, cargo, environment, products, run
 from profile_edit import limit_cpus, numbers
 
 HASH = "-Cmetadata=0123456789abcdef"
-MARKER = "-Cmetadata=skyforge_scalar_v1"
+MARKER = "-Cmetadata=skyforge_scalar_v2"
 COMMON = ["--edition=2021", "-Ccodegen-units=8", "-Copt-level=3"]
 API = r"""
 #![deny(warnings)]
@@ -76,6 +76,80 @@ pub fn plain(a: u32, b: u32) -> u32 { a + b }
 """
 
 
+# Vary two masks in one block independently. A match on type and opcode
+# alone could substitute the wrong constant. Keep the stock consumer unchanged.
+THRESHOLDS = r"""
+#![no_std]
+#![deny(warnings)]
+pub fn masks<T>(x: u32) -> (u32, u32) {
+    let a = x ^ 0xAAAAu32;
+    let b = x ^ 0xBBBBu32;
+    (a, b)
+}
+pub fn check<T>(x: i32) -> bool { x CMP 1_234 }
+pub fn compare<T>(x: u32, y: u32) -> bool { x CMP y }
+"""
+VERIFY_MASKS = r"""
+fn main() {
+    let mut args = std::env::args().skip(1);
+    let a: u32 = args.next().unwrap().parse().unwrap();
+    let b: u32 = args.next().unwrap().parse().unwrap();
+    let k: i32 = args.next().unwrap().parse().unwrap();
+    let op = args.next().unwrap();
+    macro_rules! test {
+        ($x:expr, $y:expr) => { match op.as_str() {
+            "<" => $x < $y, ">" => $x > $y, "<=" => $x <= $y,
+            ">=" => $x >= $y, "==" => $x == $y, "!=" => $x != $y,
+            _ => unreachable!()
+        } };
+    }
+    for i in [i32::MIN, -1, 0, 1, k - 1, k, k + 1, i32::MAX] {
+        let x = std::hint::black_box(i);
+        let y = x as u32;
+        assert_eq!(api::masks::<u8>(y), (y ^ a, y ^ b));
+        assert_eq!(api::masks::<()>(y), (y ^ a, y ^ b));
+        assert_eq!(api::check::<()>(x), test!(x, k));
+        assert_eq!(api::compare::<()>(y, k as u32), test!(y, k as u32));
+    }
+}
+"""
+
+
+def masks(tree, source, command, consume, env):
+    (tree / "consumer.rs").write_text(VERIFY_MASKS)
+    old = {}
+    # Keep source width fixed for six operators and a reversion.
+    # Then remove padding and edit a constant across a digit boundary.
+    for index, spelling in enumerate(("< ", "> ", "<=", ">=", "==", "!=", "< ", "<", "<")):
+        op = spelling.strip()
+        i = index % 6 if index < 7 else 0
+        a, b, limit = 0xAAAA + i, 0xBBBB - 2 * i, 1234 + i
+        if index == 8:
+            limit = 10000
+        source.write_text(THRESHOLDS.replace("CMP", spelling).replace("AAAA", f"{a:04X}")
+                          .replace("BBBB", f"{b:04X}").replace("1_234", f"{limit:_}"))
+        _, log = run(command, tree, env)
+        count = sum(numbers(log, "factored"))
+        # The trace only counts providers that rustc actually executed.
+        # The mask function is unchanged in the last two revisions.
+        assert (count == 4 if index < 7 else count <= 2), (op, count, log[-1500:])
+        # Inspect the actual optimized bodies too, including cached queries.
+        mir = (tree / "api.mir").read_text()
+        calls = mir.count("::__skyforge_scalar(copy ")
+        assert calls == 4, (op, count, calls)
+        run(consume, tree, env)
+        run([tree / ("consumer" + SUFFIX), str(a), str(b), str(limit), op], tree, env)
+        unit, = (tree / "consumer-inc").glob("consumer-*")
+        native = {k: v for k, v in products(unit).items() if k.endswith(".o")}
+        kept = sum(old.get(k) == v for k, v in native.items())
+        assert native
+        if 0 < index < 7:
+            assert kept == len(native), (op, kept, len(native))
+        print(json.dumps(dict(comparison=op, revision=index, masks=[a, b], threshold=limit, factored=count, calls=calls,
+                              objects=len(native), retained=kept, verified_limits=8)), flush=True)
+        old = native
+
+
 def check(tree, driver, compiler, env):
     source = tree / "api.rs"
     (tree / "consumer.rs").write_text(CONSUMER)
@@ -98,6 +172,8 @@ def check(tree, driver, compiler, env):
                               verified_pairs=49)), flush=True)
         old = native
 
+    masks(tree, source, command, consume, env)
+
     def control(name, flags, expected):
         _, log = run([*base, *flags], tree, env)
         factored = sum(numbers(log, "factored"))
@@ -106,10 +182,25 @@ def check(tree, driver, compiler, env):
 
     source.write_text(API.replace("OP", "^"))
     control("ordinary", [HASH], 0)
+    control("old_marker", ["-Cmetadata=skyforge_scalar_v1", HASH], 0)
     control("extra_metadata", [MARKER, HASH, "-Cmetadata=more"], 0)
     control("checked", [MARKER, HASH, "-Coverflow-checks=yes"], 0)
     control("debug", [MARKER, HASH, "-Cdebuginfo=2"], 0)
     control("active_attribute", [MARKER, HASH, '--cfg=feature="special"'], 2)
+    source.write_text("pub fn removed<#[cfg(any())] T>(x:u32, y:u32) -> u32 { x ^ y }")
+    control("removed_generic", [MARKER, HASH], 0)
+    source.write_text("""
+        #![allow(overflowing_literals, unused_comparisons)]
+        pub fn truncated<T>(x: u8) -> u8 { x ^ 257 }
+        pub fn endpoint<T>(x: u8) -> bool { x <= 255 }
+        pub fn zero<T>(x: u32) -> bool { x >= 0 }
+        pub fn bad_hint<T>(x: u8) -> (u8, u64) {
+            let a = x ^ 3;
+            let x = u64::from(x);
+            (a, x ^ 31)
+        }
+    """)
+    control("invalid_or_shadowed", [MARKER, HASH], 1)
     source.write_text(OVERLOAD)
     control("overload", [MARKER, HASH], 0)
     (tree / "consumer.rs").write_text(
