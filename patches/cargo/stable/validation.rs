@@ -127,7 +127,12 @@ impl Start {
             if env::var_os("SKYFORGE_SESSION_TRACE").is_some() {
                 eprintln!("skyforge: pinned session driver");
             }
-        } else if env::var_os("SKYFORGE_STREAM_DRIVER").as_deref() == Some("1".as_ref()) {
+        } else if env::var_os("SKYFORGE_STREAM_DRIVER")
+            .map_or(cfg!(target_os = "linux"), |mode| mode == "1")
+        {
+            // The executable dwarfs the manifests. On Linux the reusable
+            // validation buffer can leave a driver-sized allocation in
+            // each Cargo host. Stream the same bytes on every check.
             guard.streamed_compiler = Some(hash_compiler(&guard.compiler)?);
         } else {
             let compiler = guard.compiler.clone();

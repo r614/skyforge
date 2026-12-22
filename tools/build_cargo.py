@@ -61,6 +61,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--stable", action="store_true", help="build the opt-in stable session executable")
     parser.add_argument("--jobs", type=int, default=1)
+    parser.add_argument("--vendored-openssl", action="store_true",
+                        help="build Cargo with its vendored OpenSSL feature")
     args = parser.parse_args()
     if not 1 <= args.jobs <= 256:
         parser.error("--jobs must be in 1..256")
@@ -92,7 +94,8 @@ def main():
                RUSTC_WORKSPACE_WRAPPER="", PATH=str(cargo.parent) + os.pathsep + env["PATH"])
     target = source / "target"
     subprocess.run([cargo, "build", "--locked", "--release", "--bin", "cargo",
-                    "--target-dir", target, "--jobs", str(args.jobs)],
+                    "--target-dir", target, "--jobs", str(args.jobs),
+                    *(["--features", "vendored-openssl"] if args.vendored_openssl else [])],
                    env=env, cwd=source, check=True)
     binary = target / "release" / ("cargo" + SUFFIX)
     info = subprocess.check_output([binary, "-Vv"], env=env, text=True)

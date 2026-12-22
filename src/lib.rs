@@ -8,6 +8,9 @@ mod config;
 mod explain;
 mod persistent;
 mod pressure;
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub use pressure::worker_retention_limit;
 mod protocol;
 #[cfg(windows)]
 mod resources;

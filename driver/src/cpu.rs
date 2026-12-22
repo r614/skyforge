@@ -6,8 +6,24 @@ pub fn report(phase: &str) {
     if let Some((user, kernel)) = sample() {
         eprintln!("skyforge: measurements user_{phase}_us={user} kernel_{phase}_us={kernel}");
     }
+    #[cfg(target_os = "linux")]
+    if matches!(phase, "prelink" | "end") {
+        extern crate libc;
+        // The compiler waits for the linker command and its children.
+        // Differences exclude children reaped on previous requests.
+        if let Some((user, kernel)) = usage(libc::RUSAGE_CHILDREN) {
+            eprintln!(
+                "skyforge: measurements children_{phase}_us={}",
+                user + kernel
+            );
+        }
+    }
     #[cfg(windows)]
     location(phase);
+    #[cfg(target_os = "linux")]
+    if let Some(bytes) = super::worker::retained() {
+        eprintln!("skyforge: measurements anon_swap_{phase}_bytes={bytes}");
+    }
 }
 
 // The logical processor is relative to its processor group. These are
@@ -51,14 +67,19 @@ fn sample() -> Option<(u64, u64)> {
 }
 
 #[cfg(unix)]
-#[allow(unsafe_code)]
 fn sample() -> Option<(u64, u64)> {
     extern crate libc;
+    usage(libc::RUSAGE_SELF)
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn usage(who: std::ffi::c_int) -> Option<(u64, u64)> {
+    extern crate libc;
     let mut value = std::mem::MaybeUninit::<libc::rusage>::uninit();
-    // SAFETY: getrusage initializes the rusage output on success. RUSAGE_SELF
-    // includes all compiler threads without charging the external linker.
+    // SAFETY: getrusage initializes the rusage output on success.
     let usage = unsafe {
-        if libc::getrusage(libc::RUSAGE_SELF, value.as_mut_ptr()) != 0 {
+        if libc::getrusage(who, value.as_mut_ptr()) != 0 {
             return None;
         }
         value.assume_init()

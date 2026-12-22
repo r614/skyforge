@@ -452,13 +452,15 @@ fn session_command(
         .env("SKYFORGE_SESSION_DRIVER", "1")
         .env("SKYFORGE_TEST_RUNTIME", if split { "1" } else { "0" })
         .env("SKYFORGE_BUILD", std::process::id().to_string());
-    for (key, value) in [
-        ("SKYFORGE_RUSTC_WORKERS", "2"),
-        ("SKYFORGE_NATIVE_SCHEDULE", "1"),
-    ] {
-        if variable(key).is_none() {
-            cmd.env(key, value);
-        }
+    // On glibc Linux the prepared Cargo chooses the default once it
+    // has resolved the actual job count from the CLI and project config.
+    if !cfg!(all(target_os = "linux", target_env = "gnu"))
+        && variable("SKYFORGE_RUSTC_WORKERS").is_none()
+    {
+        cmd.env("SKYFORGE_RUSTC_WORKERS", "2");
+    }
+    if variable("SKYFORGE_NATIVE_SCHEDULE").is_none() {
+        cmd.env("SKYFORGE_NATIVE_SCHEDULE", "1");
     }
     if variable("CARGO_INCREMENTAL").is_none() && variable("CARGO_BUILD_INCREMENTAL").is_none() {
         cmd.env("CARGO_INCREMENTAL", "1");

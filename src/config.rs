@@ -44,8 +44,8 @@ fn config_dirs() -> Result<Vec<PathBuf>, ()> {
 }
 
 // Automatic sessions substitute a compiler driver. Don't try to emulate
-// Cargo's config merging. Accept only empty files or a plain rustc-wrapper
-// setting, and defer everything else to the ordinary Cargo path.
+// Cargo's config merging. A plain job count cannot select another compiler.
+// Let Cargo resolve it, including precedence across files and the CLI.
 pub fn automatic_session() -> bool {
     for key in ["RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER"] {
         if let Some(value) = crate::variable(key) {
@@ -75,17 +75,48 @@ pub fn automatic_session() -> bool {
 }
 
 fn session_config(text: &str) -> bool {
-    let lines = text
-        .trim_start_matches('\u{feff}')
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#') && *l != "[build]");
-    let mut entries = lines.peekable();
-    if entries.peek().is_none() {
-        return true;
+    let mut in_build = false;
+    let mut jobs = false;
+    let mut has_wrapper = false;
+    for line in text.trim_start_matches('\u{feff}').lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(tail) = line.strip_prefix("[build]") {
+            let tail = tail.trim_start();
+            if in_build || jobs || has_wrapper || !(tail.is_empty() || tail.starts_with('#')) {
+                return false;
+            }
+            in_build = true;
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            return false;
+        };
+        let key = if in_build {
+            key.trim()
+        } else if let Some((prefix, name)) = key.split_once('.') {
+            if prefix.trim() != "build" {
+                return false;
+            }
+            name.trim()
+        } else {
+            return false;
+        };
+        match key {
+            "jobs" if !jobs => {
+                let count = value.split('#').next().unwrap_or_default().trim();
+                if !count.parse::<i32>().is_ok_and(|n| n != 0) {
+                    return false;
+                }
+                jobs = true;
+            }
+            "rustc-wrapper" if !has_wrapper => has_wrapper = true,
+            _ => return false,
+        }
     }
-    entries.count() == 1
-        && wrapper(text)
+    !has_wrapper
+        || wrapper(text)
             .ok()
             .flatten()
             .is_some_and(|v| named(&v).is_some())
@@ -199,6 +230,28 @@ mod tests {
             "# comment\n[build]\nrustc-wrapper='sccache'"
         ));
         assert!(session_config("build.rustc-wrapper = 'sccache'"));
+        assert!(session_config("[build] # local\njobs=1 # serial"));
+        assert!(session_config("build.jobs = 2"));
+        assert!(session_config(
+            "build . jobs = -1\nbuild.rustc-wrapper='sccache'"
+        ));
+        assert!(session_config("[build]\nrustc-wrapper='sccache'\njobs=1"));
+        for config in [
+            "[build]\njobs = 1\nrustc = 'custom'",
+            "[build]\njobs=1\nrustc-wrapper='custom'",
+            "[build]\njobs=1\njobs=2",
+            "[build]\njobs=1\n[env]\nRUSTC='custom'",
+            "[build]\njobs=1\nrustc-wrapper='sccache'\nrustc-wrapper='other'",
+            "[build]\njobs=0",
+            "[build]\njobs='1'",
+            "[build]\njobs=2 + 1",
+            "[build] trailing\njobs=1",
+            "build.jobs=1\ninclude='custom.toml'",
+            "other.jobs=1",
+            "jobs=1",
+        ] {
+            assert!(!session_config(config), "{config}");
+        }
         assert!(!session_config("[build]\nrustc = 'driver'"));
         assert!(!session_config(
             "[build]\nrustc-wrapper='sccache'\nrustc = 'driver'"

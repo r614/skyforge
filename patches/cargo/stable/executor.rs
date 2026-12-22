@@ -34,6 +34,7 @@ pub(super) struct Pool {
     cache_protocol: OnceLock<bool>,
     cache_paths: AtomicUsize,
     slots: Vec<Slot>,
+    compact: bool,
     spawned: AtomicUsize,
     reused: AtomicUsize,
     fallback: AtomicUsize,
@@ -139,13 +140,30 @@ impl Pool {
             !std::env::vars_os().any(|(key, _)| reserved(&key)),
             "reserved Skyforge registry environment variable"
         );
-        let limit = bcx
+        let configured = bcx
             .gctx
             .get_env("SKYFORGE_RUSTC_WORKERS")
             .ok()
             .map(|n| n.parse::<usize>())
-            .transpose()?
-            .unwrap_or(0);
+            .transpose()?;
+        let managed = cfg!(all(target_os = "linux", target_env = "gnu"))
+            && bcx.gctx.get_env_os("SKYFORGE_SESSION_DRIVER") == Some("1".as_ref());
+        // Two simultaneous copies on a two-CPU allocation peaked above
+        // Cargo with just the worker limit or just the thread limits.
+        // Keep the normal policy for larger allocations and explicit
+        // worker choices. Cargo still controls unit-level parallelism.
+        let compact = managed
+            && configured.is_none()
+            && (bcx.jobs() == 1
+                || bcx.jobs() == 2
+                    && std::thread::available_parallelism().is_ok_and(|n| n.get() <= 2));
+        let limit = configured.unwrap_or(if compact {
+            1
+        } else if managed {
+            2
+        } else {
+            0
+        });
         ensure!(limit <= 8, "SKYFORGE_RUSTC_WORKERS must be in 0..=8");
         let driver = std::env::current_exe()?
             .with_file_name(format!("skyforge-rustc{}", std::env::consts::EXE_SUFFIX));
@@ -212,6 +230,7 @@ impl Pool {
                 .clone()
                 .filter(|_| bcx.rustc().skyforge_sccache),
             slots,
+            compact,
             trace,
             spawned: AtomicUsize::new(0),
             reused: AtomicUsize::new(0),
@@ -388,6 +407,25 @@ impl Executor for Pool {
                 .any(|(key, value)| value.is_some() && reserved(OsStr::new(key))),
             "reserved Skyforge registry environment variable"
         );
+        // Limit backend overlap for local jobs on small allocations.
+        // Respect explicit limits and external wrappers.
+        let mut capped;
+        let cmd = if self.compact
+            && cmd.get_program() == self.driver.as_os_str()
+            && !target.is_custom_build()
+            && !target.proc_macro()
+            && cmd.get_env("CARGO_PRIMARY_PACKAGE").as_deref() == Some(OsStr::new("1"))
+        {
+            capped = cmd.clone();
+            for key in ["SKYFORGE_BACKEND_JOBS", "SKYFORGE_LLD_JOBS"] {
+                if cmd.get_env(key).is_none() {
+                    capped.env(key, "1");
+                }
+            }
+            &capped
+        } else {
+            cmd
+        };
         // A busy slot never blocks a concurrent compilation. It can only
         // belong to the same package, target and mode.
         if let Some((slot, identity)) = self.identity(cmd, id, target, mode)

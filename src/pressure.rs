@@ -21,15 +21,31 @@ fn system() -> Option<(u64, u64, u64, u64)> {
     Some((total, idle, ram, available))
 }
 
-// A parent cgroup may be tighter than a leaf with memory.max=max.
-// Read only the broker's own v2 hierarchy. Non-standard mounts and v1
-// continue to use host telemetry. Keep the lowest headroom percentage.
 #[cfg(any(target_os = "linux", test))]
 fn cgroup_memory(
     mount: &std::path::Path,
     membership: &str,
     mut headroom: (u64, u64),
 ) -> Option<(u64, u64)> {
+    // For scheduling, take the lowest headroom percentage.
+    visit_limits(mount, membership, false, |limit, free| {
+        if u128::from(free) * u128::from(headroom.0) < u128::from(headroom.1) * u128::from(limit) {
+            headroom = (limit, free);
+        }
+    })?;
+    Some(headroom)
+}
+
+// A parent cgroup may be tighter than a leaf with memory.max=max.
+// Read only the process's own v2 hierarchy. Non-standard mounts and v1
+// continue to use host telemetry.
+#[cfg(any(target_os = "linux", test))]
+fn visit_limits(
+    mount: &std::path::Path,
+    membership: &str,
+    include_high: bool,
+    mut visit: impl FnMut(u64, u64),
+) -> Option<()> {
     use std::{fs, path::Component};
     let path = membership.lines().find_map(|s| s.strip_prefix("0::/"))?;
     let mut leaf = mount.to_owned();
@@ -47,7 +63,13 @@ fn cgroup_memory(
                 .parse::<u64>()
                 .ok()
         };
-        let Some(limit) = read("memory.max") else {
+        let mut limit = read("memory.max");
+        if include_high {
+            if let Some(high) = read("memory.high") {
+                limit = Some(limit.map_or(high, |max| max.min(high)));
+            }
+        }
+        let Some(limit) = limit else {
             continue;
         };
         let Some(used) = read("memory.current") else {
@@ -62,14 +84,41 @@ fn cgroup_memory(
             })
             .unwrap_or(0);
         let free = limit.saturating_sub(used.saturating_sub(reclaim));
-        if limit > 0
-            && u128::from(free) * u128::from(headroom.0)
-                < u128::from(headroom.1) * u128::from(limit)
-        {
-            headroom = (limit, free);
+        if limit > 0 || include_high {
+            visit(limit, free);
         }
     }
-    Some(headroom)
+    Some(())
+}
+
+// A successful compiler can retire without changing the build result.
+// Leave space for active compiles and the other seven possible slots.
+// Do not retain workers while a group risks throttling or the scheduler
+// would halve concurrency due to low available memory.
+#[cfg(any(target_os = "linux", test))]
+fn idle_limit(total: u64, free: u64) -> u64 {
+    if free < total.div_ceil(10) {
+        0
+    } else {
+        free / 8
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn worker_retention_limit() -> Option<u64> {
+    let (total, free) = host_memory(&std::fs::read_to_string("/proc/meminfo").ok()?)?;
+    let mut limit = idle_limit(total.checked_mul(1024)?, free.checked_mul(1024)?);
+    if let Ok(group) = std::fs::read_to_string("/proc/self/cgroup") {
+        let _ = visit_limits(
+            std::path::Path::new("/sys/fs/cgroup"),
+            &group,
+            true,
+            |m, f| {
+                limit = limit.min(idle_limit(m, f));
+            },
+        );
+    }
+    Some(limit)
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -85,6 +134,12 @@ fn parse(stat: &str, mem: &str) -> Option<(u64, u64, u64, u64)> {
         *tick = fields.next()?.parse().ok()?;
     }
     let total = ticks.into_iter().try_fold(0u64, u64::checked_add)?;
+    let (ram, available) = host_memory(mem)?;
+    Some((total, ticks[3].checked_add(ticks[4])?, ram, available))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn host_memory(mem: &str) -> Option<(u64, u64)> {
     let kb = |key: &str| {
         mem.lines()
             .find_map(|l| l.strip_prefix(key))?
@@ -93,12 +148,7 @@ fn parse(stat: &str, mem: &str) -> Option<(u64, u64, u64, u64)> {
             .parse::<u64>()
             .ok()
     };
-    Some((
-        total,
-        ticks[3].checked_add(ticks[4])?,
-        kb("MemTotal:")?,
-        kb("MemAvailable:")?,
-    ))
+    Some((kb("MemTotal:")?, kb("MemAvailable:")?))
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
@@ -312,7 +362,26 @@ mod tests {
             Some((8192, 10))
         );
         assert_eq!(cgroup_memory(&dir, "0::/../leaf", (8192, 10)), None);
+        // memory.high applies to idle workers even with no hard limit.
+        fs::write(dir.join("leaf/memory.high"), "512").unwrap();
+        fs::write(dir.join("leaf/memory.current"), "256").unwrap();
+        let mut limits = Vec::new();
+        visit_limits(&dir, "0::/leaf", true, |m, f| limits.push(idle_limit(m, f))).unwrap();
+        assert_eq!(limits, [32, 0]);
+        // The scheduler still uses the containing group's hard limit.
+        assert_eq!(
+            cgroup_memory(&dir, "0::/leaf", (8192, 4096)),
+            Some((1024, 64))
+        );
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn idle_workers_yield_under_pressure() {
+        assert_eq!(idle_limit(1000, 99), 0);
+        assert_eq!(idle_limit(1000, 100), 12);
+        assert_eq!(idle_limit(0, 0), 0);
+        assert_eq!(idle_limit(u64::MAX, u64::MAX), u64::MAX / 8);
     }
 
     #[test]

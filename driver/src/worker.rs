@@ -44,7 +44,7 @@ fn retained() -> Option<usize> {
 }
 
 #[cfg(target_os = "linux")]
-fn retained() -> Option<usize> {
+pub(super) fn retained() -> Option<usize> {
     // Reading status avoids walking every mapping at the end of each edit.
     // Require both counters, including a zero swap count, to retain a worker.
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
@@ -63,8 +63,61 @@ use rustc_data_structures::profiling::get_resident_set_size as retained;
 #[path = "eligibility.rs"]
 mod eligibility;
 
-// Return unused heap regions only between complete rustc invocations.
-// This never evicts live pages or changes the process working set limits.
+// One policy per immutable worker command. Nothing is set in the
+// project's environment, including the environment observed by env!().
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+static TRIM_BEFORE_LINK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[allow(unsafe_code)]
+pub fn configure() {
+    extern crate libc;
+    TRIM_BEFORE_LINK.store(
+        env::var_os("SKYFORGE_TRIM_WORKERS").is_none_or(|v| v == "link"),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    // glibc can create a new arena for every short-lived compiler
+    // thread. Avoid serializing allocation in highly parallel workers.
+    let single = match env::var_os("SKYFORGE_WORKER_ARENAS") {
+        Some(value) => value == "1",
+        None => std::thread::available_parallelism().is_ok_and(|n| n.get() <= 2),
+    };
+    if !single
+        || [
+            "MALLOC_ARENA_MAX",
+            "MALLOC_ARENA_TEST",
+            "GLIBC_TUNABLES",
+            "LD_PRELOAD",
+            "LD_AUDIT",
+        ]
+        .iter()
+        .any(|name| env::var_os(name).is_some())
+        || !std::fs::read_dir("/proc/self/task").is_ok_and(|mut tasks| {
+            tasks.next().is_some_and(|t| t.is_ok()) && tasks.next().is_none()
+        })
+    {
+        return;
+    }
+    // SAFETY: glibc documents mallopt as an initialization-only call.
+    // This runs in the single entry thread before the signal handler,
+    // rustc or LLVM can start any threads.
+    let applied = unsafe { libc::mallopt(libc::M_ARENA_MAX, 1) };
+    if env::var_os("SKYFORGE_TRACE").is_some() {
+        eprintln!("skyforge: worker arena_limit_applied={applied}");
+    }
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub fn before_link() {
+    // The global type context is gone. Return its free pages before
+    // launching the external linker. A one-shot compiler never opts in.
+    if TRIM_BEFORE_LINK.load(std::sync::atomic::Ordering::Relaxed) {
+        release_free_pages();
+    }
+}
+
+// Only return free allocator blocks. This never evicts live pages or
+// changes the process working set limits.
 #[cfg(windows)]
 #[allow(unsafe_code)]
 fn release_free_pages() {
@@ -95,6 +148,39 @@ fn release_free_pages() {
     unsafe { libc::malloc_trim(0) };
 }
 
+fn idle_usage(keep: bool) -> Option<usize> {
+    #[cfg(windows)]
+    if keep && env::var_os("SKYFORGE_TRIM_WORKERS").as_deref() == Some("1".as_ref()) {
+        release_free_pages();
+    }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    if keep {
+        match env::var_os("SKYFORGE_TRIM_WORKERS") {
+            Some(mode) if mode == "1" || mode == "link" => release_free_pages(),
+            None => {
+                // Check the small-worker floor before walking the heap.
+                let bytes = retained()?;
+                if bytes <= 6 * 1024 * 1024 {
+                    return Some(bytes);
+                }
+                release_free_pages();
+            }
+            _ => {}
+        }
+    }
+    #[cfg(not(any(windows, all(target_os = "linux", target_env = "gnu"))))]
+    let _ = keep;
+    retained()
+}
+
+fn retention_limit() -> usize {
+    #[cfg(target_os = "linux")]
+    if let Some(limit) = cargo_skyforge::worker_retention_limit() {
+        return limit.min(MAX_RETAINED as u64) as usize;
+    }
+    MAX_RETAINED
+}
+
 // Each 'R' reruns the original invocation. Cargo drains both pipes until the
 // NUL delimiter and matching status byte. JSON strings escape embedded NULs.
 // A missing marker (e.g. ICE) must fail the request. Only 2 permits fallback.
@@ -112,15 +198,9 @@ pub fn serve(args: &[String], native: bool) -> io::Result<ExitCode> {
             2
         } else {
             let (code, reusable) = super::compile(args, None, native, true);
-            #[cfg(any(windows, all(target_os = "linux", target_env = "gnu")))]
-            if reusable
-                && request < REQUESTS
-                && code == ExitCode::SUCCESS
-                && env::var_os("SKYFORGE_TRIM_WORKERS").as_deref() == Some("1".as_ref())
-            {
-                release_free_pages();
-            }
-            let bytes = retained();
+            let keep = reusable && request < REQUESTS && code == ExitCode::SUCCESS;
+            let limit = if keep { retention_limit() } else { 0 };
+            let bytes = idle_usage(limit > 0);
             if env::var_os("SKYFORGE_TRACE").is_some() {
                 let metric = if cfg!(windows) {
                     "private_bytes"
@@ -130,13 +210,13 @@ pub fn serve(args: &[String], native: bool) -> io::Result<ExitCode> {
                     "rss_bytes"
                 };
                 eprintln!(
-                    "skyforge: worker request={request} {metric}={}",
+                    "skyforge: worker request={request} {metric}={} worker_limit_bytes={limit}",
                     bytes.unwrap_or_default()
                 );
             }
             if code != ExitCode::SUCCESS {
                 1
-            } else if !reusable || request == REQUESTS || bytes.is_none_or(|n| n > MAX_RETAINED) {
+            } else if limit == 0 || bytes.is_none_or(|n| n > limit) {
                 3
             } else {
                 0
