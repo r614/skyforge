@@ -124,6 +124,41 @@ def retained_objects(home):
     return result
 
 
+class PeerHistory:
+    """Keep private Cargo targets warm, but re-seed just the second binary."""
+    def __init__(self, home, name):
+        self.home = home.resolve(strict=True)
+        pattern = f"skyforge/v3/copies-*/unit-*/base-cwd-v1/{name}-*"
+        self.baseline, = self.home.glob(pattern)
+        self.unit = self.baseline.parent.parent
+        self.producer, = self.unit.glob("tree-*.cwd-v1")
+        self.peer = None
+
+    def observe(self):
+        peer, = set(self.unit.glob("tree-*.cwd-v1")) - {self.producer}
+        if self.peer is not None and self.peer != peer:
+            raise RuntimeError("peer history changed identity")
+        self.peer = peer
+        pinned = products(self.baseline)
+        current = products(peer / self.baseline.name)
+        objects = {k: v for k, v in current.items() if k.endswith(".o")}
+        return dict(objects=len(objects),
+                    linked=sum(v == pinned.get(k) for k, v in objects.items()),
+                    identical=sum(k in pinned and v[3] == pinned[k][3] for k, v in objects.items()))
+
+    def refork(self, wave):
+        # Only the two disposable copies have access to this store.
+        # The previous command and the runtime oracle are both finished.
+        # Preserve each previous history until the trial directory expires.
+        saved = self.home / f"saved-peer-{wave}"
+        if (self.peer is None or self.peer.resolve(strict=True) != self.peer
+                or not self.peer.is_relative_to(self.home)
+                or self.peer.parent != self.unit or self.peer == self.producer
+                or saved.exists() or saved.is_symlink()):
+            raise RuntimeError("refusing to move an unexpected peer history")
+        self.peer.rename(saved)
+
+
 def project_copies(root, args, env, trees):
     import scaling
     fixture = args.fixture.resolve()
@@ -200,6 +235,8 @@ def profile(root, args):
         env["CARGO_HOME"] = str(home)
     if args.fixture:
         project, selection, edits = project_copies(root, args, env, trees)
+        if args.refork_peer and project != "ripgrep":
+            raise ValueError("--refork-peer requires the ripgrep binary fixture")
     else:
         project, selection, edits = "itoa", ("--test", "test"), []
         for tree in trees:
@@ -226,6 +263,7 @@ def profile(root, args):
                 tree.mkdir()
                 edits.append(itoa(tree, args.itoa.resolve(), body=args.body, logic=args.logic, mask=args.mask))
         copies[control] = (controls, other_home)
+    histories = {}
     environments = {}
     observers = {}
     scopes = ExitStack()
@@ -288,6 +326,8 @@ def profile(root, args):
                 settings["SKYFORGE_PIN_DRIVER"] = "0"
             if name == "skyforge" and args.capture_tests:
                 settings["SKYFORGE_CAPTURE_TESTS"] = "1"
+            if args.compare_archives:
+                settings["SKYFORGE_RELATIVE_ARCHIVES"] = "1" if name == "skyforge" else "0"
             environments[name] = settings
             exe = cargo(settings) if name == "cargo" else args.launcher.resolve()
             command = [exe, "test", "--release", "--frozen", *selection]
@@ -298,7 +338,8 @@ def profile(root, args):
             timeout = 360 if args.fixture else 60
             if args.linux_cgroup:
                 from profile_scope import Observer
-                caller = Observer(scopes, name, settings, command, trees, timeout, args.map_peaks)
+                caller = Observer(scopes, name, settings, command, trees, timeout, args.map_peaks,
+                                  args.scope_memory_mib)
                 proc = None
             else:
                 caller, child = ctx.Pipe()
@@ -328,11 +369,21 @@ def profile(root, args):
                             row, procs, latencies = caller.recv()
                             if args.share and kind == "edit":
                                 sharing = retained_objects(home) if prepared else {}
+                                if args.refork_peer:
+                                    if index == 0:
+                                        histories[name] = PeerHistory(home, selection[-1])
+                                    else:
+                                        sharing["peer_test"] = histories[name].observe()
                                 print(json.dumps(dict(mode=name, kind="serial_setup", copy=index,
                                                       processes=procs, share=prepared, prime_first=first,
-                                                      objects=sharing, calls_ms=latencies,
+                                                      objects=sharing, calls_ms=latencies, project=project,
+                                                      cpus=args.cpus, cargo_default_jobs=args.cargo_default_jobs,
+                                                      scope_memory_mib=args.scope_memory_mib,
+                                                      relative_archives=environments[name].get("SKYFORGE_RELATIVE_ARCHIVES"),
                                                       **{k: round(v, 3) for k, v in row.items()})), flush=True)
                         continue
+                    if args.refork_peer and not prime and kind == "edit":
+                        histories[name].refork(wave)
                     caller.send("wave")
                     if not caller.poll(75):
                         raise TimeoutError(f"{name} observer did not report")
@@ -340,6 +391,8 @@ def profile(root, args):
                     sharing = {}
                     if args.share and prepared and kind == "edit":
                         sharing = retained_objects(home)
+                        if args.refork_peer:
+                            sharing["peer_test"] = histories[name].observe()
                     if prepared and procs.get("skyforge-cargo", 0) < len(trees):
                         raise RuntimeError(f"prepared Cargo missing from the Job: {procs}")
                     if name == "cargo" and not args.proxy and procs.get("cargo", 0) > len(trees):
@@ -349,9 +402,11 @@ def profile(root, args):
                     if os.name == "nt" and args.lld_jobs and name == "skyforge" and kind == "edit":
                         if not (procs.get("rust-lld") or procs.get("lld-link")) or procs.get("link"):
                             raise RuntimeError(f"expected the bundled LLD linker in this wave: {procs}")
-                    if not prime:
-                        samples.setdefault((name, kind), []).append(row)
-                    stage = f"prime_{kind}" if prime else kind
+                    stage = "refork" if args.refork_peer and kind == "edit" else kind
+                    if prime:
+                        stage = f"prime_{kind}"
+                    else:
+                        samples.setdefault((name, stage), []).append(row)
                     print(json.dumps(dict(mode=name, project=project, kind=stage, round=wave, processes=procs,
                                           copies=len(trees), run_tests=args.run_tests, calls_ms=latencies,
                                           prime_first=first, inherited_arenas=env.get("MALLOC_ARENA_MAX"),
@@ -360,6 +415,7 @@ def profile(root, args):
                                               "auto" if prepared else None),
                                           body=args.body, logic=args.logic, mask=args.mask,
                                           cargo_default_jobs=args.cargo_default_jobs,
+                                          scope_memory_mib=args.scope_memory_mib,
                                           outline=args.outline and name == "skyforge",
                                           scalar=args.scalar and name == "skyforge",
                                           literal_data=args.literal_data and name == "skyforge",
@@ -377,6 +433,7 @@ def profile(root, args):
                                           imports=args.imports and name == "skyforge",
                                           checkpoint=args.checkpoint and name == "skyforge",
                                           development=development, capture_tests=args.capture_tests and name == "skyforge",
+                                          relative_archives=environments[name].get("SKYFORGE_RELATIVE_ARCHIVES"),
                                           **{k: round(v, 3) for k, v in row.items()})), flush=True)
                 if not args.run_tests:
                     for tree in trees:
@@ -429,6 +486,10 @@ if __name__ == "__main__":
     parser.add_argument("--proxy", action="store_true")
     parser.add_argument("--compare-skyforge", action="store_true",
                         help="alternate the selected Skyforge options against a separate default Skyforge session")
+    parser.add_argument("--refork-peer", action="store_true",
+                        help="re-seed only the peer test history from the baseline before each measured edit")
+    parser.add_argument("--compare-archives", action="store_true",
+                        help="alternate absolute and relative static archive inputs in two Linux sessions")
     parser.add_argument("--capture-tests", action="store_true",
                         help="isolate test output when the dependency graph includes procedural macros")
     parser.add_argument("--prime-edit", action="store_true",
@@ -466,6 +527,7 @@ if __name__ == "__main__":
     parser.add_argument("--hash-driver", action="store_true", help="reread the driver for every command")
     parser.add_argument("--whole-driver", action="store_true", help="hash the pinned driver in one buffer")
     parser.add_argument("--linux-cgroup", action="store_true", help="measure separate systemd user scopes")
+    parser.add_argument("--scope-memory-mib", type=int, help="bound each Linux scope and disable swap in it")
     parser.add_argument("--gnu-tools", action="store_true", help="use host binutils for the Linux test link")
     parser.add_argument("--split-runtime", action="store_true", help="enable the prepared Linux test runtime")
     parser.add_argument("--typed-queries", action="store_true", help="reuse typed rustc instance selections")
@@ -481,13 +543,21 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if (args.body or args.logic or args.mask) and not args.itoa:
         parser.error("--body, --logic and --mask require --itoa")
+    if args.refork_peer and not (args.compare_archives and args.copies == 2 and args.prime_edit):
+        parser.error("--refork-peer requires --compare-archives --copies 2 --prime-edit")
+    if args.compare_archives:
+        if not args.linux_cgroup or not args.fixture:
+            parser.error("--compare-archives requires --linux-cgroup and --fixture")
+        args.compare_skyforge = True
     if args.compare_skyforge and (not args.share or args.run_tests):
         parser.error("--compare-skyforge requires --share with separate correctness checks")
     if (args.prime_first == "cargo" and args.compare_skyforge) or (
             args.prime_first == "control" and not args.compare_skyforge):
         parser.error("--prime-first must name a measured arm")
-    if args.cargo_default_jobs and (not args.itoa or not args.cpus or len(args.cpus) > 2):
-        parser.error("--cargo-default-jobs requires --itoa and one or two explicit CPUs")
+    if args.cargo_default_jobs and (not args.cpus or len(args.cpus) > 2):
+        parser.error("--cargo-default-jobs requires one or two explicit CPUs")
+    if args.scope_memory_mib is not None and (not args.linux_cgroup or args.scope_memory_mib < 1):
+        parser.error("--scope-memory-mib requires --linux-cgroup and a positive limit")
     if args.linux_cgroup:
         if sys.platform != "linux" or not shutil.which("systemd-run"):
             parser.error("--linux-cgroup needs systemd-run on Linux")

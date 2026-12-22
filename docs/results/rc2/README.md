@@ -11,6 +11,8 @@ The [mask and comparison checks](scalar.md#masks-and-comparison-thresholds)
 also cover changes in source positions and edits to two constants in one function.
 [Reusing diagnostic paths](compiler.md#reusing-public-paths-in-diagnostics)
 reduced frontend time and peak memory with mixed wall-time results.
+The [ripgrep archive experiment](archives.md) separates warm edits from
+rebuilding a second checkout and resetting just one test history on Linux.
 The [Windows memory report](windows-memory.md) measures private commit
 at linker startup and the time spent reclaiming unused heap pages.
 The [Linux memory report](linux-memory.md) separates page cache, live

@@ -21,6 +21,36 @@ BASE = Path(__file__).resolve().parents[1] / "docs/results/windows"
 
 
 class FixtureIsolation(unittest.TestCase):
+    def test_refork_only_moves_private_peer_and_keeps_old_snapshots(self):
+        from profile_processes import PeerHistory
+
+        def put(tree):
+            session = tree / "rg-abc/s-1"
+            session.mkdir(parents=True)
+            (session / "work-products.bin").write_bytes(b"w")
+            (session / "a.o").write_bytes(b"object")
+            return session
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve() / "home"
+            unit = home / "skyforge/v3/copies-one/unit-a"
+            base = put(unit / "base-cwd-v1")
+            producer = put(unit / "tree-a.cwd-v1")
+            history = PeerHistory(home, "rg")
+            with self.assertRaisesRegex(RuntimeError, "refusing"):
+                history.refork(1)
+            peer = unit / "tree-b.cwd-v1"
+            put(peer)
+            self.assertEqual(history.observe(), dict(objects=1, linked=0, identical=1))
+            history.refork(1)
+            self.assertFalse(peer.exists())
+            self.assertTrue((home / "saved-peer-1/rg-abc/s-1/a.o").exists())
+            next_peer = put(peer)
+            with self.assertRaisesRegex(RuntimeError, "refusing"):
+                history.refork(1)
+            for session in (base, producer, next_peer):
+                self.assertEqual((session / "a.o").read_bytes(), b"object")
+
     def test_paired_ripgrep_copies_use_separate_sources_and_stores(self):
         from profile_processes import project_copies
         with tempfile.TemporaryDirectory() as tmp:
@@ -131,6 +161,37 @@ class LinuxAccounting(unittest.TestCase):
             for step in (prepare, prime, storage):
                 self.assertNotIn("--linux-cgroup", step)
                 self.assertNotIn("--link-jobs", step)
+
+    def test_scoped_memory_ceiling_and_pressure(self):
+        from contextlib import ExitStack
+        from profile_scope import Observer
+        with (tempfile.TemporaryDirectory() as tmp, patch("compare.subprocess.Popen") as spawn,
+              patch("os.sched_getaffinity", return_value={3}, create=True),
+              patch("os.sysconf", return_value=100, create=True), ExitStack() as stack):
+            proc = spawn.return_value
+            proc.wait.return_value = 0
+            proc.stdout.readline.return_value = json.dumps([tmp, 44, [3]])
+            folder = Path(tmp)
+            files = {"memory.max": str(512 * 2**20), "memory.swap.max": "0", "cgroup.procs": "44",
+                     "memory.events": "max 3\noom_kill 0\n", "memory.stat": "", "memory.current": "100"}
+            for name, value in files.items():
+                (folder / name).write_text(value)
+
+            def scope():
+                return Observer(stack, "cargo", {}, ["cargo"], [folder], 10, memory_mib=512)
+
+            observer = scope()
+            command = spawn.call_args.args[0]
+            self.assertIn("MemoryMax=512M", command)
+            self.assertIn("MemorySwapMax=0", command)
+            result = observer.wait_for_shutdown()
+            self.assertEqual(result["limit_events"], 3)
+            self.assertEqual(result["oom_kills"], 0)
+            for name in ("memory.max", "memory.swap.max"):
+                (folder / name).write_text("max")
+                with self.assertRaisesRegex(RuntimeError, "unexpected memory limits"):
+                    scope()
+                (folder / name).write_text(files[name])
 
     def test_wave_counters(self):
         from linux_meter import LinuxMeter

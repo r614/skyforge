@@ -50,6 +50,8 @@ mod variance;
 mod visible;
 mod worker;
 
+#[cfg(all(skyforge_shared, target_os = "linux"))]
+mod archives;
 #[cfg(all(
     skyforge_shared,
     target_os = "linux",
@@ -348,6 +350,9 @@ impl Callbacks for Driver {
         }
         #[cfg(skyforge_shared)]
         let cold = self.cold.take();
+        #[cfg(all(skyforge_shared, target_os = "linux"))]
+        let archives = (elf && self.remap_cwd && archives::Archives::enabled(&config.opts))
+            .then(archives::Archives::default);
         config.make_codegen_backend = Some(Box::new(move |sess| {
             let dcx = EarlyDiagCtxt::new(sess.opts.error_format);
             let inner = rustc_interface::util::get_codegen_backend(
@@ -360,6 +365,8 @@ impl Callbacks for Driver {
                 inputs,
                 inner,
                 trace,
+                #[cfg(all(skyforge_shared, target_os = "linux"))]
+                archives,
                 #[cfg(skyforge_shared)]
                 library: library::Policy::from_options(&sess.opts),
                 #[cfg(skyforge_shared)]
@@ -443,6 +450,8 @@ struct Backend {
     inputs: Option<Arc<inputs::Stats>>,
     incremental_link: bool,
     link: Option<String>,
+    #[cfg(all(skyforge_shared, target_os = "linux"))]
+    archives: Option<archives::Archives>,
     #[cfg(skyforge_shared)]
     library: library::Policy,
     #[cfg(skyforge_shared)]
@@ -457,6 +466,10 @@ struct Backend {
 impl Backend {
     fn after_submission(&self, tcx: TyCtxt<'_>) {
         registry::attest(tcx);
+        #[cfg(all(skyforge_shared, target_os = "linux"))]
+        if let Some(archives) = &self.archives {
+            archives.remember(tcx);
+        }
         #[cfg(skyforge_shared)]
         if let Some((_, state)) = &self.handoff {
             state.capture_hash(tcx);
@@ -520,6 +533,10 @@ impl CodegenBackend for Backend {
     }
     fn provide(&self, providers: &mut Providers) {
         self.inner.provide(providers);
+        #[cfg(all(skyforge_shared, target_os = "linux"))]
+        if let Some(archives) = &self.archives {
+            archives.install(providers);
+        }
         #[cfg(skyforge_shared)]
         if matches!(
             env::var("SKYFORGE_VARIANCE").as_deref(),
@@ -618,6 +635,10 @@ impl CodegenBackend for Backend {
         metadata: EncodedMetadata,
         outputs: &OutputFilenames,
     ) {
+        #[cfg(all(skyforge_shared, target_os = "linux"))]
+        if let Some(archives) = &self.archives {
+            archives.restore(&mut info, self.trace);
+        }
         if self.trace {
             cpu::report("prelink");
         }

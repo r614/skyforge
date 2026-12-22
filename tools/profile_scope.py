@@ -34,11 +34,11 @@ def worker(measure):
 
 
 class Observer:
-    def __init__(self, stack, mode, settings, command, trees, timeout, mappings=False):
+    def __init__(self, stack, mode, settings, command, trees, timeout, mappings=False, memory_mib=None):
         self.mappings = mappings
         from compare import arm
         cfg = dict(mode=mode, linux_cgroup=True, command=list(map(str, command)),
-                   trees=list(map(str, trees)), timeout=timeout)
+                   trees=list(map(str, trees)), timeout=timeout, scope_memory_mib=memory_mib)
         self.proc = stack.enter_context(arm(settings, cfg, Path(__file__).with_name("profile_processes.py")))
         self.proc.stdin.flush()
         reply = self.proc.stdout.readline()
@@ -48,6 +48,14 @@ class Observer:
         if set(cpus) != os.sched_getaffinity(0):
             raise RuntimeError("scope changed CPU affinity")
         self.members = Path(folder) / "cgroup.procs"
+        self.memory_mib = memory_mib
+        if memory_mib is not None:
+            # Fail before issuing the first build if systemd did not
+            # actually apply the requested per-arm budget.
+            limit = (Path(folder) / "memory.max").read_text().strip()
+            swap = (Path(folder) / "memory.swap.max").read_text().strip()
+            if limit != str(memory_mib * 2**20) or swap != "0":
+                raise RuntimeError(f"unexpected memory limits {limit}, swap {swap}")
         self.page = os.sysconf("SC_PAGE_SIZE")
         self.tick_ms = 1000 / os.sysconf("SC_CLK_TCK")
 
@@ -162,7 +170,13 @@ class Observer:
             if self.worker not in members or time.monotonic() >= deadline:
                 raise RuntimeError("observer disappeared or build processes outlived the idle deadline")
             time.sleep(.1)
-        return dict(idle_processes=len(processes), build_processes=0,
+        pressure = {}
+        if self.memory_mib is not None:
+            events = (self.members.parent / "memory.events").read_text().splitlines()
+            counts = dict(line.split() for line in events)
+            pressure = dict(scope_memory_mib=self.memory_mib, limit_events=int(counts["max"]),
+                            oom_kills=int(counts["oom_kill"]))
+        return dict(idle_processes=len(processes), build_processes=0, **pressure,
                     **{key: round(size, 3) for key, size in sizes.items()},
                     **{f"charged_{key}_mib": round(n / 2**20, 3) for key, n in self.charged().items()})
 

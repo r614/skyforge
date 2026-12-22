@@ -183,7 +183,10 @@ def arm(env, cfg, worker_path=__file__):
     if cfg.get("linux_cgroup"):
         unit = f"skyforge-{uuid.uuid4().hex}.scope"
         cfg = dict(cfg, unit=unit)
-        command = ["systemd-run", "--user", "--scope", "--quiet", "--unit", unit, *command]
+        limits = []
+        if (memory := cfg.get("scope_memory_mib")) is not None:
+            limits = ["-p", f"MemoryMax={memory}M", "-p", "MemorySwapMax=0"]
+        command = ["systemd-run", "--user", "--scope", "--quiet", "--unit", unit, *limits, *command]
     child = subprocess.Popen(command, env=env,
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
     try:
