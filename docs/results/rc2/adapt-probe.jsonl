@@ -1,0 +1,11 @@
+{"step": 0, "case": "one", "merged": [], "objects": 10, "kept": 0, "adaptive": true, "dirty": 10, "ms": 313}
+{"step": 1, "case": "local", "merged": [], "objects": 10, "kept": 0, "adaptive": true, "dirty": 1, "ms": 248}
+{"step": 2, "case": "upstream", "merged": [2], "objects": 9, "kept": 0, "adaptive": true, "dirty": 1, "ms": 249}
+{"step": 3, "case": "retained", "merged": [2], "objects": 9, "kept": 1, "adaptive": true, "dirty": 1, "ms": 251}
+{"step": 4, "case": "two", "merged": [], "objects": 11, "kept": 0, "adaptive": true, "dirty": 3, "ms": 279}
+{"step": 5, "case": "two", "merged": [], "objects": 11, "kept": 0, "adaptive": true, "dirty": 3, "ms": 234}
+{"step": 6, "case": "one", "merged": [2], "objects": 9, "kept": 0, "adaptive": true, "dirty": 1, "ms": 249}
+{"step": 7, "case": "asm", "merged": [], "objects": 10, "kept": 0, "adaptive": true, "dirty": 2, "ms": 266}
+{"step": 8, "case": "never", "merged": [], "objects": 10, "kept": 0, "adaptive": true, "dirty": 2, "ms": 250}
+{"step": 9, "case": "abi", "merged": [2], "objects": 9, "kept": 0, "adaptive": true, "dirty": 1, "ms": 243}
+{"step": 10, "case": "revert", "merged": [2], "objects": 9, "kept": 1, "adaptive": true, "dirty": 1, "ms": 238}

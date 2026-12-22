@@ -1,0 +1,5 @@
+shared session 0 producer 861 ms, retained objects 16 bitcode 16
+shared session 1 baseline 1078 ms, retained objects 15 bitcode 15
+shared session 2 private 294 ms, retained objects 15 bitcode 15
+shared session 3 private 294 ms, retained objects 15 bitcode 15
+copied target owner mismatch isolated

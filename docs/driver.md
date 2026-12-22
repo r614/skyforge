@@ -99,8 +99,8 @@ The v3 component adds `share test` to the same client protocol. Rebuild
 the CLI, Cargo and driver together. On each eligible request the driver
 checks for a private history, coordinates cold producers with the ordinary
 scheduler and forks a finalized snapshot after admission. A worker holds
-the publication guard for one compilation only. A failed compilation
-cannot refresh the baseline. Each new invocation still runs Cargo's
+the publication guard for one compilation only. By default publication
+waits for a successful compiler exit. Each new invocation still runs Cargo's
 freshness checks and rustc's own dependency validation.
 
 Cargo normally isolates prepared builds with a hash of the absolute
@@ -125,15 +125,37 @@ changed modules are written into a fresh directory. Only
 [cached modules](https://github.com/rust-lang/rust/blob/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/compiler/rustc_codegen_ssa/src/back/write.rs#L2254-L2287)
 link from the previous directory. Earlier compiler layouts can truncate
 bitcode in place. The regular wrapper still makes a private copy or reflink.
-The rolling store keeps metadata and lock files private in both cases.
+The pinned rolling store also checks the headers and footers of the closed
+`dep-graph.bin` and `query-cache.bin` before linking those files. This
+depends on the pinned [old and new session paths](https://github.com/rust-lang/rust/blob/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/compiler/rustc_incremental/src/persist/fs.rs#L134-L168)
+and [how rustc writes new metadata](https://github.com/rust-lang/rust/blob/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/compiler/rustc_incremental/src/persist/save.rs#L34-L94).
+Mutable locks, indices and scratch files stay private. The MSVC scratch
+writers require single-link ownership. Set `SKYFORGE_LINK_METADATA=0` to
+request private metadata copies. These are trusted compiler caches.
+Framing checks catch common truncations and stale formats. They cannot
+make an attacker-controlled rustc cache safe.
+
+Use `SKYFORGE_EARLY_BASELINE=1` to release cold followers as soon as
+a new test or executable compilation finalizes its first native session.
+This releases only the wait for that baseline. The producer still has a
+compiler slot and must acquire a link slot. The native link may later fail.
+Only compiler inputs from the closed incremental directory can be shared.
+No executable, linker database or Cargo fingerprint crosses this boundary.
+The [cold race probe](results/rc2/compiler.md#letting-followers-start-before-the-first-link)
+checks this separately from the query-only handoff.
+
+A nested member can use a stable relative output path for the prepared
+Cargo target inside its checkout. This requires a recognized output
+layout and ordinary directory components. An unknown or redirected path
+keeps Cargo's original spelling. Nested histories include the participating
+root list in their key so they may miss when the list changes.
+
+
 `skyforge stats` reports bitcode separately from objects. It counts
 baseline links in each newest finalized session.
 
-For memory-constrained workloads, `SKYFORGE_TRIM_WORKERS=1` asks worker
-allocators to release unused pages between compiles. It uses
-[HeapOptimizeResources](https://learn.microsoft.com/en-us/windows/win32/api/heapapi/nf-heapapi-heapsetinformation)
-on Windows or [malloc_trim](https://man7.org/linux/man-pages/man3/malloc_trim.3.html)
-on glibc Linux. This is opt-in because repopulating pages can slow later edits.
+See [worker memory](#worker-memory) for the Linux defaults, the Windows
+opt-in and the cost of releasing unused pages.
 
 ## Reusing registry libraries
 
@@ -222,7 +244,45 @@ The pool targets incremental Cargo JSON invocations. Build scripts, known consum
 
 Eligible commands get stable slots for the lifetime of a validated graph. The pool prioritizes a primary library consumed by tests, then test binaries. Other units use ordinary compiler invocations. A busy slot does not block another compilation. Each worker handles up to 32 requests. Ending the session closes the workers' input pipes.
 
-After a successful compilation a worker exits if its memory measurement failed or exceeded its retention limit. Windows counts up to 64 MiB of private commit. Linux counts up to 64 MiB of anonymous resident memory plus swap (`RssAnon` and `VmSwap` in `/proc/self/status`). This excludes file-backed pages of rustc and LLVM that multiple workers can map. Other hosts use 128 MiB of RSS. These are per-worker limits between requests. Active compilations can allocate more. With `SKYFORGE_SESSION_TRACE=1` Cargo reports retirement, changed commands and unavailable workers separately.
+### Worker memory
+
+The prepared launcher normally retains up to two compiler workers per
+session. On glibc Linux it keeps at most one test worker when Cargo
+resolves one job, or when Cargo resolves two jobs and the process has
+at most two CPUs available. The same policy caps the primary package's
+ordinary compiler backend and supported LLD links at one job each. An explicit
+`SKYFORGE_RUSTC_WORKERS` disables this automatic selection. Explicit
+backend and LLD limits take precedence. Cargo resolves the job count,
+including project configuration. Use `SKYFORGE_RUSTC_WORKERS=0` to keep
+the Cargo session and release every compiler after use.
+
+On glibc Linux a retained worker asks [malloc_trim](https://man7.org/linux/man-pages/man3/malloc_trim.3.html)
+to return unused heap pages before an executable link and between
+requests above 6 MiB. It uses a single glibc arena when at most two
+logical CPUs are available. An allocator override or an already
+multithreaded process disables that arena change. These options affect
+only the prepared worker. Active compiler jobs can allocate more.
+
+| Setting | Effect |
+| --- | --- |
+| `SKYFORGE_TRIM_WORKERS=0` | Skip both reclamation calls |
+| `SKYFORGE_TRIM_WORKERS=1` | Release free pages only between requests on glibc Linux or Windows, using [HeapOptimizeResources](https://learn.microsoft.com/en-us/windows/win32/api/heapapi/nf-heapapi-heapsetinformation) on Windows |
+| `SKYFORGE_TRIM_WORKERS=link` | On glibc Linux, request both calls even for small workers |
+| `SKYFORGE_WORKER_ARENAS=0` or `1` | Leave the arena count alone or try a single arena on glibc Linux |
+| `SKYFORGE_STREAM_DRIVER=0` | Use a full compiler validation buffer instead of the Linux streaming hash |
+
+After a successful compilation, a worker exits if it cannot measure its
+memory or exceeds its limit. Windows permits up to 64 MiB of private
+commit. Linux counts anonymous resident memory plus swap (`RssAnon` and
+`VmSwap`). Its per-worker ceiling is the smaller of 64 MiB and one eighth
+of available host and cgroup memory. The worker checks each visible
+cgroup v2 ancestor's `memory.high` and `memory.max`, discounting inactive
+file cache from current usage. Below 10% headroom it retires after
+delivering the result. Other hosts use 128 MiB of RSS. These are
+per-worker decisions between requests, with no machine-wide memory
+guarantee. `SKYFORGE_SESSION_TRACE=1` reports retirement, changed
+commands and unavailable workers separately. Compare [peak, idle and
+post-shutdown memory](results/rc2/linux-memory.md).
 
 The private protocol streams both stdout and stderr during compilation so Cargo can start dependent units as soon as metadata becomes available. An `R` byte on stdin requests another invocation. Each output ends with NUL and one status byte. Both streams must agree. Status `0` means success, `1` means compilation failure, `2` declines the command before compilation, and `3` reports success with retirement. Only `2` permits ordinary dispatch after a request. A compiler panic or cancellation without a complete reply fails the request.
 
@@ -314,23 +374,156 @@ and artifacts remain independent. Only the two frontend files cross this
 boundary. With `SKYFORGE_FRONTEND_HANDOFF=late`, the publisher waits for
 a successful compiler exit. See the [paired measurements](results/rc2/README.md).
 
+Set `SKYFORGE_FRONTEND_HANDOFF=prejoin` with a nonzero wait to let a second
+compiler start using query results while LLVM is still working. The
+prepared driver records the crate hash after submission. The pinned
+[compiler finishes graph encoding](https://github.com/rust-lang/rust/blob/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/compiler/rustc_middle/src/ty/context.rs#L1621-L1634)
+before calling the backend's join method. Skyforge checks the session
+path and file framing, stages the two closed files and publishes the
+directory in one rename. It never opens another compiler's working session
+as an incremental input. A failed early offer leaves normal publication
+available. Deferred graph writes disable this early path. On Windows, the
+early offer requires local NTFS. Nonwaiting readers take one more look
+after parsing the crate root, before rustc opens the graph. A malformed
+pair can be bypassed with one separate recovery snapshot. The reader
+checks file framing, not every value in rustc's trusted binary format.
+
+This opt-in also covers Cargo's primary `lib`, `rlib` and `bin` compilations
+in the dedicated `frontend-v1` target. Build scripts and proc-macro crates
+stay outside that extension. Readers can skip type checking, borrow
+checking and MIR queries that rustc validates as unchanged. Each consumer
+still owns its type context and builds its own native outputs. The
+[two-compiler measurements](results/rc2/compiler.md) show when waiting
+for a producer costs more wall time than running independently.
+
+### Reusing individual compiler decisions
+
+The [prepared driver](../driver/src/green.rs) supports `SKYFORGE_GREEN=1`.
+After rustc has validated a dependency node and replayed diagnostics, it
+sometimes calls a provider again because only a fingerprint was saved.
+The driver recognizes four boolean trait queries, the
+[drop-glue query](https://github.com/rust-lang/rust/blob/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/compiler/rustc_ty_utils/src/needs_drop.rs#L17-L39)
+and the [check for impossible clauses](https://github.com/rust-lang/rust/blob/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/compiler/rustc_trait_selection/src/traits/mod.rs#L871-L897)
+used to decide which monomorphizations and vtable entries can exist.
+That last key includes the definition and its concrete generic arguments.
+The [invalidation test](../tools/check_green.py) adds and removes a bound
+on an otherwise unchanged method and checks dynamic dispatch.
+A change to a destructor, a dependency or a recursion limit still goes
+through rustc's graph. The driver computes the two
+possible fingerprints with rustc's own typed hash. An exact, unique match
+on a green node inside the compiler's replay path supplies the answer.
+An unknown node or fingerprint follows ordinary rustc. No compiler pointer,
+extra query file or per-type index survives the process. This also works
+with a private warm history. Set `SKYFORGE_GREEN=audit` to run the original
+providers and compare each recovered value with their answer.
+
+### Sharing resolved methods and associated types
+
+`SKYFORGE_TYPED_QUERIES=1` enables two additional providers in the
+[pinned driver](../driver/src/instances.rs). The driver records which
+implementation a trait method selects and the concrete type of a
+successful normalization such as `T::Word`. It appends those values
+to rustc's own query cache using its serializer. Both queries normally
+save only a fingerprint. A stock compiler ignores the extra entries.
+
+The driver retains no type context between calls. It asks rustc to
+deserialize definitions into the current context **after** rustc has
+validated the dependencies. It checks the fingerprint of the whole
+typed result, including the successful result tag. Missing entries,
+inference variables, unresolved types, shims and errors follow rustc's
+ordinary path. An [offline check](../tools/check_instances.py) changes
+the selected implementation and associated type in a dependency, removes
+it, repairs it, then alternates with stock rustc on one incremental tree.
+Use `SKYFORGE_TYPED_QUERIES=audit` to recompute every match and compare it
+to rustc's answer.
+
+The two providers share a limit of 2,048 values. They stop adding entries
+once the payload reaches 128 KiB. The last value, rustc's index, symbols
+and referenced data can cost more. Each provider skips tables above
+32,768 entries. The normal cache trust boundary applies. Only share a
+project directory, incremental cache and checkpoints with trusted builds.
+
+The [variance experiment](../patches/rustc/variance.rs) can also operate
+without an incremental directory. It uses the pinned compiler's variance
+terms and lattice operations. `SKYFORGE_VARIANCE=worklist` builds a bounded
+reverse index only when the original solver needs a third pass. With
+`SKYFORGE_VARIANCE=share`, a compiler can send an ordered list of strict
+refinements to another process through the trusted project store. The
+reader must reproduce every step from its own constraints and complete
+an unchanged sweep. A changed input or bad hint can only affect the work
+order. The final sweep still runs. `audit` checks the complete solution
+against rustc and `local` measures the original scan with counters.
+
+The shared solver uses `SKYFORGE_FRONTEND_DIR` or the project cache selected
+by `share`. The 64 slots hold up to 256 KiB each, with at most one pending
+file of that size per slot. Readers never lock. Publishers use a nonblocking
+per-slot lock and rename. [Scoped results](results/rc2/compiler.md) favor
+the in-memory worklist on the long dependency chain.
+
 ## Function-level reuse and incremental linking
+
+### Returning literal data from a generic function
+
+In the prepared driver, `SKYFORGE_LITERAL_DATA=1` tries a development
+optimization for generic functions that directly return a string or byte
+string. A typical example is a generic parser returning a fixed error
+message. [The compiler hook](../driver/src/literal.rs) puts the literal
+in a private immutable static in the defining library. When just that
+message changes, callers can keep their existing machine code and link
+against the new data. Rustc still checks the initializer, the caller and
+all incremental dependencies. The source files stay untouched.
+
+The [Cargo overlay](../patches/cargo/0014-literal-data.patch) gives
+eligible units a different metadata hash and a tracked compiler marker.
+Changing the option separates both library and consumer histories.
+Only optimized incremental native workspace library units are eligible.
+Custom compiler flags, extra arguments and procedural macro dependencies
+are excluded. The hook looks at ordinary generic free functions and
+inherent methods in the crate root, with explicit `&str` or `&[u8]`
+results. It follows direct returns and tail branches. It leaves macros,
+closures, unsafe blocks, const functions and fixed-size arrays alone.
+
+The extra indirection can affect inlining, data layout, address equality,
+debugging and execution speed. Keep this off for release validation.
+`returned_literals` counts syntax changes before conditional compilation.
+It cannot tell you how many objects rustc reused. See the [object and CPU
+checks](results/rc2/compiler.md#returning-constant-data-from-generic-code).
 
 ### Isolating an edited function
 
-In optimized incremental test sessions the prepared driver can give edited
+For a small ThinLocal test with an upstream generic function, moving each
+instance into a separate unit can leave the caller doing just as much
+work. The [prepared partitioner](../patches/rustc/groups.rs) now checks
+whether all instances in a unit belong to the same upstream definition
+and have one caller unit. On a change to that definition's optimized MIR,
+it can move the whole family into the caller. Rustc's ordinary sorted
+unit name records the decision. The driver will revisit it if the caller
+set changes. Only one family in a primary test target can move. The
+search is bounded to 3–32 units, 2–16 instances, 128 user edges and
+small source and destination units. Inline assembly, explicit linkage
+and `#[inline(never)]` on the imported function exclude this path.
+
+Use `SKYFORGE_CGU_GROUPS=caller` for the previous grouping policy or
+`imports` to test eager grouping from the first build. A value of
+`SKYFORGE_FUNCTIONS=0` disables both the new merge and dedicated
+function units. See the [cross-crate itoa measurements](results/rc2/compiler.md#one-generic-definition-and-one-caller-unit).
+
+In optimized incremental builds the prepared driver can give edited
 functions dedicated codegen units before rustc internalizes symbols. Each
 definition's generic instances move together. A second edit in the same
 original unit can earn a separate slot without evicting the first.
 The [partition hook](../patches/rustc/families.rs) checks for a changed
 optimized MIR node, follows rustc's inline edges on both sides of the
 split and preserves the unit name across edits using the definition hash.
-The default threshold for a new placement is 64 other roots. The driver
-considers one new definition per original unit per revision, retaining
-existing placements first. It uses up to four spare units. When full,
-it can merge one additional pair of groups per revision, reserving at
-most a quarter of the total budget and at most four units. The total
-stays within rustc's requested limit.
+The default threshold for a new placement is 64 other roots. Existing
+placements have priority. Up to four spare units can be used. When the
+partition is full, the driver usually grows by one placement per edit.
+Two changed local definitions in the same large primary unit can share
+that first rebuild. Where merges are required, the dedicated budget is
+at most a quarter of the original limit, capped at four. This preserves
+established objects as modules are added or removed. The driver stays
+within rustc's requested limit. Placement includes the consumer crate and
+original unit so separate instantiations of a trait default do not collide.
 
 The previous name is only a placement hint. Rustc validates the current
 dependencies and LLVM checks ThinLTO imports. The first split costs extra
@@ -406,6 +599,39 @@ python tools/build_experiment.py --development
 python tools/check_experiment.py --development
 ```
 
+For the persistent driver, build with `python tools/build_experiment.py --bitcode --host-units 1`
+after the same session setup. Run the printed driver's sibling launcher
+in the project. For example, in a shell with `SKYFORGE_DEVELOPMENT=slots`,
+run `skyforge share test --release --frozen --lib --no-run` twice with an
+edit in between. Omit `share` for private histories. Omit `--no-run` to run
+tests in the foreground. The development target stays separate from the
+usual prepared target.
+
+The `slots` preset gives LINK stable input names on the first invocation
+and records up to eight independent target receipts per host. A receipt
+is invalidated before handing the objects to LINK. A crash, failed link,
+stale receipt, occupied alias or conflicting file can cost a full link.
+A different host can reuse compiler objects after an idle timeout but
+the first link may be full. Each executable retains its own ILK. See the
+[restart and recovery checks](results/rc2/compiler.md#incremental-linking-on-windows).
+
+With `slots` and the automatic host, `SKYFORGE_RESUME_LINK=1` can hand
+off a target's input history across idle shutdowns. A worker exiting
+normally seals its last successful input history against the bytes and
+file identities of both the executable and its ILK. A fresh host checks
+the seal and consumes the record before reusing the namespace. Ordinary
+edits use the temporary receipt. LINK still runs on every dirty build
+and can decide to rebuild. The seal covers at most 16 MiB of output per
+target. Larger images keep the in-session behavior.
+
+The [saved records](results/rc2/restart.md) use up to 128 files named
+`links-XX.sfl` in `%LOCALAPPDATA%/.skyforge/sessions-v2`, about 33 MiB
+in total at maximum size. Disabling the switch takes them out of use.
+To reset only the link history, wait for the hosts to exit and remove
+only those records. The next link can be full. Keep the session store,
+build directories and toolchain trusted. The seal detects accidental
+mismatches and does not authenticate a hostile local writer.
+
 From your project, choose `retained` for edits inside existing functions
 or `slots` if you often add and remove modules. Only the launcher under
 `target/experiment` recognizes this setting.
@@ -450,6 +676,36 @@ use incremental Microsoft linking with dead-code removal and identical-code
 folding disabled. This increases executable and linker database sizes.
 Unsupported targets can use the regular compiler and linker paths.
 The normal session launcher and installed toolchain are unchanged.
+
+## Reusable test runtime on Linux
+
+For the x86-64 GNU/Linux driver, prepare the matching runtime in a
+trusted installation. Use the printed driver path for a different build.
+
+```sh
+python3 tools/link_runtime.py --driver target/experiment/release/skyforge-rustc
+python3 tools/link_checks.py --driver target/experiment/release/skyforge-rustc --gnu-tools
+```
+
+Set `SKYFORGE_TEST_RUNTIME=1` for a prepared development test build.
+The linker can bind a prelinked copy of libtest and its standard library
+dependencies. Each executable loads the private library from its own
+directory through an `$ORIGIN` dependency. Preserve both files. This
+changes deployment, image layout and dynamic loading. The project still
+links a new executable on each dirty build. No ELF image is edited in
+place. Unsupported dependency graphs and custom allocators keep normal
+linkage. Changing the mode or removing the library invalidates the
+participating build. Keep the installation, target directory and shared
+library trusted.
+
+On a system using the host GCC, `SKYFORGE_GNU_TOOLS=1` can separately
+avoid long [collect2 tool searches](https://github.com/gcc-mirror/gcc/blob/releases/gcc-15/gcc/collect2.cc#L1042-L1068).
+The [driver](../driver/src/gnu_tools.rs) checks the selected compiler
+and host tools, then passes an exclusive temporary prefix with aliases
+for GNU nm and strip. It leaves the process PATH untouched. Command-line
+linker overrides, cross-target links and nonstandard compilers bypass
+this optimization. The [Linux measurements](results/rc2/compiler.md#linux-link-cost)
+show why the savings depend on PATH. Both settings are opt-in.
 
 ## Reusable Windows test runtime
 

@@ -1,0 +1,8 @@
+{"case": "stock_consumer", "step": 0, "objects": 17, "retained": 0}
+{"case": "stock_consumer", "step": 1, "objects": 17, "retained": 17}
+{"case": "stock_consumer", "step": 2, "objects": 17, "retained": 17}
+{"case": "stock_consumer", "step": 3, "objects": 17, "retained": 16}
+{"case": "stock_consumer", "step": 4, "objects": 17, "retained": 16}
+{"case": "stock_consumer", "step": 5, "objects": 17, "retained": 16}
+{"case": "stock_consumer", "step": 6, "objects": 17, "retained": 16}
+{"case": "diagnostics", "type_error": true, "missing_name": true}

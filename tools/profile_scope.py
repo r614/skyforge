@@ -99,11 +99,46 @@ class Observer:
         # from the kernel's peak. Sampling alone cannot split that peak.
         folder = self.members.parent
         stats = dict(line.split() for line in (folder / "memory.stat").read_text().splitlines())
-        return {"total": int((folder / "memory.current").read_text()),
-                "file": int(stats["file"]), "anon": int(stats["anon"])}
+        # mapped and dirty are subsets of file. Do not add any of those
+        # subcategories to memory.current or infer peak RSS from its value.
+        values = {key: int(stats[key]) for key in
+                  ("anon", "file", "file_mapped", "file_dirty", "shmem", "kernel", "pagetables")
+                  if key in stats}
+        values["total"] = int((folder / "memory.current").read_text())
+        return values
+
+    def wait_for_shutdown(self):
+        # Read PSS only after the last timed wave. Do not charge the
+        # Python supervisor or double-count shared libraries as private.
+        processes = set(map(int, self.members.read_text().split())) - {self.worker}
+        sizes = Counter()
+        for pid in processes:
+            try:
+                lines = (Path("/proc") / str(pid) / "smaps_rollup").read_text().splitlines()
+            except OSError:
+                sizes.clear()
+                break
+            for line in lines:
+                key, _, value = line.partition(":")
+                if key in {"Pss", "Pss_Anon", "Pss_File", "Private_Dirty", "Private_Clean"}:
+                    sizes[f"idle_{key.lower()}_mib"] += int(value.split()[0]) / 1024
+        # The supervisor stays in the scope through this check. It reads
+        # stdin, using no CPU to poll the processes that are exiting.
+        deadline = time.monotonic() + 16
+        while True:
+            members = set(map(int, self.members.read_text().split()))
+            if members == {self.worker}:
+                break
+            if self.worker not in members or time.monotonic() >= deadline:
+                raise RuntimeError("observer disappeared or build processes outlived the idle deadline")
+            time.sleep(.1)
+        return dict(idle_processes=len(processes), build_processes=0,
+                    **{key: round(size, 3) for key, size in sizes.items()},
+                    **{f"charged_{key}_mib": round(n / 2**20, 3) for key, n in self.charged().items()})
 
     def send(self, request):
         self.resident = self.charged()
+        self.high = self.resident
         self.names, self.ticks = {}, {}
         self.peak = self.peak_anon = self.peak_compiler = self.peak_cargo = self.samples = 0
         self.sample()
@@ -117,6 +152,13 @@ class Observer:
             if select.select([self.proc.stdout], [], [], .004)[0]:
                 return True
             self.sample()
+            # Read smoothed category values only on a new high. This is
+            # an observed point, distinct from the kernel's exact peak.
+            current = int(self.members.with_name("memory.current").read_text())
+            if current > self.high["total"]:
+                values = self.charged()
+                if values["total"] > self.high["total"]:
+                    self.high = values
         return False
 
     def recv(self):
@@ -125,7 +167,9 @@ class Observer:
             raise RuntimeError("cgroup worker exited without a measurement")
         rss, anon = self.sample()
         row, latencies = json.loads(line)
-        for when, values in (("before", self.resident), ("after", self.charged())):
+        after = self.charged()
+        high = max(self.high, after, key=lambda v: v["total"])
+        for when, values in (("before", self.resident), ("observed", high), ("after", after)):
             row.update({f"charged_{key}_{when}_mib": n / 2**20 for key, n in values.items()})
         # Short-lived processes can be missed. Keep sampled per-process
         # attribution distinct from the kernel's full cgroup CPU count.

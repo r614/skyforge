@@ -1,0 +1,4 @@
+producer 0 832 ms, retained objects 16
+baseline 1 407 ms, retained objects 15
+private 0 182 ms, retained objects 16
+private 1 184 ms, retained objects 15

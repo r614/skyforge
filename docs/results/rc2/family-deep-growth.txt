@@ -1,0 +1,8 @@
+growth 0 135 ms ordinary inputs 6 native 6 dedicated reused 0 dedicated bytes 0
+growth 1 145 ms ordinary inputs 6 native 8 dedicated reused 0 dedicated bytes 7034
+growth 2 122 ms ordinary inputs 7 native 8 dedicated reused 2 dedicated bytes 7034
+growth 3 100 ms ordinary inputs 8 native 8 dedicated reused 2 dedicated bytes 7034
+growth 4 103 ms ordinary inputs 9 native 8 dedicated reused 2 dedicated bytes 7034
+growth 5 91 ms ordinary inputs 8 native 8 dedicated reused 2 dedicated bytes 7034
+growth 6 133 ms ordinary inputs 7 native 8 dedicated reused 2 dedicated bytes 7034
+growth 7 84 ms ordinary inputs 6 native 8 dedicated reused 2 dedicated bytes 7034

@@ -1,0 +1,8 @@
+{"step": 0, "case": "one", "merged": [2], "objects": 9, "dirty": 9, "ms": 203}
+{"step": 1, "case": "upstream", "merged": [2], "objects": 9, "dirty": 1, "ms": 72}
+{"step": 2, "case": "two", "merged": [], "objects": 11, "dirty": 3, "ms": 76}
+{"step": 3, "case": "two", "merged": [], "objects": 11, "dirty": 3, "ms": 55}
+{"step": 4, "case": "one", "merged": [2], "objects": 9, "dirty": 1, "ms": 74}
+{"step": 5, "case": "asm", "merged": [], "objects": 10, "dirty": 2, "ms": 72}
+{"step": 6, "case": "abi", "merged": [2], "objects": 9, "dirty": 1, "ms": 69}
+{"step": 7, "case": "revert", "merged": [2], "objects": 9, "dirty": 1, "ms": 67}

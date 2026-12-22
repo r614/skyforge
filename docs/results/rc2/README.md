@@ -1,6 +1,11 @@
-# Windows 0.0.2 follow-up
+# Skyforge 0.0.2 measurements
 
-## Combining shared history with persistent tests
+The [compiler experiments](compiler.md) cover Windows and Linux on WSL2.
+The [Linux memory report](linux-memory.md) separates page cache, live
+compilers and idle retention. The [restart check](restart.md) covers
+preserving and resetting incremental links on Windows.
+
+## Combining shared history with persistent tests on Windows
 
 The portable prepared component ran `skyforge share test` on two itoa
 copies with the CPU limits, edits and paired controls described below.

@@ -1,0 +1,30 @@
+{"mode": "driver", "trial": -1, "image_bytes": 1082152, "runtime_bytes": 0, "wall_us": 261794, "runtime": false, "link_us": 149012}
+{"mode": "split", "trial": -1, "image_bytes": 16976, "runtime_bytes": 2088264, "wall_us": 238728, "runtime": true, "link_us": 133000}
+{"mode": "driver-tools", "trial": -1, "image_bytes": 1082152, "runtime_bytes": 0, "wall_us": 117173, "runtime": false, "link_us": 15238}
+{"mode": "split-tools", "trial": -1, "image_bytes": 16976, "runtime_bytes": 2088264, "wall_us": 111579, "runtime": true, "link_us": 9591}
+{"mode": "split-tools", "trial": 0, "image_bytes": 16976, "runtime_bytes": 2088264, "wall_us": 69533, "runtime": true, "link_us": 9420}
+{"mode": "driver-tools", "trial": 0, "image_bytes": 1082152, "runtime_bytes": 0, "wall_us": 74367, "runtime": false, "link_us": 16133}
+{"mode": "split", "trial": 0, "image_bytes": 16976, "runtime_bytes": 2088264, "wall_us": 149162, "runtime": true, "link_us": 88034}
+{"mode": "driver", "trial": 0, "image_bytes": 1082152, "runtime_bytes": 0, "wall_us": 157338, "runtime": false, "link_us": 98024}
+{"mode": "driver", "trial": 1, "image_bytes": 1082152, "runtime_bytes": 0, "wall_us": 151323, "runtime": false, "link_us": 91115}
+{"mode": "split", "trial": 1, "image_bytes": 16976, "runtime_bytes": 2088264, "wall_us": 295550, "runtime": true, "link_us": 230596}
+{"mode": "driver-tools", "trial": 1, "image_bytes": 1082152, "runtime_bytes": 0, "wall_us": 76312, "runtime": false, "link_us": 16270}
+{"mode": "split-tools", "trial": 1, "image_bytes": 16976, "runtime_bytes": 2088264, "wall_us": 74792, "runtime": true, "link_us": 9237}
+{"mode": "split-tools", "trial": 2, "image_bytes": 16976, "runtime_bytes": 2088264, "wall_us": 67125, "runtime": true, "link_us": 9343}
+{"mode": "driver-tools", "trial": 2, "image_bytes": 1082152, "runtime_bytes": 0, "wall_us": 81253, "runtime": false, "link_us": 17294}
+{"mode": "split", "trial": 2, "image_bytes": 16976, "runtime_bytes": 2088264, "wall_us": 204222, "runtime": true, "link_us": 138263}
+{"mode": "driver", "trial": 2, "image_bytes": 1082152, "runtime_bytes": 0, "wall_us": 156692, "runtime": false, "link_us": 98805}
+{"mode": "driver", "trial": 3, "image_bytes": 1082152, "runtime_bytes": 0, "wall_us": 156613, "runtime": false, "link_us": 98509}
+{"mode": "split", "trial": 3, "image_bytes": 16976, "runtime_bytes": 2088264, "wall_us": 157811, "runtime": true, "link_us": 96929}
+{"mode": "driver-tools", "trial": 3, "image_bytes": 1082152, "runtime_bytes": 0, "wall_us": 75500, "runtime": false, "link_us": 16566}
+{"mode": "split-tools", "trial": 3, "image_bytes": 16976, "runtime_bytes": 2088264, "wall_us": 69221, "runtime": true, "link_us": 9466}
+{"mode": "split", "trial": "unchanged", "image_bytes": 16976, "runtime_bytes": 2088264, "wall_us": 21456, "runtime": true}
+{"mode": "split", "trial": "missing DLL", "image_bytes": 16976, "runtime_bytes": 2088264, "wall_us": 131628, "runtime": true, "link_us": 92040}
+{"mode": "stock", "trial": "return to Cargo", "image_bytes": 1082152, "runtime_bytes": 0, "wall_us": 205492, "runtime": false}
+{"mode": "split", "trial": "local allocator", "image_bytes": 1082592, "runtime_bytes": 0, "wall_us": 178391, "runtime": false, "link_us": 96241}
+{"mode": "split", "trial": "dependency allocator", "image_bytes": 1082768, "runtime_bytes": 0, "wall_us": 202302, "runtime": false, "link_us": 97335}
+{"mode": "split", "trial": "ordinary edit", "image_bytes": 16960, "runtime_bytes": 2088264, "wall_us": 161425, "runtime": true, "link_us": 85198}
+{"mode": "split", "trial": "conflicting DLL", "image_bytes": 1082152, "runtime_bytes": 0, "wall_us": 157758, "runtime": false, "link_us": 93493}
+{"mode": "split", "trial": "direct dylib", "image_bytes": 509048, "runtime_bytes": 0, "wall_us": 319483, "runtime": false, "link_us": 124168}
+{"mode": "split", "trial": "transitive dylib", "image_bytes": 509552, "runtime_bytes": 0, "wall_us": 305603, "runtime": false, "link_us": 94518}
+{"invalidation": "ok"}

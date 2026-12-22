@@ -1,0 +1,7 @@
+peer auto 0 306 ms dirty 8 bytes 48126 dedicated reused 0
+peer auto 1 302 ms dirty 5 bytes 46249 dedicated reused 0 families split=2 retained=0 instances=3
+peer auto 2 202 ms dirty 2 bytes 1073 dedicated reused 0 families split=2 retained=2 instances=3
+peer auto 3 193 ms dirty 2 bytes 1073 dedicated reused 0 families split=2 retained=2 instances=3
+peer auto 4 221 ms dirty 2 bytes 1073 dedicated reused 0 families split=2 retained=2 instances=3
+peer auto 5 239 ms dirty 1 bytes 465 dedicated reused 1 families split=2 retained=2 instances=3
+peer median simultaneous edit ms {'auto': 202}

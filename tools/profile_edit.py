@@ -11,6 +11,10 @@ import time
 
 from check_persistent import FOLDER, SUFFIX, environment, itoa, latest_session, products, run, verify_itoa
 
+SPLIT = ("data-split", "data-split-buffer")
+DATA = ("data", "data-two", *SPLIT)
+CLAUSES = "instantiate_and_check_impossible_clauses"
+
 
 def limit_cpus(cpus):
     # Scope only the probe and inherited children. Never change the shell,
@@ -44,6 +48,8 @@ def metrics(log, wall, unchanged, previous, current):
 
     result = {"wall": wall, "unchanged": unchanged, "workers": one("reused"),
               "graph": one("graph_hit"), "prepare": one("prepare_us") / 1000}
+    if numbers(log, "runtime_check_us"):
+        result["runtime_check"] = one("runtime_check_us") / 1000
     # Jobs=1. Submit and join are caller wall spans. LLVM can also run
     # asynchronously during the gap, so don't label this sum LLVM CPU.
     build = one("build_us")
@@ -57,6 +63,12 @@ def metrics(log, wall, unchanged, previous, current):
             a, b = numbers(log, key)
             return (a, b)[i] / 1000
 
+        for phase in ("start", "expanded", "analyzed", "submitted", "joined", "prelink", "end"):
+            sizes = numbers(log, f"anon_swap_{phase}_bytes")
+            if len(sizes) == 2:
+                result[f"{unit}_{phase}_anon_swap_mib"] = sizes[i] / 2**20
+        if numbers(log, "children_prelink_us") and numbers(log, "children_end_us"):
+            result[unit + "_link_children_cpu"] = time_ms("children_end_us") - time_ms("children_prelink_us")
         if totals:
             result[unit] = totals[i] / 1000
         result[unit + "_frontend"] = time_ms("through_expansion_us") + time_ms("analysis_us")
@@ -70,8 +82,17 @@ def metrics(log, wall, unchanged, previous, current):
         result["retained" + suffix] = sum(current[n] == previous.get(n) for n in names)
     if providers:
         for i, label in enumerate(("runs", "reused", "audited"), start=1):
-            result["trait_" + label] = sum(int(row[i]) for row in providers if row[0] != "needs_drop_raw")
+            result["trait_" + label] = sum(int(row[i]) for row in providers
+                                            if row[0] not in ("needs_drop_raw", CLAUSES))
             result["drop_" + label] = sum(int(row[i]) for row in providers if row[0] == "needs_drop_raw")
+            result["clause_" + label] = sum(int(row[i]) for row in providers if row[0] == CLAUSES)
+    typed = [line for line in log.splitlines() if line.startswith("skyforge: instances ")]
+    if typed:
+        projections = [line for line in log.splitlines() if line.startswith("skyforge: projections ")]
+        result["instance_foreign"] = sum(numbers(log, "foreign"))
+        for key in ("written", "payload_bytes", "providers", "restored", "audited"):
+            result["instance_" + key] = sum(numbers(line, key)[0] for line in typed)
+            result["projection_" + key] = sum(numbers(line, key)[0] for line in projections)
     if numbers(log, "anon_swap_bytes"):
         result["worker_anon_swap_mib"] = sum(numbers(log, "anon_swap_bytes")) / 2**20
     if numbers(log, "private_bytes"):
@@ -90,7 +111,7 @@ def profile(root, args):
     for mode in args.modes:
         tree = root / mode
         tree.mkdir()
-        update = itoa(tree, args.itoa.resolve())
+        update = itoa(tree, args.itoa.resolve(), body=args.body)
         env = dict(environment(), SKYFORGE_SESSION_TRACE="1", CARGO_INCREMENTAL="1",
                    CARGO_HOME=str(home), SKYFORGE_PORT=port)
         if args.proxy:
@@ -101,6 +122,24 @@ def profile(root, args):
             env["SKYFORGE_PERSIST"] = "1"
         elif mode != "one":
             env.pop("SKYFORGE_RUSTC_WORKERS")
+        if mode in ("untuned", "two", "arena", "link-trim", "serial", "data-two"):
+            env["SKYFORGE_RUSTC_WORKERS"] = "2"
+        if mode in DATA:
+            env["SKYFORGE_LITERAL_DATA"] = "1"
+        if mode in SPLIT:
+            env["SKYFORGE_TEST_RUNTIME"] = "1"
+        if mode == "data-split-buffer":
+            env["SKYFORGE_STREAM_RUNTIME"] = "0"
+        if mode in ("trim", "arena", "link-trim"):
+            env["SKYFORGE_TRIM_WORKERS"] = "link" if mode == "link-trim" else "1"
+        if mode in ("arena", "link-trim"):
+            env["SKYFORGE_WORKER_ARENAS"] = "1"
+        if mode == "untuned":
+            env.update(SKYFORGE_WORKER_ARENAS="0", SKYFORGE_TRIM_WORKERS="0", SKYFORGE_STREAM_DRIVER="0")
+        if mode == "serial":
+            env.update(SKYFORGE_BACKEND_JOBS="1", SKYFORGE_LLD_JOBS="1")
+        if mode in ("typed", "typed-audit"):
+            env["SKYFORGE_TYPED_QUERIES"] = "1" if mode == "typed" else "audit"
         if mode in ("green", "audit"):
             env["SKYFORGE_GREEN"] = "1" if mode == "green" else "audit"
         if mode in ("observe", "isolate", "caller"):
@@ -131,9 +170,12 @@ def profile(root, args):
             tree, update, env, cmd, trace_objects = cases[mode]
             update(n)
             ms, log = run(cmd, tree, env)
+            if n == 0 and mode in ("arena", "link-trim"):
+                assert numbers(log, "arena_limit_applied") == [1, 1], (
+                    "Expected two glibc workers with no inherited allocator overrides", log[-900:])
             unchanged, clean = run(cmd, tree, env)
             assert "resumed prepared session" in clean, clean[-1000:]
-            verify_itoa(tree, env, True)
+            verify_itoa(tree, env, True, split=mode in SPLIT)
             unit, = (tree / "target").glob("**/incremental/test-*")
             current = products(unit)
             if n:
@@ -143,6 +185,12 @@ def profile(root, args):
                     row[key] = sum(numbers(log, key))
                 if mode == "checkpoint":
                     assert row["borrowed_objects"] > 0, log
+                row["returned_literals"] = sum(numbers(log, "returned_literals"))
+                if mode in DATA:
+                    assert row["returned_literals"] == 1, log[-2800:]
+                if mode in ("typed", "typed-audit"):
+                    assert row["instance_written"] > 0, log[-1500:]
+                    assert row["instance_restored" if mode == "typed" else "instance_audited"] > 0
                 row["merged_instances"] = sum(numbers(log, "merged_instances"))
                 row["kept_import"] = sum(numbers(log, "kept_import"))
                 if trace_objects:
@@ -158,7 +206,7 @@ def profile(root, args):
                 observed = sorted(set(map(int, re.findall(r"\blogical_\w+=(\d+)", log))))
                 if args.cpus and os.name == "nt":
                     assert observed and set(observed) <= set(args.cpus), observed
-                print(json.dumps(dict(mode=mode, edit=n, cpus_seen=observed, **row)), flush=True)
+                print(json.dumps(dict(mode=mode, edit=n, body=args.body, cpus_seen=observed, **row)), flush=True)
                 samples[mode].append(row)
             history[mode] = current
     for mode, rows in samples.items():
@@ -170,9 +218,11 @@ def profile(root, args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--itoa", required=True, type=Path)
+    parser.add_argument("--body", action="store_true", help="edit slice bounds and keep the returned literal fixed")
     parser.add_argument("--modes", nargs="+", default=["one", "auto"],
                         choices=["previous", "one", "auto", "lld", "resolve", "lto-off",
-                                 "hash", "checkpoint", "green", "audit", "observe", "isolate", "imports", "adaptive", "caller"])
+                                 "hash", "checkpoint", "green", "audit", "typed", "typed-audit", "observe", "isolate", "imports", "adaptive", "caller",
+                                 "trim", "arena", "link-trim", "untuned", "serial", *DATA, "two"])
     parser.add_argument("--launcher", type=Path, default=FOLDER / ("skyforge" + SUFFIX))
     parser.add_argument("--proxy", action="store_true", help="keep the normal PATH for rustup")
     parser.add_argument("--cpus", type=int, nargs="+", help="limit only this probe (requires psutil)")

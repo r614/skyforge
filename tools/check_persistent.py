@@ -487,7 +487,7 @@ def toolchain(exe, root, env):
     time.sleep(11)
 
 
-def itoa(tree, fixture):
+def itoa(tree, fixture, *, body=False):
     import scaling
     _, project, original, trees = scaling.load(fixture, scaling.environment(fixture))
     assert project == scaling.oss.PROJECTS["itoa"]
@@ -495,6 +495,21 @@ def itoa(tree, fixture):
         shutil.copyfile(trees[0] / name, tree / name)
     for name in ("src", "tests"):
         shutil.copytree(trees[0] / name, tree / name)
+    if body:
+        # Same library and test harness. Keep one returned literal fixed,
+        # but edit executable instructions in the generic method instead.
+        with (tree / project.tests).open("a", encoding="utf-8") as tests:
+            tests.write('\n#[test] fn fixed_branch() { '
+                        'assert_eq!(itoa::Buffer::new().format(63085124u64), "fixed"); }\n')
+
+        def change(n):
+            start = n % 3
+            fragment = ('if string == "63085124" { return "fixed"; }\n'
+                        f'        if string == "54123789" {{ return &string[{start}..{start + 6}]; }}\n'
+                        '        ' + project.needle)
+            (tree / project.source).write_bytes(original.replace(project.needle, fragment).encode())
+            (tree / "skyforge.expected").write_bytes((b"541237", b"412378", b"123789")[start])
+        return change
     return lambda n: scaling.edit(tree, project, original, f"{n + 1000:06x}")
 
 

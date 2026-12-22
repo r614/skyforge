@@ -1,0 +1,16 @@
+{"mode": "driver", "trial": -1, "image_bytes": 1082152, "runtime_bytes": 0, "wall_us": 135963, "runtime": false, "link_us": 16296}
+{"mode": "split", "trial": -1, "image_bytes": 16976, "runtime_bytes": 2088264, "wall_us": 135603, "runtime": true, "link_us": 9566, "runtime_check_us": 2441}
+{"mode": "split", "trial": 0, "image_bytes": 16976, "runtime_bytes": 2088264, "wall_us": 69677, "runtime": true, "link_us": 9985, "runtime_check_us": 1362}
+{"mode": "driver", "trial": 0, "image_bytes": 1082152, "runtime_bytes": 0, "wall_us": 75145, "runtime": false, "link_us": 16405}
+{"mode": "split", "trial": "unchanged", "image_bytes": 16976, "runtime_bytes": 2088264, "wall_us": 21969, "runtime": true}
+{"mode": "split", "trial": "missing DLL", "image_bytes": 16976, "runtime_bytes": 2088264, "wall_us": 47102, "runtime": true, "link_us": 8902, "runtime_check_us": 2499}
+{"mode": "stock", "trial": "return to Cargo", "image_bytes": 1082152, "runtime_bytes": 0, "wall_us": 127813, "runtime": false}
+{"mode": "split", "trial": "local allocator", "image_bytes": 1082592, "runtime_bytes": 0, "wall_us": 111183, "runtime": false, "link_us": 16866, "runtime_check_us": 1506}
+{"mode": "split", "trial": "dependency allocator", "image_bytes": 1082768, "runtime_bytes": 0, "wall_us": 134992, "runtime": false, "link_us": 16101, "runtime_check_us": 1554}
+{"mode": "split", "trial": "ordinary edit", "image_bytes": 16960, "runtime_bytes": 2088264, "wall_us": 83335, "runtime": true, "link_us": 9422, "runtime_check_us": 1424}
+{"mode": "split", "trial": "conflict in final byte", "image_bytes": 1082152, "runtime_bytes": 0, "wall_us": 80489, "runtime": false, "link_us": 16299}
+{"mode": "split", "trial": "redirected runtime", "image_bytes": 1082136, "runtime_bytes": 0, "wall_us": 79298, "runtime": false, "link_us": 17004}
+{"mode": "split", "trial": "conflicting DLL", "image_bytes": 1082152, "runtime_bytes": 0, "wall_us": 77438, "runtime": false, "link_us": 16398}
+{"mode": "split", "trial": "direct dylib", "image_bytes": 509048, "runtime_bytes": 0, "wall_us": 150213, "runtime": false, "link_us": 12593, "runtime_check_us": 2561}
+{"mode": "split", "trial": "transitive dylib", "image_bytes": 509552, "runtime_bytes": 0, "wall_us": 161090, "runtime": false, "link_us": 12118, "runtime_check_us": 2511}
+{"invalidation": "ok"}

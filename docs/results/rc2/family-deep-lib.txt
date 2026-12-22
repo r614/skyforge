@@ -1,0 +1,7 @@
+lib auto 0 252 ms dirty 8 bytes 129273 dedicated reused 0
+lib auto 1 162 ms dirty 6 bytes 120779 dedicated reused 0 families split=2 retained=0 instances=3
+lib auto 2 118 ms dirty 2 bytes 7581 dedicated reused 0 families split=2 retained=2 instances=3
+lib auto 3 142 ms dirty 2 bytes 7585 dedicated reused 0 families split=2 retained=2 instances=3
+lib auto 4 130 ms dirty 2 bytes 7589 dedicated reused 0 families split=2 retained=2 instances=3
+lib auto 5 126 ms dirty 1 bytes 3669 dedicated reused 1 families split=2 retained=2 instances=3
+lib median simultaneous edit ms {'auto': 130}

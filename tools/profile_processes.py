@@ -153,6 +153,10 @@ def profile(root, args):
     ctx = multiprocessing.get_context("spawn")
     env = dict(environment(), CARGO_INCREMENTAL="1")
     env.pop("SKYFORGE_TRACE")
+    if args.cargo_default_jobs:
+        # Keep identical CPU affinity and let Cargo size both jobservers.
+        for key in ("CARGO_BUILD_JOBS", "CARGO_MAKEFLAGS", "MFLAGS", "MAKEFLAGS", "RAYON_NUM_THREADS"):
+            env.pop(key, None)
     if args.proxy:
         env["PATH"] = os.environ["PATH"]
     env.pop("SKYFORGE_RUSTC_WORKERS")
@@ -169,8 +173,9 @@ def profile(root, args):
         project, selection, edits = "itoa", ("--test", "test"), []
         for tree in trees:
             tree.mkdir()
-            edits.append(itoa(tree, args.itoa.resolve()))
+            edits.append(itoa(tree, args.itoa.resolve(), body=args.body))
     env.update(SKYFORGE_JOBS=str(args.copies), RUST_TEST_THREADS="1")
+    first = args.prime_first or ("cargo" if args.fixture else "skyforge")
     observers = {}
     scopes = ExitStack()
     samples = {}
@@ -179,12 +184,26 @@ def profile(root, args):
             settings = dict(env)
             if name == "skyforge":
                 settings["SKYFORGE_PORT"] = str(compare.port())
-                if args.one or args.fresh:
-                    settings["SKYFORGE_RUSTC_WORKERS"] = "1" if args.one else "0"
+                if args.workers is not None:
+                    settings["SKYFORGE_RUSTC_WORKERS"] = args.workers
+                if args.literal_data:
+                    settings["SKYFORGE_LITERAL_DATA"] = "1"
+                if args.whole_driver:
+                    settings["SKYFORGE_STREAM_DRIVER"] = "0"
+                if args.arenas is not None:
+                    settings["SKYFORGE_WORKER_ARENAS"] = args.arenas
+                if args.trim_mode is not None:
+                    settings["SKYFORGE_TRIM_WORKERS"] = args.trim_mode
+                if args.backend_jobs:
+                    settings["SKYFORGE_BACKEND_JOBS"] = str(args.backend_jobs)
+                if args.lld_jobs:
+                    settings["SKYFORGE_LLD_JOBS"] = str(args.lld_jobs)
                 if args.gnu_tools:
                     settings["SKYFORGE_GNU_TOOLS"] = "1"
                 if args.split_runtime:
                     settings["SKYFORGE_TEST_RUNTIME"] = "1"
+                if args.typed_queries:
+                    settings["SKYFORGE_TYPED_QUERIES"] = "1"
                 if args.green:
                     settings["SKYFORGE_GREEN"] = "1"
                 if args.imports:
@@ -199,8 +218,6 @@ def profile(root, args):
                 settings.update(SKYFORGE_GRAPH_WRITES="checkpoint", SKYFORGE_CHECKPOINT_INTERVAL="3")
             if name == "skyforge" and args.hash_driver:
                 settings["SKYFORGE_PIN_DRIVER"] = "0"
-            if name == "skyforge" and args.trim:
-                settings["SKYFORGE_TRIM_WORKERS"] = "1"
             if name == "skyforge" and args.development:
                 settings["SKYFORGE_DEVELOPMENT"] = args.development
             exe = cargo(settings) if name == "cargo" else args.launcher.resolve()
@@ -223,7 +240,8 @@ def profile(root, args):
         for n in range(args.rounds + 1):
             for i, edit in enumerate(edits):
                 edit(n + 100 * i)
-            for name in list(observers) if n % 2 or (not n and args.fixture) else reversed(observers):
+            cargo_first = bool(n % 2) if n else first == "cargo"
+            for name in list(observers) if cargo_first else reversed(observers):
                 for kind in ("edit", "unchanged"):
                     caller, _ = observers[name]
                     if not n:
@@ -235,7 +253,7 @@ def profile(root, args):
                             if args.share and kind == "edit":
                                 sharing = retained_objects(home) if name == "skyforge" else {}
                                 print(json.dumps(dict(mode=name, kind="serial_setup", copy=index,
-                                                      processes=procs, share=name == "skyforge",
+                                                      processes=procs, share=name == "skyforge", prime_first=first,
                                                       objects=sharing, calls_ms=latencies,
                                                       **{k: round(v, 3) for k, v in row.items()})), flush=True)
                         continue
@@ -255,13 +273,22 @@ def profile(root, args):
                     samples.setdefault((name, kind), []).append(row)
                     print(json.dumps(dict(mode=name, project=project, kind=kind, round=n, processes=procs,
                                           copies=len(trees), run_tests=args.run_tests, calls_ms=latencies,
+                                          prime_first=first, inherited_arenas=env.get("MALLOC_ARENA_MAX"),
                                           share=args.share and name == "skyforge", objects=sharing,
-                                          workers=("1" if args.one else "0" if args.fresh else "auto") if name == "skyforge" else None,
-                                          trim=args.trim and name == "skyforge",
+                                          workers=(args.workers or "auto") if name == "skyforge" else None,
+                                          body=args.body,
+                                          cargo_default_jobs=args.cargo_default_jobs,
+                                          literal_data=args.literal_data and name == "skyforge",
+                                          trim_mode=args.trim_mode if name == "skyforge" else None,
+                                          arenas=args.arenas if name == "skyforge" else None,
+                                          whole_driver=args.whole_driver and name == "skyforge",
+                                          backend_jobs=args.backend_jobs if name == "skyforge" else None,
+                                          lld_jobs=args.lld_jobs if name == "skyforge" else None,
                                           cpus=args.cpus, frontend=args.frontend and name == "skyforge",
                                           gnu_tools=args.gnu_tools and name == "skyforge",
                                           split_runtime=args.split_runtime and name == "skyforge",
                                           green=args.green and name == "skyforge",
+                                          typed_queries=args.typed_queries and name == "skyforge",
                                           imports=args.imports and name == "skyforge",
                                           checkpoint=args.checkpoint and name == "skyforge",
                                           development=args.development if name == "skyforge" else None,
@@ -273,6 +300,12 @@ def profile(root, args):
         for (name, kind), rows in samples.items():
             result = {k: round(median(r[k] for r in rows), 3) for k in rows[0]}
             print(json.dumps(dict(mode=name, kind=kind, median=result)), flush=True)
+        if args.linux_cgroup:
+            # Keep both scopes alive past the idle deadline so that the
+            # kernel can distinguish surviving file charges from workers.
+            for name, (caller, _) in observers.items():
+                idle = caller.wait_for_shutdown()
+                print(json.dumps(dict(mode=name, kind="shutdown", **idle)), flush=True)
     finally:
         scopes.close()
         for caller, proc in observers.values():
@@ -282,7 +315,8 @@ def profile(root, args):
                 if proc.is_alive():
                     caller.send(False)
             proc.join(5)
-        time.sleep(11)  # release mapped files after the automatic host expires
+        if not args.linux_cgroup:
+            time.sleep(11)  # release mapped files after the automatic host expires
 
 
 if __name__ == "__main__":
@@ -293,13 +327,32 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     fixtures = parser.add_mutually_exclusive_group(required=True)
     fixtures.add_argument("--itoa", type=Path)
+    parser.add_argument("--body", action="store_true", help="edit slice bounds in the itoa probe")
+    parser.add_argument("--cargo-default-jobs", action="store_true",
+                        help="leave Cargo's own job count unset in both arms")
     fixtures.add_argument("--fixture", type=Path, help="a pinned regex or ripgrep scaling fixture")
     parser.add_argument("--rounds", type=int, default=4, choices=range(1, 5))
     parser.add_argument("--proxy", action="store_true")
+    parser.add_argument("--prime-first", choices=("cargo", "skyforge"),
+                        help="choose the first arm to populate the OS page cache during setup")
     workers = parser.add_mutually_exclusive_group()
-    workers.add_argument("--one", action="store_true", help="retain one rustc worker per checkout")
-    workers.add_argument("--fresh", action="store_true", help="reuse Cargo with one-shot rustc processes")
-    parser.add_argument("--trim", action="store_true", help="request allocator trimming between compilations")
+    workers.add_argument("--two", dest="workers", action="store_const", const="2", help="two workers per checkout")
+    workers.add_argument("--one", dest="workers", action="store_const", const="1", help="one worker per checkout")
+    workers.add_argument("--fresh", dest="workers", action="store_const", const="0", help="one-shot compilers")
+    trim = parser.add_mutually_exclusive_group()
+    trim.add_argument("--trim", dest="trim_mode", action="store_const", const="1",
+                      help="trim the worker heap only after requests")
+    trim.add_argument("--untrimmed", dest="trim_mode", action="store_const", const="0",
+                      help="disable worker heap reclamation")
+    trim.add_argument("--prelink-trim", dest="trim_mode", action="store_const", const="link",
+                      help="trim both before GNU linking and after every request")
+    arenas = parser.add_mutually_exclusive_group()
+    arenas.add_argument("--single-arena", dest="arenas", action="store_const", const="1",
+                        help="limit glibc arenas inside rustc workers")
+    arenas.add_argument("--system-arenas", dest="arenas", action="store_const", const="0",
+                        help="leave glibc worker arenas alone")
+    parser.add_argument("--backend-jobs", type=int, choices=(1, 2), help="cap rustc codegen jobs")
+    parser.add_argument("--lld-jobs", type=int, choices=(1, 2), help="cap rust-lld jobs")
     parser.add_argument("--copies", type=int, choices=[1, 2], default=1,
                         help="prime separately, then measure simultaneous divergent edits")
     parser.add_argument("--run-tests", action="store_true", help="include the 11 tests in every timed command")
@@ -311,12 +364,19 @@ if __name__ == "__main__":
     parser.add_argument("--checkpoint", action="store_true", help="use every third full save on the native driver")
     parser.add_argument("--development", choices=("slots", "retained"), help="select an MSVC development link preset")
     parser.add_argument("--hash-driver", action="store_true", help="reread the driver for every command")
+    parser.add_argument("--whole-driver", action="store_true", help="hash the pinned driver in one buffer")
     parser.add_argument("--linux-cgroup", action="store_true", help="measure separate systemd user scopes")
     parser.add_argument("--gnu-tools", action="store_true", help="use host binutils for the Linux test link")
     parser.add_argument("--split-runtime", action="store_true", help="enable the prepared Linux test runtime")
+    parser.add_argument("--typed-queries", action="store_true", help="reuse typed rustc instance selections")
     parser.add_argument("--green", action="store_true", help="recover checked trait predicates")
+    parser.add_argument("--literal-data", action="store_true", help="try separate storage for returned text")
     parser.add_argument("--imports", action="store_true", help="co-locate a generic definition with its sole importer")
     args = parser.parse_args()
+    if args.body and not args.itoa:
+        parser.error("--body requires --itoa")
+    if args.cargo_default_jobs and (not args.itoa or not args.cpus or len(args.cpus) > 2):
+        parser.error("--cargo-default-jobs requires --itoa and one or two explicit CPUs")
     if args.linux_cgroup:
         if sys.platform != "linux" or not shutil.which("systemd-run"):
             parser.error("--linux-cgroup needs systemd-run on Linux")
@@ -324,8 +384,10 @@ if __name__ == "__main__":
         parser.error("use --linux-cgroup on Linux, or Windows Jobs on Windows")
     if args.split_runtime and args.run_tests:
         parser.error("use --no-run with a separate test runtime dependency check")
-    if args.fresh and args.trim:
-        parser.error("one-shot workers exit before trimming")
+    if args.workers == "0" and (args.trim_mode is not None or args.arenas is not None):
+        parser.error("one-shot workers cannot be tuned")
+    if (args.arenas is not None or args.trim_mode == "link" or args.whole_driver) and not args.linux_cgroup:
+        parser.error("GNU heap controls need --linux-cgroup")
     if args.fixture and args.run_tests:
         parser.error("medium fixtures use --no-run and a separate runtime oracle")
     if (args.checkpoint or args.development) and not args.launcher.with_name("skyforge-native-session-v1").is_file():

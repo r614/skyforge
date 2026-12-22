@@ -1,0 +1,20 @@
+{"mode": "driver", "trial": -1, "image_bytes": 1082152, "runtime_bytes": 0, "wall_us": 470983, "runtime": false, "link_us": 171174}
+{"mode": "split", "trial": -1, "image_bytes": 16976, "runtime_bytes": 2088264, "wall_us": 242397, "runtime": true, "link_us": 123115}
+{"mode": "split", "trial": 0, "image_bytes": 16976, "runtime_bytes": 2088264, "wall_us": 199829, "runtime": true, "link_us": 123648}
+{"mode": "driver", "trial": 0, "image_bytes": 1082152, "runtime_bytes": 0, "wall_us": 191583, "runtime": false, "link_us": 131951}
+{"mode": "driver", "trial": 1, "image_bytes": 1082152, "runtime_bytes": 0, "wall_us": 198994, "runtime": false, "link_us": 140722}
+{"mode": "split", "trial": 1, "image_bytes": 16976, "runtime_bytes": 2088264, "wall_us": 185320, "runtime": true, "link_us": 123815}
+{"mode": "split", "trial": 2, "image_bytes": 16976, "runtime_bytes": 2088264, "wall_us": 189239, "runtime": true, "link_us": 131320}
+{"mode": "driver", "trial": 2, "image_bytes": 1082152, "runtime_bytes": 0, "wall_us": 177533, "runtime": false, "link_us": 117878}
+{"mode": "driver", "trial": 3, "image_bytes": 1082152, "runtime_bytes": 0, "wall_us": 194546, "runtime": false, "link_us": 133159}
+{"mode": "split", "trial": 3, "image_bytes": 16976, "runtime_bytes": 2088264, "wall_us": 240633, "runtime": true, "link_us": 179579}
+{"mode": "split", "trial": "unchanged", "image_bytes": 16976, "runtime_bytes": 2088264, "wall_us": 21923, "runtime": true}
+{"mode": "split", "trial": "missing DLL", "image_bytes": 16976, "runtime_bytes": 2088264, "wall_us": 192778, "runtime": true, "link_us": 148998}
+{"mode": "stock", "trial": "return to Cargo", "image_bytes": 1082152, "runtime_bytes": 0, "wall_us": 243155, "runtime": false}
+{"mode": "split", "trial": "local allocator", "image_bytes": 1082592, "runtime_bytes": 0, "wall_us": 173410, "runtime": false, "link_us": 94139}
+{"mode": "split", "trial": "dependency allocator", "image_bytes": 1082768, "runtime_bytes": 0, "wall_us": 196256, "runtime": false, "link_us": 90238}
+{"mode": "split", "trial": "ordinary edit", "image_bytes": 16960, "runtime_bytes": 2088264, "wall_us": 163863, "runtime": true, "link_us": 87696}
+{"mode": "split", "trial": "conflicting DLL", "image_bytes": 1082152, "runtime_bytes": 0, "wall_us": 200701, "runtime": false, "link_us": 137588}
+{"mode": "split", "trial": "direct dylib", "image_bytes": 509048, "runtime_bytes": 0, "wall_us": 444509, "runtime": false, "link_us": 176088}
+{"mode": "split", "trial": "transitive dylib", "image_bytes": 509552, "runtime_bytes": 0, "wall_us": 426052, "runtime": false, "link_us": 145451}
+{"invalidation": "ok"}

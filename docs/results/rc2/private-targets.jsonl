@@ -1,0 +1,3 @@
+{"kind": "prime", "slots": {"0": "west", "1": "east"}, "share": false, "diagnostic_ms": 865, "decision": "unknown", "verified_images": 2}
+{"kind": "edit", "slots": {"0": "west", "1": "east"}, "share": false, "diagnostic_ms": 201, "decision": "incremental", "verified_images": 2}
+{"kind": "revert", "slots": {"0": "west", "1": "east"}, "share": false, "diagnostic_ms": 166, "decision": "incremental", "verified_images": 2}

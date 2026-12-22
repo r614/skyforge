@@ -60,10 +60,11 @@ standard installation without the component and plain `RUSTC_WRAPPER`
 invocations keep their existing behavior.
 
 * Eligible commands start with `test` and can use `--no-run`, `--no-fail-fast`,
-  `--release`, `--lib`, `--tests`, `--test NAME`, `--workspace`, `--locked`,
+  `--release`, `--lib`, `--tests`, `--test NAME`, `--bin NAME`,
+  `-p NAME`, `--package NAME`, `--workspace`, `--locked`,
   `--offline` and `--frozen`. Other flags, compiler overrides and unfamiliar
-  Cargo configuration defer to ordinary Cargo. A simple sccache setting
-  is supported. Use `SKYFORGE_PERSIST=1` for explicit session selection.
+  Cargo configuration defer to ordinary Cargo. Simple `build.jobs` and
+  `build.rustc-wrapper` (sccache) settings are supported. Use `SKYFORGE_PERSIST=1` for explicit session selection.
 * Use `skyforge share test --release` in [trusted checkouts](#choose-which-checkouts-can-share)
   to combine persistence with shared incremental history. The same applies
   to `SKYFORGE_SHARE=1`. Each checkout starts from a compatible snapshot
@@ -94,8 +95,8 @@ invocations keep their existing behavior.
   [interruption checks](results/rc2/restart.md#session-interruption).
 * Optional `SKYFORGE_FRONTEND=1` selects a project checkpoint store using Git or
   `SKYFORGE_COPIES`. To select an absolute trusted location directly, set
-  `SKYFORGE_FRONTEND_DIR` instead. A new eligible incremental test compilation
-  can start with rustc's saved dependency graph and query cache. Cargo uses
+  `SKYFORGE_FRONTEND_DIR` instead. New incremental tests, primary libraries
+  and binaries can start with rustc's saved dependency graph and query cache. Cargo uses
   a dedicated `frontend-v1` target namespace. This remaps the working directory
   to `/skyforge/src`, including absolute `file!()` paths. Custom mappings
   opt out. Existing private histories take precedence. No object files are
@@ -176,7 +177,14 @@ Press **Enter** after each edit. Type **q** to stop. EOF, a failed run or ten id
 Locked, offline sessions can also [reuse registry libraries](driver.md#reusing-registry-libraries) between checkouts. Skyforge uses your configured sccache or keeps eligible release libraries in your Cargo home. It checks source and dependency contents and gives each checkout private outputs. Local builds, build scripts and tests still run under Cargo's control.
 
 **Sessions are for development.** They enable incremental compilation by default.
-Set `SKYFORGE_RUSTC_WORKERS=0` to release compiler memory between edits.
+Set `SKYFORGE_RUSTC_WORKERS=0` to keep Cargo warm while releasing compiler
+memory after each invocation. On glibc Linux a single-job build keeps
+at most one test worker. So does a two-job build on a two-CPU allocation.
+The [memory policy](driver.md#worker-memory)
+also releases free pages and retires workers when headroom shrinks.
+Compare [Linux](results/rc2/linux-memory.md) and
+[Windows measurements](results/rc2/compiler.md#two-concurrent-warm-builds). The [MSVC development linker](driver.md#trying-development-links-on-windows)
+and [Linux test runtime](driver.md#reusable-test-runtime-on-linux) are optional.
 Use ordinary `cargo test --release` for final validation.
 
 See [how sessions work](driver.md#cargo-test-sessions), the
@@ -199,7 +207,9 @@ details on native scheduling, semantic checkpoints and function-level reuse.
 These settings apply to `share`. Unrelated projects already share scheduling
 capacity without sharing their incremental histories.
 
-Skyforge hard-links native objects where possible. Mutable incremental
+Skyforge hard-links native objects where possible. The
+[pinned driver](driver.md#shared-incremental-sessions) can also link
+finalized bitcode, dependency graphs and query caches. Mutable incremental
 files need separate inodes. On x86-64 and Arm64 Linux the first fork tries
 a filesystem copy-on-write clone and falls back to private copies if the
 filesystem lacks support. A warm checkout keeps using its own history.
@@ -297,7 +307,7 @@ Set `SKYFORGE_INNER_WRAPPER` explicitly for complex TOML, relative wrapper paths
 ## How reuse works
 
 1. One cold producer compiles into a private directory. After success, Skyforge publishes the complete directory with an atomic rename. Queued builds wait without occupying compiler slots.
-2. Each checkout forks the baseline once per compatible compilation unit. Skyforge hard-links native objects when possible and copies metadata and bitcode. Subsequent edits use that checkout's private history.
+2. Each checkout forks the baseline once per compatible compilation unit. The regular wrapper links native objects where possible and gives rustc private metadata and bitcode. Subsequent edits use that checkout's private history.
 3. [rustc's incremental engine](https://github.com/rust-lang/rust/blob/1.85.0/compiler/rustc_incremental/src/persist/fs.rs) validates the candidate and manages subsequent sessions. Skyforge never substitutes another checkout's binary. Cargo still decides freshness, links changed executables and runs tests.
 
 Publication needs no additional Skyforge file lock. Cargo and rustc retain their own locks. Build scripts, procedural macro targets and external packages keep their normal incremental locations.

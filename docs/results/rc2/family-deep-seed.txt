@@ -1,0 +1,7 @@
+seed auto 0 314 ms dirty 10 bytes 48922 dedicated reused 0
+seed auto 1 262 ms dirty 3 bytes 19530 dedicated reused 0 families split=2 retained=0 instances=3
+seed auto 2 229 ms dirty 2 bytes 1073 dedicated reused 0 families split=2 retained=2 instances=3
+seed auto 3 206 ms dirty 2 bytes 1073 dedicated reused 0 families split=2 retained=2 instances=3
+seed auto 4 216 ms dirty 2 bytes 1073 dedicated reused 0 families split=2 retained=2 instances=3
+seed auto 5 197 ms dirty 1 bytes 465 dedicated reused 1 families split=2 retained=2 instances=3
+seed median simultaneous edit ms {'auto': 216}

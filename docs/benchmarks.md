@@ -1,5 +1,10 @@
 # Skyforge performance log
 
+The [0.0.2 compiler experiments](results/rc2/compiler.md) cover shared
+frontend results, edited functions and incremental links. See the
+[Linux memory trials](results/rc2/linux-memory.md) for two concurrent
+builds, idle costs, shutdown and raw cgroup measurements.
+
 ## Adaptive scheduling under memory pressure
 
 Run `python tools/bench_pressure.py` on Windows after `cargo build --release --locked`.

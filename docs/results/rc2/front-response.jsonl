@@ -1,0 +1,4 @@
+{"mode": "off", "iteration": 0, "kind": "lib", "link": true, "argfile": true, "optimized": false, "functions": 128, "wait_ms": 0, "wall_ms": 320.02, "processes_ms": [320, 315], "compiler_cpu_ms": 468.75, "waits_us": [], "publish_us": [], "join_us": [89692, 75570], "restores": 0, "typeck": 260, "borrowck": 260, "local_mir": 772}
+{"mode": "prejoin", "iteration": 0, "kind": "lib", "link": true, "argfile": true, "optimized": false, "functions": 128, "wait_ms": 2000, "wall_ms": 388.73, "processes_ms": [388, 266], "compiler_cpu_ms": 296.875, "waits_us": [151135], "publish_us": [2831], "join_us": [59433, 49336], "restores": 1, "typeck": 132, "borrowck": 132, "local_mir": 388}
+{"mode": "off", "median": {"wall_ms": 320.02, "compiler_cpu_ms": 468.75, "typeck": 260, "borrowck": 260, "local_mir": 772}}
+{"mode": "prejoin", "median": {"wall_ms": 388.73, "compiler_cpu_ms": 296.875, "typeck": 132, "borrowck": 132, "local_mir": 388}}

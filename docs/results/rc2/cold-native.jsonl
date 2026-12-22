@@ -1,0 +1,8 @@
+{"early": false, "iteration": 0, "functions": 48, "wall_ms": 846.6, "compiler_cpu_ms": 609.375, "typeck": [52, 2], "baseline_objects": 7, "publish_us": null, "admission_us": 445441, "link_us": 82826, "processes_ms": [847, 489]}
+{"early": true, "iteration": 0, "functions": 48, "wall_ms": 733.01, "compiler_cpu_ms": 562.5, "typeck": [52, 2], "baseline_objects": 7, "publish_us": 13106, "admission_us": 327477, "link_us": 95283, "processes_ms": [463, 733]}
+{"early": true, "iteration": 1, "functions": 48, "wall_ms": 760.28, "compiler_cpu_ms": 578.125, "typeck": [52, 2], "baseline_objects": 7, "publish_us": 13471, "admission_us": 346248, "link_us": 106091, "processes_ms": [501, 760]}
+{"early": false, "iteration": 1, "functions": 48, "wall_ms": 819.02, "compiler_cpu_ms": 609.375, "typeck": [52, 2], "baseline_objects": 7, "publish_us": null, "admission_us": 421151, "link_us": 84455, "processes_ms": [819, 464]}
+{"early": false, "iteration": 2, "functions": 48, "wall_ms": 813.61, "compiler_cpu_ms": 578.125, "typeck": [52, 2], "baseline_objects": 7, "publish_us": null, "admission_us": 414974, "link_us": 80240, "processes_ms": [456, 813]}
+{"early": true, "iteration": 2, "functions": 48, "wall_ms": 747.06, "compiler_cpu_ms": 625.0, "typeck": [52, 2], "baseline_objects": 7, "publish_us": 12970, "admission_us": 338766, "link_us": 98853, "processes_ms": [747, 479]}
+{"early": false, "median": {"wall_ms": 819.02, "compiler_cpu_ms": 609.375, "admission_us": 421151, "link_us": 82826}}
+{"early": true, "median": {"wall_ms": 747.06, "compiler_cpu_ms": 578.125, "admission_us": 338766, "link_us": 98853}}

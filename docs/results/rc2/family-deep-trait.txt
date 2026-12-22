@@ -1,0 +1,7 @@
+trait auto 0 293 ms dirty 8 bytes 53414 dedicated reused 0
+trait auto 1 258 ms dirty 8 bytes 53414 dedicated reused 0 families split=1 retained=0 instances=1
+trait auto 2 301 ms dirty 8 bytes 53266 dedicated reused 0 families split=2 retained=1 instances=2
+trait auto 3 196 ms dirty 2 bytes 979 dedicated reused 0 families split=2 retained=2 instances=2
+trait auto 4 197 ms dirty 2 bytes 979 dedicated reused 0 families split=2 retained=2 instances=2
+trait auto 5 214 ms dirty 1 bytes 489 dedicated reused 1 families split=2 retained=2 instances=2
+trait median simultaneous edit ms {'auto': 197}

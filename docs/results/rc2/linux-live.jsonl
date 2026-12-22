@@ -1,0 +1,30 @@
+{"mode": "stock", "case": "valid", "count": 256, "wall_ms": 17, "valid": true}
+{"mode": "stock", "case": "invalid", "count": 256, "wall_ms": 20, "valid": false}
+{"mode": "audit", "case": "producer", "count": 256, "wall_ms": 16, "valid": true, "variables": 522, "constraints": 782, "passes": 3, "worklist": 1036, "evaluations": 3382, "verified": 0, "accepted": 0, "published": 1, "bytes": 3048, "solve_us": 65}
+{"mode": "audit", "case": "peer", "count": 256, "wall_ms": 16, "valid": true, "variables": 522, "constraints": 782, "passes": 3, "worklist": 0, "evaluations": 3108, "verified": 762, "accepted": 1, "published": 0, "bytes": 3048, "solve_us": 29}
+{"mode": "audit", "case": "changed_term", "count": 256, "wall_ms": 18, "valid": false, "variables": 522, "constraints": 782, "passes": 3, "worklist": 1036, "evaluations": 3383, "verified": 0, "accepted": 0, "published": 1, "bytes": 2032, "solve_us": 64}
+{"mode": "audit", "case": "torn", "count": 256, "wall_ms": 18, "valid": true, "variables": 522, "constraints": 782, "passes": 3, "worklist": 1036, "evaluations": 3382, "verified": 0, "accepted": 0, "published": 1, "bytes": 3048, "solve_us": 84}
+{"mode": "audit", "case": "bad_index", "count": 256, "wall_ms": 17, "valid": true, "variables": 522, "constraints": 782, "passes": 3, "worklist": 1036, "evaluations": 3382, "verified": 0, "accepted": 0, "published": 1, "bytes": 3048, "solve_us": 79}
+{"mode": "audit", "case": "wrong_result", "count": 256, "wall_ms": 16, "valid": true, "variables": 522, "constraints": 782, "passes": 3, "worklist": 782, "evaluations": 3890, "verified": 761, "accepted": 0, "published": 1, "bytes": 3048, "solve_us": 78}
+{"mode": "audit", "case": "prefix", "count": 256, "wall_ms": 17, "valid": true, "variables": 522, "constraints": 782, "passes": 4, "worklist": 1035, "evaluations": 4164, "verified": 1, "accepted": 0, "published": 1, "bytes": 3048, "solve_us": 77}
+{"mode": "audit", "case": "oversize", "count": 256, "wall_ms": 17, "valid": true, "variables": 522, "constraints": 782, "passes": 3, "worklist": 1036, "evaluations": 3382, "verified": 0, "accepted": 0, "published": 1, "bytes": 3048, "solve_us": 81}
+{"mode": "audit", "case": "shuffled", "count": 256, "wall_ms": 17, "valid": true, "variables": 522, "constraints": 782, "passes": 3, "worklist": 1533, "evaluations": 3880, "verified": 0, "accepted": 0, "published": 1, "bytes": 3036, "solve_us": 75}
+{"mode": "audit", "case": "reverse", "count": 256, "wall_ms": 15, "valid": true, "variables": 522, "constraints": 782, "passes": 2, "worklist": 0, "evaluations": 1564, "verified": 0, "accepted": 0, "published": 0, "bytes": 0, "solve_us": 8}
+{"mode": "stock", "case": "edit-0", "count": 256, "wall_ms": 16, "valid": true}
+{"mode": "local", "case": "edit-0", "count": 256, "wall_ms": 17, "valid": true, "variables": 522, "constraints": 782, "passes": 257, "worklist": 0, "evaluations": 200974, "verified": 0, "accepted": 0, "published": 0, "bytes": 0, "solve_us": 852}
+{"mode": "worklist", "case": "edit-0", "count": 256, "wall_ms": 15, "valid": true, "variables": 522, "constraints": 782, "passes": 3, "worklist": 1036, "evaluations": 3382, "verified": 0, "accepted": 0, "published": 0, "bytes": 0, "solve_us": 22}
+{"mode": "share", "case": "edit-0", "count": 256, "wall_ms": 15, "valid": true, "variables": 522, "constraints": 782, "passes": 3, "worklist": 0, "evaluations": 3108, "verified": 762, "accepted": 1, "published": 0, "bytes": 3048, "solve_us": 29}
+{"mode": "share", "case": "edit-1", "count": 256, "wall_ms": 16, "valid": true, "variables": 522, "constraints": 782, "passes": 3, "worklist": 0, "evaluations": 3108, "verified": 762, "accepted": 1, "published": 0, "bytes": 3048, "solve_us": 38}
+{"mode": "worklist", "case": "edit-1", "count": 256, "wall_ms": 26, "valid": true, "variables": 522, "constraints": 782, "passes": 3, "worklist": 1036, "evaluations": 3382, "verified": 0, "accepted": 0, "published": 0, "bytes": 0, "solve_us": 22}
+{"mode": "local", "case": "edit-1", "count": 256, "wall_ms": 16, "valid": true, "variables": 522, "constraints": 782, "passes": 257, "worklist": 0, "evaluations": 200974, "verified": 0, "accepted": 0, "published": 0, "bytes": 0, "solve_us": 780}
+{"mode": "stock", "case": "edit-1", "count": 256, "wall_ms": 16, "valid": true}
+{"mode": "stock", "case": "edit-2", "count": 256, "wall_ms": 17, "valid": true}
+{"mode": "local", "case": "edit-2", "count": 256, "wall_ms": 16, "valid": true, "variables": 522, "constraints": 782, "passes": 257, "worklist": 0, "evaluations": 200974, "verified": 0, "accepted": 0, "published": 0, "bytes": 0, "solve_us": 871}
+{"mode": "worklist", "case": "edit-2", "count": 256, "wall_ms": 16, "valid": true, "variables": 522, "constraints": 782, "passes": 3, "worklist": 1036, "evaluations": 3382, "verified": 0, "accepted": 0, "published": 0, "bytes": 0, "solve_us": 21}
+{"mode": "share", "case": "edit-2", "count": 256, "wall_ms": 15, "valid": true, "variables": 522, "constraints": 782, "passes": 3, "worklist": 0, "evaluations": 3108, "verified": 762, "accepted": 1, "published": 0, "bytes": 3048, "solve_us": 30}
+{"mode": "stock", "median": {"wall_ms": 16}}
+{"mode": "local", "median": {"wall_ms": 16, "solve_us": 852, "evaluations": 200974}}
+{"mode": "worklist", "median": {"wall_ms": 16, "solve_us": 22, "evaluations": 3382}}
+{"mode": "share", "median": {"wall_ms": 15, "solve_us": 30, "evaluations": 3108}}
+{"mode": "audit", "case": "live-producer", "count": 256, "producer_running": true, "variables": 522, "constraints": 782, "passes": 3, "worklist": 1036, "evaluations": 3382, "verified": 0, "accepted": 0, "published": 1, "bytes": 3048, "solve_us": 66}
+{"mode": "audit", "case": "live-consumer", "count": 256, "producer_running": true, "variables": 522, "constraints": 782, "passes": 3, "worklist": 0, "evaluations": 3108, "verified": 762, "accepted": 1, "published": 0, "bytes": 3048, "solve_us": 28}

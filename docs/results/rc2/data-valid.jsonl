@@ -1,0 +1,15 @@
+{"case": "stock_consumer", "step": 0, "objects": 10, "retained": 0}
+{"case": "stock_consumer", "step": 1, "objects": 10, "retained": 10}
+{"case": "stock_consumer", "step": 2, "objects": 10, "retained": 9}
+{"case": "stock_consumer", "step": 3, "objects": 10, "retained": 9}
+{"case": "stock_consumer", "step": 4, "objects": 10, "retained": 9}
+{"case": "stock_consumer", "step": 5, "objects": 10, "retained": 9}
+{"case": "diagnostics", "type_error": true, "missing_name": true}
+{"case": "mode_switch", "enabled": false, "step": 0, "binaries": 1, "calls": 2, "returned": 0}
+{"case": "mode_switch", "enabled": true, "step": 1, "binaries": 2, "calls": 2, "returned": 1}
+{"case": "mode_switch", "enabled": true, "step": 2, "binaries": 2, "calls": 2, "returned": 1}
+{"case": "mode_switch", "enabled": false, "step": 3, "binaries": 2, "calls": 2, "returned": 0}
+{"case": "mode_switch", "enabled": true, "step": 4, "binaries": 2, "calls": 0, "returned": 0}
+{"case": "mode_switch", "enabled": true, "step": 5, "binaries": 2, "calls": 0, "returned": 0}
+{"case": "recovered", "type_error": true}
+{"case": "macro", "original_tokens": true}

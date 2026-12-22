@@ -1,0 +1,13 @@
+pair single 0 203 ms dirty 8 bytes 65672 dedicated reused 0
+pair auto 0 188 ms dirty 8 bytes 65672 dedicated reused 0
+pair auto 1 169 ms dirty 5 bytes 62200 dedicated reused 0 families split=2 retained=0 instances=3
+pair single 1 252 ms dirty 4 bytes 59272 dedicated reused 0 families split=1 retained=0 instances=1
+pair single 2 211 ms dirty 2 bytes 29648 dedicated reused 0 families split=1 retained=1 instances=1
+pair auto 2 121 ms dirty 2 bytes 2232 dedicated reused 0 families split=2 retained=2 instances=3
+pair auto 3 157 ms dirty 2 bytes 2232 dedicated reused 0 families split=2 retained=2 instances=3
+pair single 3 144 ms dirty 2 bytes 29648 dedicated reused 0 families split=1 retained=1 instances=1
+pair single 4 142 ms dirty 2 bytes 29648 dedicated reused 0 families split=1 retained=1 instances=1
+pair auto 4 143 ms dirty 2 bytes 2232 dedicated reused 0 families split=2 retained=2 instances=3
+pair auto 5 130 ms dirty 1 bytes 1008 dedicated reused 1 families split=2 retained=2 instances=3
+pair single 5 123 ms dirty 1 bytes 1008 dedicated reused 0 families split=1 retained=1 instances=1
+pair median simultaneous edit ms {'auto': 143, 'single': 144}
