@@ -32,6 +32,6 @@ diff --git a/driver/src/main.rs b/driver/src/main.rs
 +        rustc_interface::stage::direct_seed(u64::from_str_radix(key, 16).unwrap());
 +        args.remove(1);
 +    }
-     compile(&args, link, native, false).0
- }
- 
+     let status = compile(&args, link, native, false).0;
+     #[cfg(all(skyforge_shared, target_os = "linux", target_env = "gnu"))]
+     if status == ExitCode::SUCCESS {

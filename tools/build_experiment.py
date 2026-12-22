@@ -114,17 +114,21 @@ GRAPH_INPUTS = {
 }
 CRATES = ("rustc_incremental", "rustc_monomorphize", "rustc_ast_lowering", "rustc_interface", "rustc_driver_impl")
 PATCHES = ROOT / "patches/rustc"
+BASE_PATCHES = ("compiler", "partition", "driver", "phases", "views", "gate", "kept", "release", "resolver",
+                "reading", "seed", "seed_driver", "query_view")
 DEST = ROOT / "target/experiment/release"
 
 
-def apply_patch(stage, env, name):
+def apply_patch(stage, env, name, *, include=None):
     # The scratch tree normally sits inside Skyforge's target/. Git can
     # discover the outer repository and silently skip every path as outside
     # the current prefix, even with --no-index and exit status zero.
     isolated = dict(env, GIT_CEILING_DIRECTORIES=str(stage.parent))
     data = (PATCHES / f"{name}.patch").read_bytes().replace(b"\r\n", b"\n")
-    subprocess.run(["git", "-c", "core.autocrlf=false", "apply", "--no-index", "-"],
-                   input=data, check=True, cwd=stage, env=isolated)
+    command = ["git", "-c", "core.autocrlf=false", "apply", "--no-index"]
+    if include:
+        command.append(f"--include={include}")
+    subprocess.run([*command, "-"], input=data, check=True, cwd=stage, env=isolated)
     if name == "partition":
         source = (stage / "rustc_monomorphize/src/partitioning.rs").read_text("utf-8")
         if not all(hook in source for hook in ("isolation::place(cx,", "isolation::reserve(cx,",
@@ -163,8 +167,7 @@ def patch(stage, env, *, owners=False, candidates=False, expansion=False, parser
         raw = path.read_bytes()
         if b"\r\n" in raw:
             path.write_bytes(raw.replace(b"\r\n", b"\n"))
-    patches = ["compiler", "partition", "driver", "phases", "views", "gate", "kept", "release", "resolver",
-               "reading", "seed", "seed_driver", "query_view"]
+    patches = list(BASE_PATCHES)
     for name in ("graph.rs", "spare.rs", "seed.rs", "window.rs", "causes.rs"):
         (stage / "rustc_incremental/src" / name).write_bytes((PATCHES / name).read_bytes().replace(b"\r\n", b"\n"))
     shutil.copyfile(PATCHES / "reading.rs", stage / "rustc_incremental/src/persist/reading.rs")

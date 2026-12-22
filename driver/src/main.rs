@@ -357,6 +357,9 @@ impl Callbacks for Driver {
                 &sess.target,
             );
             Box::new(Backend {
+                inputs,
+                inner,
+                trace,
                 #[cfg(skyforge_shared)]
                 library: library::Policy::from_options(&sess.opts),
                 #[cfg(skyforge_shared)]
@@ -364,9 +367,6 @@ impl Callbacks for Driver {
                     && sess.opts.incremental.is_some()
                     && !sess.opts.unstable_opts.incremental_verify_ich
                     && !sess.opts.unstable_opts.query_dep_graph,
-                inputs,
-                inner,
-                trace,
                 link,
                 incremental_link,
                 handoff,
@@ -440,13 +440,13 @@ impl Callbacks for Driver {
 }
 
 struct Backend {
+    inputs: Option<Arc<inputs::Stats>>,
+    incremental_link: bool,
+    link: Option<String>,
     #[cfg(skyforge_shared)]
     library: library::Policy,
     #[cfg(skyforge_shared)]
     cache_paths: bool,
-    inputs: Option<Arc<inputs::Stats>>,
-    incremental_link: bool,
-    link: Option<String>,
     inner: Box<dyn CodegenBackend>,
     trace: bool,
     handoff: Option<(Arc<std::fs::File>, Arc<semantic::Checkpoint>)>,
