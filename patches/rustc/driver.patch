@@ -80,7 +80,18 @@ diff --git a/driver/src/main.rs b/driver/src/main.rs
          if self.trace {
              eprintln!(
                  "skyforge: backend phase_slot={} link_wait_us={} link_us={}",
-@@ -505,6 +530,7 @@
+@@ -478,7 +503,9 @@
+     rustc_driver::install_ice_hook(rustc_driver::DEFAULT_BUG_REPORT_URL, |_| ());
+     rustc_driver::install_ctrlc_handler();
+     if worker {
+-        return worker::serve(&args, native).unwrap_or(ExitCode::FAILURE);
++        let code = worker::serve(&args, native).unwrap_or(ExitCode::FAILURE);
++        rustc_interface::stage::retire_linker();
++        return code;
+     }
+     let link = args
+         .get(1)
+@@ -505,6 +532,7 @@
              }
          }
      }

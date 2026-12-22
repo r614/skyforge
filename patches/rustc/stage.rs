@@ -640,6 +640,11 @@ pub fn linked() {
     }
 }
 
+/// On a clean exit an experimental worker may seal its last LINK receipt.
+pub fn retire_linker() {
+    let _ = journal::retire();
+}
+
 /// Expected parent of the compiler's temporary outputs.
 pub fn current() -> Option<PathBuf> {
     match OWNED.lock().unwrap().as_ref()? {

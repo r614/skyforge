@@ -47,6 +47,8 @@ def probe(root, args):
                SKYFORGE_PORT=str(port()), SKYFORGE_DEVELOPMENT="slots", VSLANG="1033",
                SKYFORGE_SESSION_TRACE="1", SKYFORGE_TIME_PASSES="1", RUST_TEST_THREADS="1",
                SKYFORGE_RUSTC_WORKERS="2", SKYFORGE_BACKEND_JOBS="1", CARGO_BUILD_JOBS="1")
+    if args.resume:
+        env["SKYFORGE_RESUME_LINK"] = "1"
     if args.share:
         env["SKYFORGE_COPIES"] = str(tree)
     manifest = ('[package]\nname="sf_pair"\nversion="0.1.0"\nedition="2021"\n[workspace]\n'
@@ -59,13 +61,30 @@ def probe(root, args):
     command = [args.launcher.resolve(), *(["share"] if args.share else []),
                "test", "--release", "--frozen", "--test", "east", "--test", "west", "--no-run"]
     baseline = None
-    for kind, values in (("prime", (90, 140)), ("edit", (91, 141)), ("revert", (90, 140))):
+    cases = [("prime", (90, 140)), ("edit", (91, 141)), ("revert", (90, 140))]
+    if args.resume:
+        cases.extend([("restart", (92, 142)), ("reset", (93, 143)), ("after_reset", (94, 144))])
+    for kind, values in cases:
+        new_host = kind in ("restart", "reset")
+        if new_host:
+            time.sleep(11)
+            assert not list(spool.glob("skyforge-objects-*"))
+            records = list((root / "local/.skyforge/sessions-v2").glob("links-*.sfl"))
+            assert len(records) == len(NAMES)
+            for record in records:
+                assert record.read_bytes()[:8] == b"SFLINK05"
+                if kind == "reset":
+                    # Drop only the optional records in this temporary user profile.
+                    # Rustc histories and both LINK output pairs stay in place.
+                    record.unlink()
         for name, value in zip(NAMES, values):
             edit(tree, name, value)
         if kind == "prime":
             run(["cargo", "generate-lockfile", "--offline"], tree, env)
         elapsed, log = run(command, tree, env)
-        warm = kind != "prime"
+        warm = kind not in ("prime", "reset")
+        if new_host and "resumed prepared session" in log:
+            raise RuntimeError("host did not expire")
         rows = re.findall(r"journal_slot=(\d+) journal_warm=([01])(?: journal_crate=(\w+))?", log)
         slots = {int(slot): name for slot, _, name in rows}
         if (len(rows) != 2 or len(slots) != 2 or any(int(hit) != warm for _, hit, _ in rows)
@@ -74,6 +93,10 @@ def probe(root, args):
             raise RuntimeError(f"missing distinct journals on {kind}: {rows}\n{log[-1800:]}")
         if not warm:
             baseline = slots
+        elif new_host:
+            # The order of the two target invocations can change when
+            # Cargo starts again. Handoffs are keyed by target, not slot.
+            baseline = slots
         elif slots != baseline or not all(s in log for s in (
                 "resumed prepared session", "graph_hit=1", "reused=2")):
             raise RuntimeError(f"lost host or target identity on {kind}: {slots}\n{log[-1800:]}")
@@ -81,6 +104,8 @@ def probe(root, args):
         # alone doesn't establish that either link ran incrementally.
         verdict = decision(log)
         updates = log.lower().count("modules have changed since prior linking")
+        if kind == "reset" and verdict != "full":
+            raise RuntimeError("missing receipt failed to force a full link")
         if warm and (verdict != "incremental" or updates != 2):
             facts = [line[:300] for line in log.splitlines()
                      if re.search(r"(?i)lnk\d+|performing full|modules have|linker|journal_", line)]
@@ -91,13 +116,15 @@ def probe(root, args):
                 raise RuntimeError(f"missing LINK database for {exe}")
             run([exe], tree, env, required_stdout="test result: ok. 1 passed")
         print(json.dumps(dict(kind=kind, slots=slots, share=args.share, diagnostic_ms=elapsed,
-                              decision=verdict, verified_images=2)), flush=True)
+                              decision=verdict, resume=args.resume, warm_receipts=sum(int(r[1]) for r in rows),
+                              verified_images=2)), flush=True)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--launcher", type=Path, default=ROOT / "target/experiment/release/skyforge.exe")
     parser.add_argument("--share", action="store_true")
+    parser.add_argument("--resume", action="store_true", help="also check idle expiry and a receipt reset")
     parser.add_argument("--cpus", type=int, nargs="+")
     args = parser.parse_args()
     if os.name != "nt" or not args.launcher.with_name("skyforge-native-session-v1").is_file():

@@ -95,9 +95,23 @@ fn development(persistent: bool) -> Result<(), &'static str> {
 // The actual Cargo parent owns any link receipt, including when both
 // persistent slots are busy. No private tokens enter the rendezvous key.
 fn reserve(cmd: &mut std::process::Command) -> Option<(std::fs::File, receipt::Owner)> {
-    cmd.env_remove(receipt::TOKEN).env_remove(receipt::SLOTS);
+    cmd.env_remove(receipt::TOKEN)
+        .env_remove(receipt::SLOTS)
+        .env_remove("SKYFORGE_RESUME_LINK");
     if env::var("SKYFORGE_OBJECT_STAGE").as_deref() != Ok("journal") {
         return None;
+    }
+    // Only the detached host has a private, checked rendezvous root.
+    // A busy host's one-shot fallback keeps an independent namespace.
+    if env::var("SKYFORGE_RESUME_LINK").as_deref() == Ok("1")
+        && env::args_os().nth(1).as_deref() == Some("--skyforge-host".as_ref())
+    {
+        if let Some((file, token, owner, slots)) = receipt::resume() {
+            cmd.env(receipt::TOKEN, token)
+                .env(receipt::SLOTS, slots)
+                .env("SKYFORGE_RESUME_LINK", "1");
+            return Some((file, owner));
+        }
     }
     let (file, token) = receipt::create().ok()?;
     let (owner, slots) = receipt::create_slots(&token)?;
@@ -137,6 +151,9 @@ fn main() -> std::process::ExitCode {
         env::set_var("SKYFORGE_CHECKPOINT_SESSION", format!("{tag:016x}"));
     }
     let _owner = if env::var("SKYFORGE_OBJECT_STAGE").as_deref() == Ok("journal") {
+        // Interactive sessions own only temporary names. Only reserve()
+        // enables a shutdown handoff after winning the repeatable spool.
+        env::remove_var("SKYFORGE_RESUME_LINK");
         env::remove_var(receipt::TOKEN);
         env::remove_var(receipt::SLOTS);
         receipt::create().ok().map(|(file, id)| {

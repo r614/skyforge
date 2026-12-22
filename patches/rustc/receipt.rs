@@ -140,8 +140,11 @@ fn identity(file: &File) -> Option<String> {
 
 #[allow(dead_code)]
 pub fn create() -> io::Result<(File, String)> {
+    create_for((u128::from(nonce()) << 64) | u128::from(nonce()))
+}
+
+fn create_for(owner: u128) -> io::Result<(File, String)> {
     const DELETE_ON_CLOSE: u32 = 0x0400_0000;
-    let owner = (u128::from(nonce()) << 64) | u128::from(nonce());
     let key = format!("{owner:032x}");
     let mut file = File::options()
         .read(true)
@@ -156,6 +159,20 @@ pub fn create() -> io::Result<(File, String)> {
     header[MAGIC.len()..COUNTS].copy_from_slice(&owner.to_le_bytes());
     file.write_all(&header)?;
     Ok((file, key + &id))
+}
+
+// Stable directory only. The launcher still exclusively creates a fresh
+// DELETE_ON_CLOSE file and empty spool. Never open an abandoned spool.
+// A collision or competing host gets an ordinary private namespace.
+#[allow(dead_code)]
+pub fn resume() -> Option<(File, String, Owner, String)> {
+    use std::hash::{DefaultHasher, Hash};
+    let mut hash = DefaultHasher::new();
+    env::current_dir().ok()?.hash(&mut hash);
+    let owner = (u128::from(u64::from_le_bytes(*b"SFLINK05")) << 64) | u128::from(hash.finish());
+    let (file, token) = create_for(owner).ok()?;
+    let (slots, name) = create_slots(&token)?;
+    Some((file, token, slots, name))
 }
 
 #[allow(dead_code)]

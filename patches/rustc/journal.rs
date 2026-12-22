@@ -9,7 +9,7 @@ use std::{
     collections::{BTreeMap, btree_map::Entry},
     fs::File,
     io::{Read, Seek, SeekFrom, Write},
-    path::Path,
+    path::{Path, PathBuf},
     time::SystemTime,
 };
 
@@ -27,6 +27,7 @@ pub(super) struct Journal {
     inputs: BTreeMap<Hash, Option<Hash>>,
     latest: u64,
     pub matched: usize,
+    pair: Option<PathBuf>,
 }
 
 // Bind each payload to the live receipt and the actual executable. Two
@@ -45,6 +46,253 @@ fn target(dir: &Path, id: &str, name: &str, owner: &str) -> Option<Hash> {
             .finalize()
             .as_bytes(),
     )
+}
+
+// While a worker is alive its own last input record is authoritative.
+// This is one small entry per process, never a retained EXE or an open
+// target handle. A disk checksum by itself cannot authorize a restart.
+struct Live {
+    image: PathBuf,
+    stamp: Hash,
+    body: Hash,
+    scope: Hash,
+    slot: usize,
+    count: u16,
+}
+
+static LIVE: std::sync::Mutex<Option<Live>> = std::sync::Mutex::new(None);
+
+struct Outputs {
+    files: [File; 2],
+    sizes: [u64; 2],
+    stamp: Hash,
+}
+
+impl Outputs {
+    // Names come from rustc, never from the saved bytes. Reject a changed
+    // file ID even for an otherwise identical copy with a restored mtime.
+    fn stamp(exe: &Path) -> Option<Hash> {
+        let trace = std::env::var_os("SKYFORGE_TRACE").is_some();
+        let start = trace.then(std::time::Instant::now);
+        // Reopening a freshly linked image for data can be expensive.
+        // The live journal needs only file identity, size and timestamps.
+        let read = trace && std::env::var("SKYFORGE_LINK_STAMP").as_deref() == Ok("read");
+        let stamp = Self::open(exe, read)?.stamp;
+        if let Some(start) = start {
+            eprintln!(
+                "skyforge: measurements link_stamp_us={} stamp_read={}",
+                start.elapsed().as_micros(),
+                u8::from(read)
+            );
+        }
+        Some(stamp)
+    }
+
+    fn open(exe: &Path, read_data: bool) -> Option<Self> {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        const FILE_READ_ATTRIBUTES: u32 = 0x80;
+        const GENERIC_READ: u32 = 0x8000_0000;
+        let open = |path: &Path| {
+            File::options()
+                .access_mode(if read_data {
+                    GENERIC_READ
+                } else {
+                    FILE_READ_ATTRIBUTES
+                })
+                .share_mode(1)
+                .custom_flags(0x0020_0000)
+                .open(path)
+                .ok()
+        };
+        let files = [open(exe)?, open(&exe.with_extension("ilk"))?];
+        let mut sizes = [0; 2];
+        let mut stamp = blake3::Hasher::new();
+        for (file, size) in files.iter().zip(&mut sizes) {
+            let meta = file.metadata().ok()?;
+            *size = meta.len();
+            if !meta.is_file() || *size == 0 || meta.file_attributes() & 0x400 != 0 {
+                return None;
+            }
+            stamp
+                .update(&meta.volume_serial_number()?.to_le_bytes())
+                .update(&meta.file_index()?.to_le_bytes())
+                .update(&meta.last_write_time().to_le_bytes())
+                .update(&size.to_le_bytes());
+        }
+        Some(Self {
+            files,
+            sizes,
+            stamp: *stamp.finalize().as_bytes(),
+        })
+    }
+
+    // On normal worker exit and on a new host's first use, bind the input
+    // history to *both* complete LINK outputs. A large pair can still use
+    // its live receipt but never causes an unbounded scan at shutdown.
+    fn seal(&mut self, body: &Hash) -> Option<Hash> {
+        if self.sizes[0].checked_add(self.sizes[1])? > 16 << 20 {
+            return None;
+        }
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"skyforge-link-seal-v2")
+            .update(body)
+            .update(&self.stamp);
+        let mut buffer = [0u8; 32 * 1024];
+        for (file, mut left) in self.files.iter_mut().zip(self.sizes) {
+            while left != 0 {
+                let n = left.min(buffer.len() as u64) as usize;
+                file.read_exact(&mut buffer[..n]).ok()?;
+                hash.update(&buffer[..n]);
+                left -= n as u64;
+            }
+        }
+        Some(*hash.finalize().as_bytes())
+    }
+}
+
+// Only a new target or an exiting worker accesses the persistent store.
+// Do not decode any path from stored data.
+fn archive(scope: &Hash, create: bool) -> Option<File> {
+    // Two choices let related targets coexist even on an index collision.
+    // Prefer the matching record, then a vacant entry. A busy bucket is a
+    // cache miss. Only a successful publication can evict another target.
+    let mut victim = None;
+    let base = scope[0] & 126;
+    for index in [base, base + 1] {
+        let Some(mut file) = bucket(index, create) else {
+            continue;
+        };
+        let start = file.stream_position().ok()?;
+        let mut prefix = [0; PREFIX];
+        let vacant = file.read_exact(&mut prefix).is_err();
+        file.seek(SeekFrom::Start(start)).ok()?;
+        if (!vacant && prefix[24..] == *scope) || (vacant && create) {
+            return Some(file);
+        }
+        if create {
+            victim = Some(file);
+        }
+    }
+    victim
+}
+
+fn bucket(index: u8, create: bool) -> Option<File> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    const MAGIC: &[u8; 8] = b"SFLINK05";
+    let home = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
+    if !home.is_absolute() {
+        return None;
+    }
+    let root = home.join(".skyforge");
+    let _parent = receipt::guard(&root)?;
+    let dir = root.join("sessions-v2");
+    let _guard = receipt::guard(&dir)?;
+    let path = dir.join(format!("links-{index:02x}.sfl"));
+    // Open the final entry itself. Never modify a link, reparse point
+    // or file outside the fixed format and size bounds.
+    let mut options = File::options();
+    options
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .custom_flags(0x0020_0000);
+    let (mut file, new) = if create {
+        match options.create_new(true).open(&path) {
+            Ok(file) => (file, true),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                (options.create_new(false).open(&path).ok()?, false)
+            }
+            Err(_) => return None,
+        }
+    } else {
+        (options.open(path).ok()?, false)
+    };
+    let meta = file.metadata().ok()?;
+    if !meta.is_file()
+        || meta.file_attributes() & 0x400 != 0
+        || meta.number_of_links() != Some(1)
+        || meta.len() > (MAGIC.len() + MAX_BYTES) as u64
+    {
+        return None;
+    }
+    if new {
+        file.write_all(MAGIC).ok()?;
+    } else {
+        let mut header = [0; 8];
+        file.read_exact(&mut header).ok()?;
+        if &header != MAGIC {
+            return None;
+        }
+    }
+    Some(file)
+}
+
+fn restore(image: &Path, scope: &Hash) -> Option<Vec<u8>> {
+    let mut file = archive(scope, false)?;
+    let start = file.stream_position().ok()?;
+    let size = (file.metadata().ok()?.len().checked_sub(start)?) as usize;
+    if !(PREFIX + INPUT + 32..=MAX_BYTES).contains(&size) || (size - PREFIX - 32) % INPUT != 0 {
+        return None;
+    }
+    let mut data = vec![0; size];
+    file.read_exact(&mut data).ok()?;
+    let (body, seal) = data.split_at(size - 32);
+    if body[24..PREFIX] != *scope
+        || Outputs::open(image, true)?.seal(blake3::hash(body).as_bytes())? != seal
+    {
+        return None;
+    }
+    // Consume this handoff before making any of its previous names visible.
+    // A killed worker leaves a miss. Only clean retirement can republish.
+    file.set_len(start).ok()?;
+    data.truncate(size - 32);
+    Some(data)
+}
+
+fn verified(body: &[u8], sum: &[u8], image: Option<&Path>) -> bool {
+    let digest = *blake3::hash(body).as_bytes();
+    if sum != digest {
+        return false;
+    }
+    // This record is already bound to the live temporary file. A worker
+    // with its own previous result can additionally veto a replaced pair.
+    if let Some(image) = image
+        && let Some(live) = LIVE.lock().unwrap().take()
+    {
+        return live.body == digest
+            && live.image == image
+            && Outputs::stamp(image) == Some(live.stamp);
+    }
+    true
+}
+
+// A worker serves exactly one immutable Cargo command. Only that worker
+// can promote its own last successful link. Reopen the receipt under the
+// same nonblocking claim. A busy writer, a killed worker or a torn seal
+// all cost one full link. Nothing here can authorize compiler cache hits.
+pub(super) fn retire() -> Option<()> {
+    let live = LIVE.lock().ok()?.take()?;
+    let (mut file, _, counts) = receipt::claim()?;
+    if counts[live.slot] != live.count {
+        return None;
+    }
+    let size = PREFIX + INPUT * usize::from(live.count);
+    file.seek(SeekFrom::Start(offset(live.slot))).ok()?;
+    let mut data = vec![0; size + 32];
+    file.read_exact(&mut data).ok()?;
+    if blake3::hash(&data[..size]).as_bytes() != &live.body || data[size..] != live.body {
+        return None;
+    }
+    let mut outputs = Outputs::open(&live.image, true)?;
+    if outputs.stamp != live.stamp {
+        return None;
+    }
+    let seal = outputs.seal(&live.body)?;
+    data[size..].copy_from_slice(&seal);
+    let mut saved = archive(&live.scope, true)?;
+    let start = saved.stream_position().ok()?;
+    saved.set_len(start).ok()?;
+    saved.write_all(&data).ok()
 }
 
 // Fixed offsets prevent one target from relocating or truncating a
@@ -79,12 +327,24 @@ impl Journal {
         // One non-blocking writer for the receipt and its bounded hardlink
         // pool. A competing compiler keeps rustc's ordinary temporary names.
         let (mut file, owner, counts) = receipt::claim()?;
-        let scope = target(dir, id, name, &owner)?;
+        let resume = std::env::var("SKYFORGE_RESUME_LINK").as_deref() == Ok("1");
+        // A durable scope uses the repeatable namespace, excluding the
+        // ID of the fresh DELETE_ON_CLOSE file. claim() still checks it.
+        let scope = target(dir, id, name, if resume { &owner[..32] } else { &owner })?;
+        let pair = if resume {
+            if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                return None;
+            }
+            Some(dir.join(format!("{name}-{id}.exe")))
+        } else {
+            None
+        };
         let mut slot = None;
         let mut old_len = file.metadata().ok()?.len();
         if old_len > offset(receipt::TARGETS) {
             return None;
         }
+        let mut previous = None;
         let mut prefix = [0; PREFIX];
         let mut inputs = BTreeMap::new();
         let mut latest = 0;
@@ -115,10 +375,26 @@ impl Journal {
             prior[..PREFIX].copy_from_slice(&header);
             file.read_exact(&mut prior[PREFIX..]).ok()?;
             let (body, sum) = prior.split_at(prior.len() - 32);
-            if blake3::hash(body).as_bytes() != sum {
-                return None;
+            if !verified(body, sum, pair.as_deref()) {
+                if pair.is_none() {
+                    return None;
+                }
+                // A stale, missing or changed image, even one with the
+                // same timestamp, must never authorize the old namespace.
+                // The slot is invalidated below before issuing a new tag.
+                continue;
             }
-            prefix = header;
+            prior.truncate(size - 32);
+            previous = Some(prior);
+        }
+        if slot.is_none()
+            && counts.contains(&0)
+            && let Some(image) = pair.as_deref()
+        {
+            previous = restore(image, &scope);
+        }
+        if let Some(body) = previous {
+            prefix.copy_from_slice(&body[..PREFIX]);
             latest = u64::from_le_bytes(prefix[16..24].try_into().ok()?);
             for part in body[PREFIX..].chunks_exact(INPUT) {
                 let name = part[..32].try_into().ok()?;
@@ -144,12 +420,13 @@ impl Journal {
         } else {
             // Leave a full receipt untouched. Evicting a live namespace
             // would also consume more names in its shared object pool.
-            let vacant = counts.iter().position(|&count| count == 0)?;
+            counts.iter().position(|&count| count == 0)?
+        };
+        if inputs.is_empty() {
             prefix[..8].copy_from_slice(&receipt::nonce().to_le_bytes());
             prefix[8..16].copy_from_slice(&receipt::nonce().to_le_bytes());
             prefix[24..].copy_from_slice(&scope);
-            vacant
-        };
+        }
         if std::env::var_os("SKYFORGE_TRACE").is_some() {
             eprintln!(
                 "skyforge: measurements journal_slot={slot} journal_warm={} journal_crate={name}",
@@ -169,6 +446,7 @@ impl Journal {
                 inputs,
                 latest,
                 matched: 0,
+                pair,
             },
             tag,
         ))
@@ -238,6 +516,7 @@ impl Journal {
             slot,
             old_len,
             mut prefix,
+            pair,
             inputs,
             ..
         } = self;
@@ -257,7 +536,8 @@ impl Journal {
             next.push(u8::from(value.is_none()));
             next.extend_from_slice(&value.unwrap_or([0; 32]));
         }
-        next.extend_from_slice(blake3::hash(&next).as_bytes());
+        let body = *blake3::hash(&next).as_bytes();
+        next.extend_from_slice(&body);
         // The count remains zero until the entire payload and checksum
         // have been written. Trim only a failed write in this last region.
         let start = offset(slot);
@@ -268,6 +548,18 @@ impl Journal {
         {
             return;
         }
-        let _ = receipt::publish(&mut file, slot, count);
+        if receipt::publish(&mut file, slot, count).is_ok()
+            && let Some(image) = pair
+            && let Some(stamp) = Outputs::stamp(&image)
+        {
+            *LIVE.lock().unwrap() = Some(Live {
+                image,
+                scope: prefix[24..].try_into().unwrap(),
+                stamp,
+                body,
+                slot,
+                count,
+            });
+        }
     }
 }

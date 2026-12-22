@@ -31,6 +31,10 @@ def measure(channel, command, trees, env, setup_timeout=60, linux=None):
 
     with channel, ThreadPoolExecutor(max_workers=len(trees)) as pool:
         while request := channel.recv():
+            if request == "totals" and linux is None:
+                # Snapshot the Job without running the sampler for an idle interval.
+                channel.send(meter.totals())
+                continue
             meter.start()
             try:
                 if isinstance(request, int):
