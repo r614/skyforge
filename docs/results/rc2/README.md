@@ -15,6 +15,8 @@ The [ripgrep dependency results](dependencies.md) compare Cargo and
 Skyforge from the first checkout through concurrent warm edits.
 The [ripgrep archive experiment](archives.md) separates warm edits from
 rebuilding a second checkout and resetting just one test history on Linux.
+[Partial ELF links](elf.md) measure the validation and final link costs
+of combining unchanged ripgrep objects.
 The [Windows memory report](windows-memory.md) measures private commit
 at linker startup and the time spent reclaiming unused heap pages.
 The [Linux memory report](linux-memory.md) separates page cache, live

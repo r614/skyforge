@@ -904,6 +904,10 @@ linker overrides, cross-target links and nonstandard compilers bypass
 this optimization. The [Linux measurements](results/rc2/compiler.md#linux-link-cost)
 show why the savings depend on PATH. Both settings are opt-in.
 
+A separate [partial link experiment](results/rc2/elf.md) combined 82
+unchanged ripgrep objects into two relocatable inputs. Validation cost
+more than the final link saved. It runs only in the profiling tool.
+
 ## Reusable Windows test runtime
 
 For incremental x64 Windows MSVC tests, `SKYFORGE_TEST_RUNTIME=1` moves the matching Rust standard library and test harness into a prelinked DLL. Each edit still builds the project's executable. Cargo launches a fresh process with the usual test arguments, environment and working directory every time. There is no test result cache.

@@ -20,6 +20,73 @@ import scaling
 BASE = Path(__file__).resolve().parents[1] / "docs/results/windows"
 
 
+class ElfPartialLinks(unittest.TestCase):
+    def test_only_consecutive_matches_are_combinable(self):
+        from profile_elf import runs
+
+        current = {i: f"{i}" for i in (0, 1, 2, 4, 5, 6, 7, 8, 9, 10, 11)}
+        previous = {str(i): h for i, h in current.items()}
+        previous["6"] = "changed"
+        del previous["10"]
+        self.assertEqual(runs(previous, current), [[0, 1, 2], [7, 8, 9]])
+
+    def test_check_sources_and_partial_bytes_on_each_link(self):
+        import profile_elf
+
+        def link(cmd, check):
+            self.assertTrue(check)
+            Path(cmd[cmd.index("-o") + 1]).write_bytes(b"partial")
+
+        with tempfile.TemporaryDirectory() as tmp, patch("profile_elf.subprocess.run", side_effect=link) as cc:
+            root = Path(tmp)
+            inputs = [root / f"{i}.rcgu.o" for i in range(3)]
+            for i, obj in enumerate(inputs):
+                obj.write_bytes(bytes([i]))
+            args = ["-x", *map(str, inputs), "-o", "output"]
+            def prepare(n):
+                return profile_elf.prepare(root, args, "lld", n)
+
+            self.assertEqual(prepare(0)[0], args)
+            partial, stats = prepare(1)
+            self.assertEqual(stats["built"], 1)
+            self.assertEqual(partial, ["-x", partial[1], "-o", "output"])
+            self.assertEqual(prepare(2)[1]["reused"], 1)
+            Path(partial[1]).write_bytes(b"damaged")
+            self.assertEqual(prepare(3)[1]["built"], 1)
+            inputs[1].write_bytes(b"z")
+            self.assertEqual(prepare(4)[0], args)
+            self.assertEqual(cc.call_count, 2)
+
+    def test_different_code_and_symbols_are_never_classified_as_reordering(self):
+        import struct
+        from profile_elf import compare_images
+
+        header = bytearray(64)
+        header[:6] = b"\x7fELF\x02\x01"
+        struct.pack_into("<Q", header, 40, 64)
+        struct.pack_into("<HHH", header, 58, 64, 3, 1)
+        names = b"\0.shstrtab\0.symtab\0"
+        def section(name, kind, start, size, width=0):
+            return struct.pack("<IIQQQQIIQQ", names.index(name), kind, 0, 0, start,
+                               size, 0, 0, 1, width)
+
+        prefix = (header + bytes(64) + section(b".shstrtab", 3, 256, len(names))
+                  + section(b".symtab", 2, 256 + len(names), 48, 24) + names)
+        original = prefix + b"a" * 24 + b"b" * 24 + b"code"
+        reordered = prefix + b"b" * 24 + b"a" * 24 + b"code"
+        with tempfile.TemporaryDirectory() as tmp:
+            left, right = Path(tmp) / "left", Path(tmp) / "right"
+            left.write_bytes(original)
+            self.assertEqual(compare_images(left, left), "identical")
+            right.write_bytes(reordered)
+            self.assertEqual(compare_images(left, right), "symbol_order_or_build_id")
+            for i in (len(prefix), -1):
+                changed = bytearray(reordered)
+                changed[i] ^= 1
+                right.write_bytes(changed)
+                self.assertEqual(compare_images(left, right), "different")
+
+
 class FixtureIsolation(unittest.TestCase):
     def test_refork_only_moves_private_peer_and_keeps_old_snapshots(self):
         from profile_processes import PeerHistory
