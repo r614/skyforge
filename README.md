@@ -2,113 +2,118 @@
 
 A shared compilation engine for Rust.
 
-[Quick start](#quick-start) · [Usage](docs/usage.md) · [Benchmarks](docs/oss.md)
+[![crates.io](https://img.shields.io/crates/v/skyforge.svg)](https://crates.io/crates/skyforge)
+[![CI](https://github.com/r614/skyforge/actions/workflows/ci.yml/badge.svg)](https://github.com/r614/skyforge/actions/workflows/ci.yml)
 
-Skyforge limits how many compiler jobs run at once across concurrent Cargo
-builds, even in unrelated projects. Copies of the same project can also reuse
-compiler work. No changes to your project’s Cargo configuration are required.
+When several Cargo builds run at once, they compete for CPU and memory. If you’re
+running coding agents in parallel, each new checkout can also spend minutes
+recompiling the same code. Skyforge coordinates builds across projects and lets
+copies of a project share compiler work.
 
-Skyforge’s experimental compiler finished warm module edits **2.61× faster**
-and used **91.9% less CPU time** across three concurrent copies of Cargo
-on Linux. Function edits were **1.07× faster**.
+[![Warm builds of Cargo across ten concurrent checkouts. Function edits took 6.74 seconds with Skyforge and 12.11 with Cargo. Module changes took 8.60 seconds and 39.31 respectively.](docs/benchmark.svg)](docs/scaling.md)
 
-| Warm build | Cargo | Skyforge |
-| --- | ---: | ---: |
-| Add or remove a module | 10.05 s | **3.85 s** |
-| Edit one function | 3.40 s | **3.17 s** |
+*Time until all ten builds finished, excluding test execution. Median of six warm
+rounds on Windows 11. Skyforge used an experimental compiler and development
+linker with larger test binaries. [Benchmark details](docs/scaling.md).*
 
-<sub>Median time until the last linked test executable, Ubuntu under WSL2.
-Four module rounds and three function rounds. Rust 1.100.1, incremental
-release builds, <code>cargo test --no-run</code>.
-[Linux results and raw data](docs/linux-codegen.md#results)</sub>
+## Highlights
 
-## Quick start
+- **1.80× faster function edits** and **4.57× faster module changes** in the experiment above.
+- [Limits compiler concurrency](docs/usage.md#tune-contention) across projects, even in unrelated repositories.
+- [Shares incremental builds](docs/usage.md#choose-which-checkouts-can-share) across Git worktrees, clones, and local copies.
+- Keeps each checkout’s binaries, generated files, and subsequent edits private.
+- Works with your existing Rust toolchain and [sccache](docs/usage.md#existing-sccache-installations).
+- Starts on demand and shuts down after ten idle seconds.
+- Runs on Linux, macOS, and Windows.
 
-Install on Linux, macOS or Windows with Rust 1.85 or later.
+## Installation
+
+Install Skyforge with Cargo using Rust 1.85 or later.
 
 ```sh
 cargo install skyforge --locked
 ```
 
-This installs `skyforge` and `cargo-skyforge` with scheduling and incremental
-sharing. The experimental compiler used in the benchmarks above requires a
-separate [source build](docs/usage.md#repeat-tests-in-a-session).
+This installs both `skyforge` and `cargo skyforge`. If you installed the older
+`cargo-skyforge` package, run `cargo uninstall cargo-skyforge` first.
 
-If you installed the earlier `cargo-skyforge` package, run
-`cargo uninstall cargo-skyforge` first. Both packages install the same commands.
+Scheduling and sharing work out of the box. The [experimental compiler](#experimental-compiler)
+used in the benchmarks requires a separate installation.
 
-Run this wherever you normally run Cargo.
+## Getting started
 
-```sh
-cargo skyforge test --release
-```
-
-By default, the [coordinator](docs/usage.md#tune-contention) allows one compiler job per two logical CPUs,
-rounded up. It starts on demand and exits after ten idle seconds.
-Run `cargo skyforge status` to see active and queued jobs.
-
-With the [prepared 0.0.2 component](docs/usage.md#repeat-tests-in-a-session)
-on x86-64 GNU/Linux and Windows MSVC, run `skyforge test` again
-after an edit. Compatible Rust 1.100.1 builds can [reuse Cargo and rustc
-processes](docs/usage.md#reuse-a-prepared-session-across-commands) for
-up to ten idle seconds and [isolate edited functions](docs/driver.md#isolating-an-edited-function)
-in large codegen units. Tests run in fresh foreground processes. Add
-`--no-run` to measure compilation alone.
-
-Run [`skyforge session shutdown`](docs/usage.md#close-idle-sessions)
-to close idle sessions across your projects. This leaves running builds
-and incremental files alone. [`skyforge session reset`](docs/usage.md#reset-a-session)
-also clears saved MSVC link records once builds have stopped.
-
-Cargo and rustup still select the project's toolchain. Other Rust versions
-and custom backends keep their configured compiler.
-
-## Reuse compilation across builds
-
-When several coding agents work on the same Rust project, each fresh
-checkout can spend minutes compiling code the others have already built.
-
-Run the same command in each checkout.
+Use `skyforge` wherever you’d normally run Cargo.
 
 ```sh
-cargo skyforge share test --release
+skyforge check --workspace
+skyforge test --release
 ```
 
-Skyforge discovers Git worktrees automatically. For
-[independent clones and copies](docs/usage.md#choose-which-checkouts-can-share), set
-`SKYFORGE_COPIES` to their paths. Each checkout can start from a compatible
-build and keeps its own incremental history, binaries and generated files.
-Rustc validates what it can reuse.
+Run builds in separate terminals. Skyforge gives them a shared budget of one
+compiler job per two logical CPUs, rounded up. Check what’s running or waiting
+with `skyforge status`.
 
-A [second ripgrep checkout](docs/results/rc2/dependencies.md) built in
-**1.91–1.99 s** with the prepared compiler and **23.11–23.33 s** with
-Cargo in two runs on WSL2. The first checkout took 2.22–2.92 s longer
-with Skyforge. Once both were warm, two simultaneous edits took
-**358 ms** with Skyforge and **355–370 ms** with Cargo.
+### Sharing builds
 
-Sharing enables incremental release builds and remaps source paths, which
-can affect diagnostics and `file!()`. Use ordinary Cargo for final release
-validation.
+Run the same command in each Git worktree.
 
-[Using sccache](docs/usage.md#existing-sccache-installations) ·
-[Concurrency limits](docs/usage.md#tune-contention)
+```sh
+skyforge share test --release
+```
 
-## How the experimental compiler reuses native code
+Skyforge discovers sibling worktrees automatically. A new checkout can start
+from a compatible build. Rustc decides what it can reuse, and each checkout
+keeps its own incremental history for the next edit.
 
-A small edit can change how rustc groups modules for code generation.
-Skyforge remembers the previous grouping and tries to keep unchanged
-modules together. In a [single-copy Linux probe](docs/linux-codegen.md#what-the-probes-showed),
-rustc reused **252 of 256** native objects after a module edit, up from 41.
+For independent clones or copies, [set `SKYFORGE_COPIES`](docs/usage.md#choose-which-checkouts-can-share)
+to the paths you want to share.
 
-## More benchmarks
+> [!NOTE]
+> Sharing enables incremental release builds and remaps source paths. This can
+> change diagnostics and `file!()` output. Use ordinary Cargo for final release validation.
 
-[![Ten concurrent warm builds of Cargo on Windows 11.](docs/benchmark.svg)](docs/scaling.md)
+### Experimental compiler
 
-In a separate [ten-build experiment](docs/scaling.md) on Windows 11,
-Skyforge finished function edits **1.80× faster** and module edits
-**4.57× faster** over six warm rounds. That experiment used a different
-development linker and larger test executables.
+On x86-64 GNU/Linux and Windows MSVC, Skyforge can keep Cargo and rustc warm
+between edits. It also [isolates edited functions](docs/driver.md#isolating-an-edited-function)
+so rustc can reuse more native code. Tests still run in fresh processes.
+
+Check the [build prerequisites](docs/usage.md#repeat-tests-in-a-session) first.
+The following command builds the component locally for Rust 1.100.1.
+
+```sh
+skyforge compiler install
+```
+
+Run `skyforge test` again after an edit. Compatible builds reuse the session
+automatically. Other toolchains and custom backends keep their configured compiler.
+
+Use [`skyforge session shutdown`](docs/usage.md#close-idle-sessions) to close idle
+sessions or [`skyforge session reset`](docs/usage.md#reset-a-session) to also clear
+saved MSVC link records once builds have stopped.
+
+## Benchmarks
+
+In [three concurrent builds of Cargo](docs/linux-codegen.md#results) on Ubuntu
+under WSL2, the experimental compiler used **91.9% less CPU time** for module
+changes. The size of the speedup depended on the edit.
+
+| Warm edit | Cargo | Skyforge | Speedup |
+| --- | ---: | ---: | ---: |
+| Add or remove a module | 10.05 s | 3.85 s | **2.61×** |
+| Change one function | 3.40 s | 3.17 s | **1.07×** |
+
+*Median wall time for incremental release builds with Rust 1.100.1 and
+`cargo test --no-run`. Four module rounds and three function rounds.*
+
+For [ripgrep](docs/results/rc2/dependencies.md), the first build took
+2.22–2.92 seconds longer with Skyforge. A second checkout built in
+**1.91–1.99 seconds** with Skyforge versus **23.11–23.33 seconds** with Cargo.
+Once both checkouts were warm, simultaneous edits took about 360 ms either way.
+
+See the [benchmark guide](docs/oss.md) to reproduce the measurements.
 
 ## License
 
-Licensed under either the [MIT License](LICENSE-MIT) or the [Apache License 2.0](LICENSE-APACHE), at your option.
+Licensed under either the [MIT License](LICENSE-MIT) or the
+[Apache License 2.0](LICENSE-APACHE), at your option.
