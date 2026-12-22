@@ -46,6 +46,8 @@ mod semantic;
 #[cfg(skyforge_shared)]
 #[rustfmt::skip] // Generated from the pinned rustc sources in the build directory.
 mod variance;
+#[cfg(skyforge_shared)]
+mod visible;
 mod worker;
 
 #[cfg(all(
@@ -357,6 +359,11 @@ impl Callbacks for Driver {
             Box::new(Backend {
                 #[cfg(skyforge_shared)]
                 library: library::Policy::from_options(&sess.opts),
+                #[cfg(skyforge_shared)]
+                cache_paths: sess.opts.test
+                    && sess.opts.incremental.is_some()
+                    && !sess.opts.unstable_opts.incremental_verify_ich
+                    && !sess.opts.unstable_opts.query_dep_graph,
                 inputs,
                 inner,
                 trace,
@@ -435,6 +442,8 @@ impl Callbacks for Driver {
 struct Backend {
     #[cfg(skyforge_shared)]
     library: library::Policy,
+    #[cfg(skyforge_shared)]
+    cache_paths: bool,
     inputs: Option<Arc<inputs::Stats>>,
     incremental_link: bool,
     link: Option<String>,
@@ -531,6 +540,10 @@ impl CodegenBackend for Backend {
         instances::install(providers);
         #[cfg(skyforge_shared)]
         self.library.install(&mut providers.queries);
+        #[cfg(skyforge_shared)]
+        if self.cache_paths {
+            visible::install(providers);
+        }
         if self.trace {
             queries::install(&mut providers.queries);
         }

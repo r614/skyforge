@@ -176,14 +176,36 @@ def profile(root, args):
             edits.append(itoa(tree, args.itoa.resolve(), body=args.body, logic=args.logic))
     env.update(SKYFORGE_JOBS=str(args.copies), RUST_TEST_THREADS="1")
     first = args.prime_first or ("cargo" if args.fixture else "skyforge")
+    # Comparing prepared modes needs different source and target roots to
+    # avoid swapping an existing host's environment or Cargo fingerprints.
+    control = "control" if args.compare_skyforge else "cargo"
+    copies = {control: (trees, home), "skyforge": (trees, home)}
+    if args.compare_skyforge:
+        controls = [root / f"base-{i}" for i in range(args.copies)]
+        other_home = root / "base-home"
+        shutil.copytree(home / "registry/index", other_home / "registry/index")
+        for tree in controls:
+            tree.mkdir()
+            edits.append(itoa(tree, args.itoa.resolve(), body=args.body, logic=args.logic))
+        copies[control] = (controls, other_home)
     observers = {}
     scopes = ExitStack()
     samples = {}
     try:
-        for name in ("cargo", "skyforge"):
+        for name, (trees, home) in copies.items():
             settings = dict(env)
-            if name == "skyforge":
+            if name != "cargo":
                 settings["SKYFORGE_PORT"] = str(compare.port())
+                if args.share:
+                    settings["SKYFORGE_COPIES"] = os.pathsep.join(map(str, trees))
+                    if args.itoa:
+                        settings["CARGO_HOME"] = str(home)
+                    if args.compare_skyforge:
+                        # Keep each two-copy experiment inside its own user
+                        # session budget. Neither arm may evict the other.
+                        settings.setdefault("RUSTUP_HOME", str(Path.home() / ".rustup"))
+                        settings["LOCALAPPDATA" if os.name == "nt" else "HOME"] = str(home)
+            if name == "skyforge":
                 if args.workers is not None:
                     settings["SKYFORGE_RUSTC_WORKERS"] = args.workers
                 if args.outline:
@@ -204,6 +226,8 @@ def profile(root, args):
                     settings["SKYFORGE_GNU_TOOLS"] = "1"
                 if args.split_runtime:
                     settings["SKYFORGE_TEST_RUNTIME"] = "1"
+                if args.no_visible_paths:
+                    settings["SKYFORGE_VISIBLE_PATHS"] = "0"
                 if args.typed_queries:
                     settings["SKYFORGE_TYPED_QUERIES"] = "1"
                 if args.green:
@@ -214,8 +238,6 @@ def profile(root, args):
                     settings["SKYFORGE_PERSIST"] = "1"
                 if args.frontend:
                     settings["SKYFORGE_FRONTEND_DIR"] = str(root / "queries")
-                if args.share:
-                    settings["SKYFORGE_COPIES"] = os.pathsep.join(map(str, trees))
             if name == "skyforge" and args.checkpoint:
                 settings.update(SKYFORGE_GRAPH_WRITES="checkpoint", SKYFORGE_CHECKPOINT_INTERVAL="3")
             if name == "skyforge" and args.hash_driver:
@@ -224,7 +246,7 @@ def profile(root, args):
                 settings["SKYFORGE_DEVELOPMENT"] = args.development
             exe = cargo(settings) if name == "cargo" else args.launcher.resolve()
             command = [exe, "test", "--release", "--frozen", *selection]
-            if args.share and name == "skyforge":
+            if args.share and name != "cargo":
                 command.insert(1, "share")
             if not args.run_tests:
                 command.append("--no-run")
@@ -241,9 +263,11 @@ def profile(root, args):
             observers[name] = (caller, proc)
         for n in range(args.rounds + 1):
             for i, edit in enumerate(edits):
-                edit(n + 100 * i)
-            cargo_first = bool(n % 2) if n else first == "cargo"
-            for name in list(observers) if cargo_first else reversed(observers):
+                edit(n + 100 * (i % args.copies))
+            control_first = bool(n % 2) if n else first == control
+            for name in list(observers) if control_first else reversed(observers):
+                trees, home = copies[name]
+                prepared = name != "cargo"
                 for kind in ("edit", "unchanged"):
                     caller, _ = observers[name]
                     if not n:
@@ -253,9 +277,9 @@ def profile(root, args):
                                 raise TimeoutError(f"{name} setup did not report")
                             row, procs, latencies = caller.recv()
                             if args.share and kind == "edit":
-                                sharing = retained_objects(home) if name == "skyforge" else {}
+                                sharing = retained_objects(home) if prepared else {}
                                 print(json.dumps(dict(mode=name, kind="serial_setup", copy=index,
-                                                      processes=procs, share=name == "skyforge", prime_first=first,
+                                                      processes=procs, share=prepared, prime_first=first,
                                                       objects=sharing, calls_ms=latencies,
                                                       **{k: round(v, 3) for k, v in row.items()})), flush=True)
                         continue
@@ -264,9 +288,9 @@ def profile(root, args):
                         raise TimeoutError(f"{name} observer did not report")
                     row, procs, latencies = caller.recv()
                     sharing = {}
-                    if args.share and name == "skyforge" and kind == "edit":
+                    if args.share and prepared and kind == "edit":
                         sharing = retained_objects(home)
-                    if name == "skyforge" and procs.get("skyforge-cargo", 0) < len(trees):
+                    if prepared and procs.get("skyforge-cargo", 0) < len(trees):
                         raise RuntimeError(f"prepared Cargo missing from the Job: {procs}")
                     if name == "cargo" and not args.proxy and procs.get("cargo", 0) > len(trees):
                         raise RuntimeError("unexpected second Cargo process on the direct path")
@@ -276,8 +300,9 @@ def profile(root, args):
                     print(json.dumps(dict(mode=name, project=project, kind=kind, round=n, processes=procs,
                                           copies=len(trees), run_tests=args.run_tests, calls_ms=latencies,
                                           prime_first=first, inherited_arenas=env.get("MALLOC_ARENA_MAX"),
-                                          share=args.share and name == "skyforge", objects=sharing,
-                                          workers=(args.workers or "auto") if name == "skyforge" else None,
+                                          share=args.share and prepared, objects=sharing,
+                                          workers=(args.workers or "auto") if name == "skyforge" else (
+                                              "auto" if prepared else None),
                                           body=args.body, logic=args.logic,
                                           cargo_default_jobs=args.cargo_default_jobs,
                                           outline=args.outline and name == "skyforge",
@@ -291,6 +316,7 @@ def profile(root, args):
                                           gnu_tools=args.gnu_tools and name == "skyforge",
                                           split_runtime=args.split_runtime and name == "skyforge",
                                           green=args.green and name == "skyforge",
+                                          disable_visible_paths=args.no_visible_paths and name == "skyforge",
                                           typed_queries=args.typed_queries and name == "skyforge",
                                           imports=args.imports and name == "skyforge",
                                           checkpoint=args.checkpoint and name == "skyforge",
@@ -298,7 +324,7 @@ def profile(root, args):
                                           **{k: round(v, 3) for k, v in row.items()})), flush=True)
                 if not args.run_tests:
                     for tree in trees:
-                        verify_project(tree, env, project, name == "skyforge", name == "skyforge" and args.development,
+                        verify_project(tree, env, project, prepared, name == "skyforge" and args.development,
                                        name == "skyforge" and args.split_runtime)
         for (name, kind), rows in samples.items():
             result = {k: round(median(r[k] for r in rows), 3) for k in rows[0]}
@@ -306,9 +332,15 @@ def profile(root, args):
         if args.linux_cgroup:
             # Keep both scopes alive past the idle deadline so that the
             # kernel can distinguish surviving file charges from workers.
-            for name, (caller, _) in observers.items():
-                idle = caller.wait_for_shutdown()
-                print(json.dumps(dict(mode=name, kind="shutdown", **idle)), flush=True)
+            # Capture both arms before either reaches its idle deadline.
+            with ThreadPoolExecutor(max_workers=len(observers)) as readers:
+                pending = {name: readers.submit(caller.wait_for_shutdown)
+                           for name, (caller, _) in observers.items()}
+                for name, idle in pending.items():
+                    observed = idle.result()
+                    if args.compare_skyforge and observed["idle_processes"] < args.copies:
+                        raise RuntimeError(f"{name} lost its prepared hosts before shutdown")
+                    print(json.dumps(dict(mode=name, kind="shutdown", **observed)), flush=True)
     finally:
         scopes.close()
         for caller, proc in observers.values():
@@ -338,7 +370,9 @@ if __name__ == "__main__":
     fixtures.add_argument("--fixture", type=Path, help="a pinned regex or ripgrep scaling fixture")
     parser.add_argument("--rounds", type=int, default=4, choices=range(1, 5))
     parser.add_argument("--proxy", action="store_true")
-    parser.add_argument("--prime-first", choices=("cargo", "skyforge"),
+    parser.add_argument("--compare-skyforge", action="store_true",
+                        help="alternate the selected Skyforge options against a separate default Skyforge session")
+    parser.add_argument("--prime-first", choices=("cargo", "skyforge", "control"),
                         help="choose the first arm to populate the OS page cache during setup")
     workers = parser.add_mutually_exclusive_group()
     workers.add_argument("--two", dest="workers", action="store_const", const="2", help="two workers per checkout")
@@ -377,12 +411,18 @@ if __name__ == "__main__":
     parser.add_argument("--green", action="store_true", help="recover checked trait predicates")
     parser.add_argument("--map-peaks", action="store_true",
                         help="diagnose anonymous mappings at sampled cgroup highs (perturbs timings)")
+    parser.add_argument("--no-visible-paths", action="store_true", help="disable diagnostic path reuse")
     parser.add_argument("--outline", action="store_true", help="reduce cross-crate inlining in local libraries")
     parser.add_argument("--literal-data", action="store_true", help="store returned text and eligible slice bounds in the defining library")
     parser.add_argument("--imports", action="store_true", help="co-locate a generic definition with its sole importer")
     args = parser.parse_args()
     if (args.body or args.logic) and not args.itoa:
         parser.error("--body and --logic require --itoa")
+    if args.compare_skyforge and (not args.itoa or not args.share or args.run_tests):
+        parser.error("--compare-skyforge requires --itoa --share with separate correctness checks")
+    if (args.prime_first == "cargo" and args.compare_skyforge) or (
+            args.prime_first == "control" and not args.compare_skyforge):
+        parser.error("--prime-first must name a measured arm")
     if args.cargo_default_jobs and (not args.itoa or not args.cpus or len(args.cpus) > 2):
         parser.error("--cargo-default-jobs requires --itoa and one or two explicit CPUs")
     if args.linux_cgroup:

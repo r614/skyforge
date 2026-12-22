@@ -146,6 +146,8 @@ def profile(root, args):
             env.update(SKYFORGE_WORKER_ARENAS="0", SKYFORGE_TRIM_WORKERS="0", SKYFORGE_STREAM_DRIVER="0")
         if mode == "serial":
             env.update(SKYFORGE_BACKEND_JOBS="1", SKYFORGE_LLD_JOBS="1")
+        if mode in ("no-paths", "paths-audit"):
+            env["SKYFORGE_VISIBLE_PATHS"] = "0" if mode == "no-paths" else "audit"
         if mode in ("typed", "typed-audit"):
             env["SKYFORGE_TYPED_QUERIES"] = "1" if mode == "typed" else "audit"
         if mode in ("green", "audit"):
@@ -213,6 +215,13 @@ def profile(root, args):
                 if mode == "outline" and "outline-link" in cases:
                     assert len(trim) == 1, log[-2400:]
                     row["trim_us"], row["before_bytes"], row["after_bytes"] = map(int, trim[0])
+                if mode == "no-paths":
+                    assert "path_entries=" not in log, log[-3000:]
+                if mode == "paths-audit" or (mode == "auto" and "no-paths" in cases):
+                    for field in ("path_entries", "path_restored", "path_audited", "path_lookup_us",
+                                  "path_total_us", "path_bytes", "path_save_us", "path_forwarded"):
+                        row[field] = sum(numbers(log, field))
+                    assert row["path_restored" if mode == "auto" else "path_audited"] == 1, log[-3000:]
                 row["outlined"] = outlined
                 row["typed_ranges"] = sum(numbers(log, "typed_ranges"))
                 if mode in DATA:
@@ -253,7 +262,8 @@ if __name__ == "__main__":
     edit.add_argument("--body", action="store_true", help="edit slice bounds and keep the returned literal fixed")
     parser.add_argument("--modes", nargs="+", default=["one", "auto"],
                         choices=["previous", "one", "auto", "lld", "resolve", "lto-off",
-                                 "hash", "checkpoint", "green", "audit", "typed", "typed-audit", "observe", "isolate", "imports", "adaptive", "caller",
+                                 "hash", "checkpoint", "green", "audit", "typed", "typed-audit",
+                                 "no-paths", "paths-audit", "observe", "isolate", "imports", "adaptive", "caller",
                                  "trim", "arena", "link-trim", "untuned", "serial", *sorted(set(DATA + OUTLINE)), "two"])
     parser.add_argument("--launcher", type=Path, default=FOLDER / ("skyforge" + SUFFIX))
     parser.add_argument("--proxy", action="store_true", help="keep the normal PATH for rustup")

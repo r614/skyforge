@@ -757,6 +757,94 @@ python3 tools/profile_edit.py --itoa target/rc2-itoa --cpus 6 12 --logic --modes
 python3 tools/check_linux_memory.py --itoa target/rc2-itoa --cpus 6 12 --cases jobs-logic jobs-outline jobs-outline jobs-outline-split
 ```
 
+## Reusing public paths in diagnostics
+
+In the pinned itoa tests, a deprecation warning made rustc walk the
+public exports of the dependency graph on every edit. The
+[prepared compiler](../../driver.md#reusing-paths-in-diagnostics)
+now restores the visible parent map for a green query and checks its
+entire result fingerprint. A crate that never asks for this map pays
+no serialization cost.
+
+| One copy, four arithmetic edits | Test frontend ms | Wall ms | Lookup ms | Re-encode ms | Extra payload |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [WSL2](visible-profile-linux.jsonl) | 14.65 → 12.33 | 108 → 107 | 0.95 | 0.04 | 91,886 bytes |
+| [Windows](visible-profile-win.jsonl) | 32.15 → 29.80 | 279 → 278.5 | 1.81 | 0.35 | 91,043 bytes |
+
+The arrows compare Skyforge with path reuse disabled and enabled.
+These are medians with tracing. They include a fresh lint decision on
+every edit. The Linux map had 10,250 entries. Representing every key
+and value as a separate 16-byte definition hash would take 328,000
+bytes before framing. The payload groups children by parent and crate.
+The initial construction costs extra. On the [Linux diagnostic fixture](visible-linux.jsonl)
+it took 0.65 ms to group and write the first map. An unchanged map can
+pass the verified groups to the encoder on the current compiler thread.
+
+### Two warm copies
+
+[Separate comparisons with Cargo](visible-paired.jsonl) used the
+[Linux memory procedure](linux-memory.md#reproduce), two copies and
+eight measured waves per configuration. All figures below are medians
+for whole waves with Cargo's job count unset and two CPUs available.
+Each build produced a linked test executable. Every executable ran
+after timing.
+
+| WSL2, arithmetic changes | Wall ms | Tree CPU ms | Peak cgroup MiB | Sampled peak anonymous MiB |
+| --- | ---: | ---: | ---: | ---: |
+| Cargo, matched with reuse off | 147.4 | 275.2 | 91.4 | 63.3 |
+| Skyforge, reuse off | 119.0 | 218.3 | 83.6 | 56.9 |
+| Cargo, matched with reuse on | 146.2 | 273.9 | 90.3 | 60.9 |
+| Skyforge, reuse on | 124.7 | 213.4 | 80.5 | 53.4 |
+
+The separate runs favored disabling reuse on wall time, even though
+the frontend, CPU and memory measurements favored enabling it.
+A direct comparison alternated both Skyforge configurations on identical
+edits with [the default prepared first](visible-compare-1.jsonl) and
+[the disabled setting prepared first](visible-compare-2.jsonl). Each
+arm used separate source copies, Cargo homes, user session directories
+and cgroups. An earlier trial shared a two-host budget, causing one
+arm to restart Cargo on each edit. That trial was discarded. All four
+measured groups had seven idle processes each at the end of timing and
+none after the idle deadline.
+
+| Direct comparison, eight waves per arm | Wall ms | Tree CPU ms | Peak cgroup MiB | Sampled peak anonymous MiB |
+| --- | ---: | ---: | ---: | ---: |
+| Reuse off (`skyforge`) | 124.2 | 216.8 | 83.9 | 57.1 |
+| Reuse on (`control`) | 122.3 | 211.9 | 80.8 | 53.5 |
+
+Peak charge fell in all eight direct pairs. Wall time differed by
+−13 to +12 ms, too variable to establish a reliable end-to-end win.
+Both modes retained about 21 MiB of anonymous pages until shutdown.
+In the Cargo comparison, summed peak RSS increased from 320 to 425 MiB
+with Skyforge. This metric counts common library mappings repeatedly.
+
+### Diagnostic correctness
+
+[Windows](visible-win.jsonl) and [Linux on WSL2](visible-linux.jsonl)
+each include 17 cases. The checks compare JSON diagnostics to fresh
+stock rustc, execute every successful test, change a re-export and an
+upstream definition order, and switch between compilers. A peer reused
+the producer's map after a source change. A second peer independently
+recomputed and compared it. Swapping two real parent definitions in
+a disposable private cache failed the fingerprint check. The next edit
+used the repaired map. A failed lint never published a replacement.
+The tests assume trusted local incremental files.
+
+Run these separately with the [pinned itoa fixture](linux-memory.md#reproduce).
+The last commands need Linux cgroup v2. The extra `profile_edit.py` run
+primes the OS file cache outside the measured scopes.
+
+```sh
+python3 tools/check_visible.py --cpus 6 12
+python3 tools/profile_edit.py --itoa target/rc2-itoa --cpus 6 12 --logic --modes no-paths auto
+python3 tools/check_linux_memory.py --itoa target/rc2-itoa --cpus 6 12 --cases jobs-no-paths jobs-logic jobs-logic jobs-no-paths
+python3 tools/profile_edit.py --itoa target/rc2-itoa --cpus 6 12 --modes auto
+for first in control skyforge
+do
+    python3 tools/profile_processes.py --itoa target/rc2-itoa --cpus 6 12 --linux-cgroup --rounds 4 --share --copies 2 --cargo-default-jobs --compare-skyforge --logic --prime-first "$first" --no-visible-paths
+done
+```
+
 ## Earlier controls
 
 An [early two-process run](cold-pair-early.txt) preceded the check for

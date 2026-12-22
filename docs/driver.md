@@ -466,6 +466,32 @@ file of that size per slot. Readers never lock. Publishers use a nonblocking
 per-slot lock and rename. [Scoped results](results/rc2/compiler.md) favor
 the in-memory worklist on the long dependency chain.
 
+### Reusing paths in diagnostics
+
+Some warnings, including deprecation warnings, make rustc walk the
+public exports of the dependency graph to choose a name to print. The
+prepared driver now saves this [map of visible parents](../driver/src/visible.rs)
+when an incremental test compilation actually requests it. A checkout
+that receives a compatible frontend snapshot can use the map too.
+
+The driver waits for rustc to validate the query dependencies. It
+resolves each stable definition hash in the current crate graph and
+checks the fingerprint of the entire reconstructed map. A changed
+export, missing definition or wrong result falls back to rustc. The
+compiler still decides whether to warn, deny or allow each use. It does
+not replay previously rendered diagnostics in place of the current lint.
+
+The driver groups child hashes by parent and crate. It skips maps over
+16,384 entries or 1,024 groups. The compiler thread can pass verified
+hashes to the current session's encoder without regrouping them. They
+are released on serialization or thread exit, including on failure.
+The existing trust requirement for rustc incremental files still applies.
+
+Use `SKYFORGE_VISIBLE_PATHS=0` for the baseline. Set it to `audit` to
+recompute each hit and compare the full map, or to `1` for a standalone
+prepared driver outside a session. See the [paired measurements and
+invalidation checks](results/rc2/compiler.md#reusing-public-paths-in-diagnostics).
+
 ## Function-level reuse and incremental linking
 
 ### Returning literal data from a generic function
