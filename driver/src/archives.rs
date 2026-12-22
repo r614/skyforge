@@ -9,7 +9,7 @@ extern crate rustc_crate_store;
 use self::rustc_crate_store::CrateSource;
 use rustc_codegen_ssa::CrateInfo;
 use rustc_middle::{ty::TyCtxt, util::Providers};
-use rustc_session::config::{DebugInfo, Options};
+use rustc_session::config::{DebugInfo, LtoCli, Options};
 use rustc_span::def_id::CrateNum;
 use std::{
     env,
@@ -29,9 +29,24 @@ pub struct Archives {
     sources: OnceLock<Vec<(CrateNum, Source)>>,
 }
 
-fn relative<'a>(cwd: &Path, path: &'a Path) -> Option<&'a Path> {
+// The prepared Cargo stores each unit in PROFILE/build/PKG/HASH/out.
+// Only consider sibling units from our own private profile. In
+// particular, never rebase a prelinked runtime or a toolchain path
+// just because somebody installed it below target/skyforge.
+fn profile_build(out: &Path) -> Option<&Path> {
+    let hash = out.parent()?.file_name()?.as_encoded_bytes();
+    let build = out.ancestors().nth(3)?;
+    (out.ends_with("out")
+        && hash.len() == 16
+        && hash.iter().all(u8::is_ascii_hexdigit)
+        && build.ends_with("build")
+        && build.starts_with("target/skyforge"))
+    .then_some(build)
+}
+
+fn relative<'a>(cwd: &Path, build: &Path, path: &'a Path) -> Option<&'a Path> {
     let name = path.strip_prefix(cwd).ok()?;
-    (name.starts_with("target/skyforge")
+    (profile_build(name.parent()?)? == build
         && name.components().all(|c| matches!(c, Component::Normal(_)))
         && cwd.join(name).as_os_str() == path.as_os_str())
     .then_some(name)
@@ -48,9 +63,12 @@ fn lookup(tcx: TyCtxt<'_>, id: CrateNum) -> Source {
     let Some(cwd) = tcx.sess.opts.working_dir.local_path() else {
         return original;
     };
+    let Some(build) = tcx.sess.io.output_dir.as_deref().and_then(profile_build) else {
+        return original;
+    };
     let map = |p: &Option<PathBuf>| {
         p.as_deref()
-            .and_then(|p| relative(cwd, p))
+            .and_then(|p| relative(cwd, build, p))
             .map(Path::to_owned)
     };
     let rlib = map(&original.rlib);
@@ -71,6 +89,10 @@ impl Archives {
         opts.test
             && opts.debuginfo != DebugInfo::None
             && opts.incremental.is_some()
+            // Cross-crate LTO opens a separate list of archives before
+            // link(). On this target the default only permits local LTO.
+            && matches!(opts.cg.lto, LtoCli::Unspecified | LtoCli::No)
+            && !opts.cg.linker_plugin_lto.enabled()
             && !opts.unstable_opts.no_link
             && !opts.unstable_opts.link_only
             && opts.unstable_opts.remap_cwd_prefix.as_deref() == Some(Path::new("/skyforge/src"))

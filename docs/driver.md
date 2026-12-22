@@ -117,11 +117,13 @@ It does not protect against a malicious writer.
 
 For incremental tests with debug information on x86-64 GNU/Linux, the
 prepared driver can also use the [relative archive paths](results/rc2/archives.md)
-of static dependencies under `target/skyforge`. This keeps rustc's GDB
-sections from invalidating every codegen unit on a change of checkout.
+of static dependencies in the current profile under `target/skyforge`.
+This keeps rustc's GDB sections from invalidating every codegen unit
+on a change of checkout.
 The linker still receives the original paths. This requires `share`, the
 pinned compiler, the default linker configuration and the driver's
-checkout remap. Binary dependency tracking keeps the original spelling.
+checkout remap. Binary dependency tracking, cross-crate LTO and
+linker-plugin LTO keep the original spelling.
 Set `SKYFORGE_RELATIVE_ARCHIVES=0` to disable the optimization.
 
 `python tools/check_persistent.py --shared-only` uses two disposable copies

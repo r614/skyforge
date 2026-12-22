@@ -137,6 +137,21 @@ def check(root, exe, enabled):
                                   verified=True, binary=digest, ms=ms,
                                   previous=numbers(log, "previous_products")[-1:],
                                   original_archives=numbers(log, "original_archives")[-1:])), flush=True)
+        if enabled:
+            # CrateInfo also stores archive paths separately for the LTO
+            # reader. It needs the original paths before the final link.
+            settings = dict(env, CARGO_PROFILE_RELEASE_LTO="thin")
+            record = trees[0] / "link-args"
+            record.unlink(missing_ok=True)
+            ms, log = run(cmd, trees[0], settings, timeout=120)
+            assert record.is_file() and "original_archives=" not in log, log[-1200:]
+            args = record.read_text().splitlines()
+            output = Path(args[args.index("-o") + 1])
+            output = trees[0] / output
+            assert output.resolve().is_relative_to(trees[0])
+            run([output], trees[0], settings, required_stdout="test result: ok. 1 passed")
+            print(json.dumps(dict(case="cross_crate_lto", relative=False, verified=True, ms=ms,
+                                  original_archives=[])), flush=True)
     finally:
         run([exe, "session", "shutdown"], trees[0], env, required_stdout="skipped 0 busy")
     return digests

@@ -1,0 +1,13 @@
+{"relative": false, "case": "producer", "objects": 16, "linked": 16, "verified": true, "binary": "b5bfa370534141763512594d482bbd423d5086209515b0c39a8bb10d18965728", "ms": 170, "previous": [0], "original_archives": []}
+{"relative": false, "case": "peer", "objects": 16, "linked": 0, "verified": true, "binary": "b5bfa370534141763512594d482bbd423d5086209515b0c39a8bb10d18965728", "ms": 147, "previous": [16], "original_archives": []}
+{"relative": false, "case": "library", "objects": 16, "linked": 0, "verified": true, "binary": "6e9a5e47ec622434081cc446065fcb538b8ad3da58bbffb50bf3400f6bd3cb87", "ms": 65, "previous": [16], "original_archives": []}
+{"relative": false, "case": "visualizer", "objects": 16, "linked": 0, "verified": true, "binary": "277c5b75c06acd2ca5b4c170ae2dae24273a5feedc2d433998d33576ea0c2e87", "ms": 116, "previous": [16], "original_archives": []}
+{"relative": false, "case": "private", "objects": 16, "linked": 0, "verified": true, "binary": "d09e48cb480a9bef524362a8946fcbaa653ac739e5acf55e0756d85f5142bc14", "ms": 116, "previous": [16], "original_archives": []}
+{"relative": false, "case": "unchanged", "objects": 16, "linked": 16, "verified": true, "binary": "b5bfa370534141763512594d482bbd423d5086209515b0c39a8bb10d18965728", "ms": 2, "previous": [0], "original_archives": []}
+{"relative": true, "case": "producer", "objects": 16, "linked": 16, "verified": true, "binary": "b5bfa370534141763512594d482bbd423d5086209515b0c39a8bb10d18965728", "ms": 173, "previous": [0], "original_archives": [1]}
+{"relative": true, "case": "peer", "objects": 16, "linked": 16, "verified": true, "binary": "b5bfa370534141763512594d482bbd423d5086209515b0c39a8bb10d18965728", "ms": 97, "previous": [16], "original_archives": [1]}
+{"relative": true, "case": "library", "objects": 16, "linked": 16, "verified": true, "binary": "6e9a5e47ec622434081cc446065fcb538b8ad3da58bbffb50bf3400f6bd3cb87", "ms": 71, "previous": [16], "original_archives": [1]}
+{"relative": true, "case": "visualizer", "objects": 16, "linked": 0, "verified": true, "binary": "277c5b75c06acd2ca5b4c170ae2dae24273a5feedc2d433998d33576ea0c2e87", "ms": 135, "previous": [16], "original_archives": [1]}
+{"relative": true, "case": "private", "objects": 16, "linked": 0, "verified": true, "binary": "d09e48cb480a9bef524362a8946fcbaa653ac739e5acf55e0756d85f5142bc14", "ms": 125, "previous": [16], "original_archives": [1]}
+{"relative": true, "case": "unchanged", "objects": 16, "linked": 16, "verified": true, "binary": "b5bfa370534141763512594d482bbd423d5086209515b0c39a8bb10d18965728", "ms": 3, "previous": [0], "original_archives": [1]}
+{"case": "cross_crate_lto", "relative": false, "verified": true, "ms": 5068, "original_archives": []}

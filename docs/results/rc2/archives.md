@@ -31,10 +31,13 @@ alone didn't help because rustc can canonicalize them.
 
 The [pinned driver](../../../driver/src/archives.rs) spells local,
 static archive and metadata paths relative to the crate directory for
-this query. The original path must be recoverable exactly, under
-`target/skyforge`. The driver restores rustc's original archive
-references before linking. Dynamic dependencies, the sysroot and
-paths outside that directory keep their original spelling. The driver
+this query. The path must round-trip exactly and belong to a sibling
+unit under the current profile's `target/skyforge` build directory.
+The driver restores rustc's original archive references before linking.
+Dynamic dependencies, the sysroot and unrelated units keep their
+original spelling. Cross-crate LTO can [read separate paths before
+linking](https://github.com/rust-lang/rust/blob/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/compiler/rustc_codegen_ssa/src/base.rs#L1173-L1185),
+so the optimization is restricted to local ThinLTO and no LTO. The driver
 leaves the source files, archive contents, query edges, debugger scripts
 and rustc's change detection intact.
 
@@ -106,4 +109,6 @@ second checkout kept all 16 objects when its non-inlined dependency
 changed and executed the new code. Changing that dependency's GDB
 script invalidated all 16 and replaced the embedded marker. The
 producer still ran unchanged. The probe also checks `file!()`,
-`CARGO_MANIFEST_DIR` and an embedded file.
+`CARGO_MANIFEST_DIR` and an embedded file. A [repeat including global
+ThinLTO](archive-lto-linux.jsonl) verified the same 12 cases, then
+linked and ran the test with the original archive provider.
