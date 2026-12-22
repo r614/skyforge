@@ -480,6 +480,39 @@ Use `--launcher` to point at the prepared development build. The fixture
 pins [ripgrep at 4649aa9](https://github.com/BurntSushi/ripgrep/tree/4649aa9700619f94cf9c66876e9549d83420e16c).
 The ripgrep row predates the new automatic grouping of imported generics.
 
+### Rechecking ripgrep on two CPUs
+
+The [follow-up run](v2-rg-win.jsonl) includes the current automatic
+grouping and Windows heap reclamation. This time both copies shared
+just CPUs 6 and 12. The preparation, validation, one-job budget per copy
+and MSVC development preset were the same as above. The scalar policy
+and experimental frontend checkpoints were off.
+
+| Median across three edits | Cargo | Skyforge |
+| --- | ---: | ---: |
+| Both copies finished, ms | 1,210 | 683 |
+| Job CPU, ms | 2,125 | 1,219 |
+| Sampled rustc CPU, ms | 1,125 | 797 |
+| Sampled LINK CPU, ms | 625 | 188 |
+| Peak private working set, MiB | 341 | 203 |
+| Peak private commit, MiB | 517 | 473 |
+| Retained private commit, MiB | 0 | 22 |
+| Job read / write, MiB | 186 / 55 | 28 / 34 |
+
+The timed edit waves were 1,579, 1,210 and 1,197 ms for Cargo and
+993, 680 and 683 ms for Skyforge. That gives **1.77×** at the median.
+Unchanged waves took 180 → 78 ms. The Job's I/O counters include
+cached traffic. All three edits left 750 of 754 private objects and
+752 of 754 pre-LTO files linked to the baseline. CPU and wall times
+come from the measurements, independently of those file counts.
+Different CPU limits prevent attributing the difference from the
+four-CPU row to a particular change.
+
+```sh
+python tools/scaling.py prepare ripgrep --root target/rc2-rg --count 1
+python tools/profile_processes.py --fixture target/rc2-rg --rounds 3 --share --copies 2 --cpus 6 12 --development slots --launcher target/experiment/release/skyforge.exe
+```
+
 ## Returning constant data from generic code
 
 The literal-only results in this section and the next use the
