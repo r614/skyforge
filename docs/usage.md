@@ -87,6 +87,11 @@ invocations keep their existing behavior.
   for buffered output. The host expires after ten idle seconds, a failed
   build or 32 cycles. A busy session or two existing live hosts trigger a
   one-shot build. The host cap is best effort during concurrent starts.
+  A dead host's idle ticket is ignored. If a host dies during handoff,
+  Skyforge retries only when it can withdraw the unaccepted ticket.
+  Once the host has claimed it, a lost response is reported as an error
+  to avoid running build scripts or tests twice. See the
+  [interruption checks](results/rc2/restart.md#session-interruption).
 * Optional `SKYFORGE_FRONTEND=1` selects a project checkpoint store using Git or
   `SKYFORGE_COPIES`. To select an absolute trusted location directly, set
   `SKYFORGE_FRONTEND_DIR` instead. A new eligible incremental test compilation

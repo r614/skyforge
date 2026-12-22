@@ -1,6 +1,7 @@
 //! Prepared test sessions. Only the original process creates the
 //! Cargo command. Later requests can ask for another cycle, never supply
 //! arguments, environment, source data or executable paths to that command.
+mod heartbeat;
 mod terminal;
 mod watch;
 use crate::{fingerprint, runtime, variable};
@@ -162,19 +163,13 @@ fn run<T>(
     // use a fresh foreground invocation instead of racing the same pipe.
     let mut busy = false;
     let mut live = 0;
-    for entry in fs::read_dir(&root)?.flatten() {
+    'hosts: for entry in fs::read_dir(&root)?.flatten() {
         if !entry.file_type()?.is_dir() {
             continue;
         }
         let dir = entry.path();
-        let recent = dir
-            .join("alive")
-            .metadata()
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|m| m.elapsed().ok())
-            .is_some_and(|d| d < Duration::from_secs(5));
-        if !recent {
+        let alive = dir.join("alive");
+        if !heartbeat::recent(&alive) {
             continue;
         }
         live += 1;
@@ -197,9 +192,21 @@ fn run<T>(
             if variable("SKYFORGE_TRACE").is_some() {
                 eprintln!("skyforge: resumed prepared session");
             }
-            return receive(&dir, None, changes, !args.iter().any(|a| a == "--no-run"));
+            let answer = receive(&dir, None, changes, !args.iter().any(|a| a == "--no-run"));
+            // The host can die between our liveness check and the rename.
+            // Only the process that removes this ticket may dispatch. A
+            // missing ticket means Cargo may already have run the command.
+            if answer.is_err() && fs::remove_file(&request).is_ok() {
+                live -= 1;
+                continue 'hosts;
+            }
+            return answer;
         }
-        busy = true;
+        if heartbeat::recent(&alive) {
+            busy = true;
+        } else {
+            live -= 1;
+        }
     }
     // Soft ceiling across unrelated projects. A racing launch may briefly
     // exceed it. An occupied process never blocks another client's ticket.
@@ -248,6 +255,14 @@ fn receive(
     mut foreground: bool,
 ) -> io::Result<ExitCode> {
     let mut alive = Instant::now();
+    // An existing host already published its marker. Check once after a
+    // stalled handoff, then at most once per heartbeat for longer builds.
+    // A newly spawned host still gets the full startup grace period.
+    let mut check_after = if child.is_none() {
+        Duration::from_millis(200)
+    } else {
+        heartbeat::STALE
+    };
     let mut output = terminal::Output::default();
     loop {
         if let Ok(status) = fs::read_to_string(dir.join("result")) {
@@ -270,17 +285,12 @@ fn receive(
                 ));
             }
         }
-        if alive.elapsed() > Duration::from_secs(5) {
-            if !dir
-                .join("alive")
-                .metadata()?
-                .modified()?
-                .elapsed()
-                .is_ok_and(|age| age < Duration::from_secs(5))
-            {
+        if alive.elapsed() >= check_after {
+            if !heartbeat::recent(&dir.join("alive")) {
                 return Err(io::Error::other("lost session host"));
             }
             alive = Instant::now();
+            check_after = Duration::from_secs(1);
         }
         changes.wait(Duration::from_millis(100));
     }
@@ -306,24 +316,21 @@ pub fn host<T>(
     }
     // Session-private resources must live until Cargo and its workers
     // exit. Their identities cannot participate in client rendezvous.
-    let _owner = reserve(&mut cmd);
+    let owner = reserve(&mut cmd);
     fs::create_dir(&dir)?;
-    let result = serve(&dir, &mut cmd);
+    let result = serve(&dir, &mut cmd, owner);
     let _ = fs::remove_dir_all(&dir);
     result.map(|()| ExitCode::SUCCESS)
 }
 
-fn serve(dir: &Path, cmd: &mut Command) -> io::Result<()> {
+fn serve<T>(dir: &Path, cmd: &mut Command, owner: T) -> io::Result<()> {
     let mut changes = Watch::new(dir);
-    let alive = dir.join("alive");
-    File::create_new(&alive)?;
+    let alive = heartbeat::create(&dir.join("alive"))?;
+    let mut owner = Some(owner);
     let mut tick = Instant::now();
     let mut pause = |timeout| -> io::Result<()> {
         if tick.elapsed() >= Duration::from_secs(1) {
-            File::options()
-                .write(true)
-                .open(&alive)?
-                .set_modified(SystemTime::now())?;
+            alive.set_modified(SystemTime::now())?;
             tick = Instant::now();
         }
         changes.wait(timeout);
@@ -348,7 +355,8 @@ fn serve(dir: &Path, cmd: &mut Command) -> io::Result<()> {
         .stdout(out.try_clone()?)
         .stderr(err.try_clone()?)
         .spawn()?;
-    for cycle in 1..=32 {
+    const CYCLES: usize = 32;
+    for cycle in 1..=CYCLES {
         let status = loop {
             if complete.is_file() {
                 fs::remove_file(&complete)?;
@@ -361,13 +369,25 @@ fn serve(dir: &Path, cmd: &mut Command) -> io::Result<()> {
             }
             pause(Duration::from_millis(64))?;
         };
+        let retiring = status != 0 || cycle == CYCLES;
+        if retiring {
+            // Release worker seals and the private object directory before
+            // the terminal reply. An immediate successor can then acquire
+            // its own receipt without colliding with its predecessor.
+            drop(cargo.stdin.take());
+            cargo.wait()?;
+            drop(owner.take());
+        }
         fs::write(dir.join("pending"), status.to_string())?;
         fs::rename(dir.join("pending"), &result)?;
         let start = Instant::now();
         while result.exists() && start.elapsed() < Duration::from_secs(10) {
             pause(Duration::from_millis(500))?;
         }
-        if status != 0 || cycle == 32 || result.exists() {
+        if retiring {
+            return Ok(());
+        }
+        if result.exists() {
             break;
         }
         // Windows append-only handles do not have truncate permission.

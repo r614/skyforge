@@ -68,6 +68,7 @@ jobs:
       - run: python tools/check_pair_view.py
       - run: rustup toolchain install 1.100.1 --profile minimal --component rustc-dev,llvm-tools-preview
       - run: python tools/rustc.py --stable session-setup
+      - run: python tools/check_session_shutdown.py
       - run: python tools/check_persistent.py
         if: runner.os == 'Windows'
       - run: python tools/check_persistent.py --foreground-only

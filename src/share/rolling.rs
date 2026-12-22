@@ -36,21 +36,13 @@ fn guard(base: &Path, publish: bool) -> io::Result<fs::File> {
 }
 
 #[cfg(target_os = "linux")]
-#[allow(unsafe_code)]
 fn guard(base: &Path, publish: bool) -> io::Result<fs::File> {
-    use std::os::fd::AsRawFd;
-    unsafe extern "C" {
-        fn flock(fd: i32, operation: i32) -> i32;
-    }
     let lock = fs::File::options()
         .read(true)
         .write(publish)
         .create(publish)
         .open(base.with_extension("lock"))?;
-    // SAFETY: the descriptor is live. LOCK_NB | (LOCK_EX or LOCK_SH).
-    if unsafe { flock(lock.as_raw_fd(), 4 | if publish { 2 } else { 1 }) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
+    crate::storage::try_lock(&lock, publish)?;
     Ok(lock)
 }
 

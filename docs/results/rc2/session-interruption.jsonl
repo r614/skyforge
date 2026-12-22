@@ -1,0 +1,2 @@
+{"case": "idle", "client_ms": 399, "exit_code": 0, "script_executions": 1, "next_command_checked": true}
+{"case": "accepted", "client_ms": 5021, "exit_code": 1, "script_executions": 1, "next_command_checked": true}

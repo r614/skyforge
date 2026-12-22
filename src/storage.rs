@@ -7,6 +7,28 @@ use std::{
     path::Path,
 };
 
+// Non-blocking lifetime guards for host markers and immutable compiler
+// baselines. Use the same operation on both sides of each protocol.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[allow(unsafe_code)]
+pub(crate) fn try_lock(file: &fs::File, exclusive: bool) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    unsafe extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+    const LOCK_SH: i32 = 1;
+    const LOCK_EX: i32 = 2;
+    const LOCK_NB: i32 = 4;
+    let operation = LOCK_NB | if exclusive { LOCK_EX } else { LOCK_SH };
+    // SAFETY: the descriptor is borrowed for this call. The kernel drops
+    // the lock on last close, including an abrupt process exit.
+    if unsafe { flock(file.as_raw_fd(), operation) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 #[derive(Default, Debug)]
 pub struct Usage {
     pub histories: u64,

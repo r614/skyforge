@@ -32,6 +32,19 @@ def edit(tree, value):
     (tree / "expected").write_text(str(value + sum(range(32))), encoding="ascii")
 
 
+def rewrite_stub(path):
+    old = path.stat()
+    # Modify one harmless byte of the disposable DOS stub,
+    # preserving identity, length and last-write time.
+    with path.open("r+b") as image:
+        pos = image.read(256).index(b"This program")
+        image.seek(pos)
+        image.write(b"t")
+    os.utime(path, ns=(old.st_atime_ns, old.st_mtime_ns))
+    new = path.stat()
+    assert (old.st_ino, old.st_size, old.st_mtime_ns) == (new.st_ino, new.st_size, new.st_mtime_ns)
+
+
 def decision(log):
     # One link per build. LINK can announce changes and then reject the ILK.
     msg = log.lower()
@@ -44,6 +57,33 @@ def decision(log):
     if "modules have changed since prior linking" in msg:
         return "incremental"
     return "unknown"
+
+
+def check_fresh_compilers(root, template, command, env, share, resume):
+    # A single Cargo host owns the live receipt, but no rustc process
+    # survives long enough to retain the previous stamp in memory.
+    tree = root / "workerless"
+    tree.mkdir()
+    for name in ("Cargo.toml", "Cargo.lock"):
+        shutil.copyfile(template / name, tree / name)
+    settings = dict(env, SKYFORGE_RUSTC_WORKERS="0", SKYFORGE_PORT=str(port()),
+                    SKYFORGE_DEVELOPMENT="slots", SKYFORGE_RESUME_LINK=str(int(resume)))
+    if share:
+        settings["SKYFORGE_COPIES"] = str(tree)
+    for i, kind in enumerate(("fresh_prime", "fresh_edit", "fresh_bytes")):
+        if i == 2:
+            rewrite_stub(binary)
+        edit(tree, 130 + i)
+        ms, log = run(command, tree, settings)
+        assert "spawned=0 reused=0 fallback=1" in log, log[-1200:]
+        assert ("resumed prepared session" in log) == bool(i), log[:700]
+        warm, = re.findall(r"journal_warm=([01])", log)
+        verdict = decision(log)
+        assert int(warm) == (i == 1) and (verdict == "incremental") == (i == 1), (kind, warm, verdict)
+        binary, = (tree / "target").glob("**/skyforge-dev/**/sf_probe-*.exe")
+        run([binary], tree, settings, required_stdout="test result: ok. 1 passed")
+        print(json.dumps(dict(mode="slots", kind=kind, share=share, diagnostic_ms=ms,
+                              decision=verdict, workers=0, resume=resume, journal_warm=int(warm))), flush=True)
 
 
 @contextmanager
@@ -104,6 +144,7 @@ def probe(root, args):
     updates = 0
     scratch = None
     last_spool = None
+    alternate = None
     # Directly compare identical slots settings with separate targets and
     # session stores. Switching only the receipt policy in one target would
     # itself force a different object namespace on every invocation.
@@ -148,28 +189,52 @@ def probe(root, args):
             edits += [("revert", 90), ("missing_ilk", 100)]
             if args.restart:
                 edits.append(("restart", 101))
-            if args.resume and args.recover:
-                edits += [("new_exe", 121), ("new_ilk", 122)]
-                if args.restart:
+                if args.resume and args.recover:
+                    edits.append(("before_exit", 129))
+            if args.recover:
+                edits += [("new_exe", 121), ("new_ilk", 122), ("live_bytes", 128)]
+                if args.resume and args.restart:
                     edits += [("torn_seal", 123), ("after_torn", 124),
                               ("unsealed", 125), ("changed_bytes", 126), ("occupied", 127)]
         for step, (kind, value) in enumerate(edits):
-            cold_host = kind in ("restart", "unsealed", "changed_bytes", "torn_seal", "occupied")
+            cold_host = kind in ("before_exit", "restart", "unsealed", "changed_bytes", "torn_seal", "occupied")
             if cold_host:
+                if kind == "before_exit":
+                    # The previous handoff has been consumed. Change the
+                    # live image before shutdown attempts to seal it again.
+                    output = arms[args.preset][2]
+                    image, = output.glob("skyforge-dev/**/sf_probe-*.exe")
+                    rewrite_stub(image)
                 if compare:
                     start = {m: sample("totals") for m, (_, sample, _, _) in arms.items()}
                 # Wait for real idle expiry outside the timed sample.
                 time.sleep(11)
                 assert not list(spool.glob("skyforge-objects-*")), "previous owner still active"
                 if args.resume and not compare:
-                    book, = (root / "local/.skyforge/sessions-v2").glob("links-*.sfl")
-                    sealed = book.read_bytes()
-                    assert sealed[:8] == b"SFLINK05" and len(sealed) > 40
+                    records = list((root / "local/.skyforge/sessions-v2").glob("links-*.sfl"))
+                    assert 1 <= len(records) <= 2
+                    active = [path for path in records if path.stat().st_size != 8]
+                    if kind == "before_exit":
+                        assert not active, "modified output authorized at shutdown"
+                        assert all(path.read_bytes() == b"SFLINK05" for path in records)
+                    else:
+                        book, = active
+                        sealed = book.read_bytes()
+                        assert sealed[:8] == b"SFLINK05" and len(sealed) > 40
                     if kind == "unsealed":
-                        # Interrupt publication before the final checksum.
+                        # The new worker must have overwritten the existing
+                        # second slot instead of publishing a duplicate.
+                        assert book == alternate
                         book.write_bytes(sealed[:-32])
                     elif kind == "torn_seal":
-                        book.write_bytes(sealed[:-1] + bytes([sealed[-1] ^ 1]))
+                        # Simulate a collision followed by a vacant first
+                        # position and a stale second one for this target.
+                        bucket = int(book.stem.removeprefix("links-"), 16)
+                        assert bucket % 2 == 0
+                        alternate = book.with_name(f"links-{bucket + 1:02x}.sfl")
+                        assert not alternate.exists() or alternate.read_bytes() == b"SFLINK05"
+                        alternate.write_bytes(sealed[:-1] + bytes([sealed[-1] ^ 1]))
+                        book.write_bytes(b"SFLINK05")
                     elif kind == "occupied":
                         # Recreate an abandoned spool. The next launcher
                         # must use a private directory without touching it.
@@ -213,18 +278,9 @@ def probe(root, args):
                     new = path.stat()
                     assert new.st_ino != old.st_ino
                     assert (new.st_size, new.st_mtime_ns) == (old.st_size, old.st_mtime_ns)
-                if dev and kind == "changed_bytes":
+                if dev and kind in ("changed_bytes", "live_bytes"):
                     path, = target.glob(f"{folder}/**/sf_probe-*.exe")
-                    old = path.stat()
-                    # Modify one harmless byte of the disposable DOS stub,
-                    # preserving identity, length and last-write time.
-                    with path.open("r+b") as image:
-                        pos = image.read(256).index(b"This program")
-                        image.seek(pos)
-                        image.write(b"t")
-                    os.utime(path, ns=(old.st_atime_ns, old.st_mtime_ns))
-                    new = path.stat()
-                    assert (old.st_ino, old.st_size, old.st_mtime_ns) == (new.st_ino, new.st_size, new.st_mtime_ns)
+                    rewrite_stub(path)
                 if sample:
                     row = sample()
                     if kind == "edit":
@@ -257,7 +313,7 @@ def probe(root, args):
                         raise RuntimeError(f"unexpected LINK decision: {log[-1800:]}")
                     updates += int(verdict == "incremental" and kind == "edit")
                     row = dict(diagnostic_ms=ms, decision=verdict)
-                    if args.resume and dev:
+                    if args.preset == "slots" and dev:
                         warm, = re.findall(r"journal_warm=(\d+)", log)
                         row["journal_warm"] = int(warm)
                         stamps = re.findall(r"\blink_stamp_us=(\d+) stamp_read=([01])", log)
@@ -267,9 +323,9 @@ def probe(root, args):
                         if len(stamps) == 2:
                             row.update(stamp_before_us=int(stamps[0][0]), stamp_after_us=int(stamps[1][0]))
                         if kind in ("new_exe", "new_ilk", "old_pair", "torn_seal", "missing_ilk", "occupied",
-                                    "unsealed", "changed_bytes"):
-                            assert not int(warm) and verdict != "incremental", row
-                        if kind in ("restart", "after_torn"):
+                                    "unsealed", "changed_bytes", "live_bytes", "before_exit"):
+                            assert not int(warm) and verdict != "incremental", (kind, row)
+                        if args.resume and kind in ("restart", "after_torn"):
                             assert int(warm) and verdict == "incremental", row
                         if kind == "occupied":
                             assert list(last_spool.iterdir()) == [sentinel] and sentinel.read_bytes() == b"abandoned"
@@ -278,7 +334,7 @@ def probe(root, args):
                             last_spool.rmdir()
                         elif kind == "changed_bytes":
                             last_spool, = spool.glob("skyforge-objects-*")
-                        if kind == "restart":
+                        if args.resume and kind == "restart":
                             assert book.read_bytes() == b"SFLINK05", "handoff was not consumed"
                             row["receipt_bytes"] = len(sealed)
                     if match := re.search(r"(\d+) new modules and (\d+) \(out of (\d+)\)", log):
@@ -332,6 +388,15 @@ def probe(root, args):
                 run([exe], tree, env, required_stdout="test result: ok. 1 passed")
                 print(json.dumps(dict(mode="slots", kind=label, share=True, diagnostic_ms=ms,
                                       decision=decision(log), occupied_slot_preserved=True)), flush=True)
+    if args.recover:
+        # Both prepared host slots were occupied by the two controls.
+        # Exercise a surviving parent with one-shot compilers only after
+        # idle expiry, rather than measuring the busy foreground fallback.
+        time.sleep(11)
+        assert not list(spool.glob("skyforge-objects-*"))
+        if not args.resume:
+            assert not list((root / "local/.skyforge/sessions-v2").glob("links-*.sfl"))
+        check_fresh_compilers(root, tree, command, env, args.share, args.resume)
     if args.timing:
         for kind, grouped in [("edit", samples), ("restart", restarts)]:
             for mode, rows in grouped.items():

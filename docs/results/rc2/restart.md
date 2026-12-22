@@ -21,6 +21,15 @@ reconstructs the output paths from rustc, verifies the checksum and
 consumes the saved record before using the old names. An interrupted
 publication cannot authorize a partial payload.
 
+The active record uses its existing 32-byte checksum field to bind the
+input digest to both file identities, lengths, write times and
+[Windows change times](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_basic_info).
+A fresh compiler in the same Cargo host must also check this stamp.
+The full checksum of both files is still required for a handoff between
+hosts. A worker that retires before its Cargo host relinquishes its live
+slot only after writing the complete handoff. A failed output inspection
+cannot publish a reusable record.
+
 The ledger never lets a mutable name revert to an older timestamp.
 Ordinary builds use a separate temporary file and a private directory
 of guarded hard links. An occupied directory or busy file can force a
@@ -47,10 +56,17 @@ if necessary.
 
 ```sh
 python tools/check_persistent_link.py --cpus 6 12 --preset slots --share --resume --assert-switch --recover --restart --foreground --rounds 2
+python tools/check_persistent_link.py --cpus 6 12 --preset slots --share --recover --assert-switch --rounds 2
 python tools/check_link_targets.py --cpus 6 12 --share --resume
+python tools/check_link_shutdown.py --cpus 6 12
 python tools/check_persistent_link.py --cpus 6 12 --preset slots --share --resume --stamps --rounds 4
 python tools/check_persistent_link.py --cpus 6 12 --preset slots --share --resume --timing --restart --reverse --rounds 4
 ```
+
+The shutdown probe uses a separate disposable user profile. It stops
+only the child test process and the descendants in its own unnamed
+[Windows Job](https://learn.microsoft.com/en-us/windows/win32/api/jobapi2/nf-jobapi2-terminatejobobject).
+Run it with the local experiment launcher.
 
 The diagnostic run uses English LINK messages and independent runtime
 checks after every command. The timing run has no compiler tracing.
@@ -83,7 +99,24 @@ byte edit was after clean shutdown. Restoring an older output pair and
 substituting an occupied temporary directory also forced fresh names.
 A missing ILK was a miss without a conclusive LINK message.
 
-The [two-target test](handoff-link-pair.jsonl) checked both binaries on
+The original restart test changed an image after its worker exited.
+Extending it to edit a byte in place while preserving file ID, size and
+last-write time exposed a gap in the **live** check. The old worker
+accepted the record and LINK reported an incremental update. A second
+compiler in the same Cargo host with worker retention disabled did too.
+The new stamp closes those cases on the NTFS test volume. It does not
+authenticate against a writer who can forge all filesystem metadata
+and local records.
+
+Both the [temporary history](live-temp-final.jsonl) and the
+[restartable history](live-verified.jsonl) now reject that edit in a live
+worker and in a replacement compiler. Each check also requires an ordinary
+edit to link incrementally. A byte change immediately before idle shutdown
+blocked publication. A partial record in the second position of a bucket
+forced one full link. The next edit was incremental and the next shutdown
+replaced that record without leaving two copies.
+
+The [two-target test](live-pair-final.jsonl) checked both binaries on
 each step. After idle shutdown, both received their own input histories
 and LINK updated both images incrementally. Removing just the records
 after the next shutdown forced fresh links. The following edit again
@@ -138,3 +171,85 @@ or repeat of the original penalty.
 ```sh
 python tools/check_persistent_link.py --cpus 6 12 --preset slots --share --resume --timing --rounds 6
 ```
+
+### Forced shutdown and command 33
+
+Killing a private build after its host consumed the saved record exposed
+a separate launcher failure. The next command saw a recent heartbeat
+and claimed a ticket from a dead host. It failed with `lost session host`.
+A Windows heartbeat now closes with the process. Linux and macOS check
+whether the host still holds the file. A host leaving on a failed command
+or its 32nd cycle releases private linker inputs before answering.
+
+In the [interruption test](link-interruption.jsonl), the first edit after
+the forced exit linked in full. A new session directory left the previous
+object aliases untouched. The second edit linked incrementally. Removing
+the collision inside the disposable fixture cost one fresh link. Clean
+idle shutdown again produced a reusable record. The next 32 commands
+and the command immediately after automatic retirement all linked
+incrementally. The probe executed and checked all 39 test images.
+
+### Paired timings after the live checks
+
+[First run](live-restart-timed.jsonl) and [reversed order](live-restart-balanced.jsonl)
+on the same 16-object fixture with restart support off and on. Each arm
+had six warm edits and six real restarts across the two invocations.
+The last two rows sum each restart's counters with those from the idle
+interval just before it, then take the median.
+
+| Median | Temporary only | Restart support |
+| --- | ---: | ---: |
+| Warm command ms | 96.5 | 96.5 |
+| Warm Job CPU ms | 109.4 | 109.4 |
+| Warm reads MiB | 3.43 | 3.43 |
+| Warm sampled peak private working set MiB | 27.8 | 26.3 |
+| Restart command ms | 428.0 | 374.5 |
+| Restart first in pair ms | 489 | 456 |
+| Restart second in pair ms | 366 | 303 |
+| Restart sampled peak private working set MiB | 34.1 | 26.2 |
+| Restart plus shutdown Job CPU ms | 367.2 | 304.7 |
+| Restart plus shutdown reads MiB | 9.45 | 4.79 |
+
+The [four-edit control](live-speed-final.jsonl) also tied at 97 ms
+wall. Placement within the pair still matters more than enabling resume.
+Treat these as diagnostic results on one small MSVC target.
+
+```sh
+python tools/check_persistent_link.py --cpus 6 12 --preset slots --share --resume --timing --rounds 4
+python tools/check_persistent_link.py --cpus 6 12 --preset slots --share --resume --timing --restart --rounds 3 --reverse
+python tools/check_persistent_link.py --cpus 6 12 --preset slots --share --resume --timing --restart --rounds 3
+```
+
+### Session interruption
+
+The [host test](../../../tools/check_session_shutdown.py) uses a build
+script that appends one line to a file every time it executes. It holds
+the child host's own process handle. All stopped processes belong to the
+test. Run this against a prepared launcher with
+`python tools/check_session_shutdown.py`.
+
+The client claims an idle host by renaming its ticket. The host must
+remove that ticket before it asks Cargo to do any work. If the host
+dies between the rename and the removal, the client can withdraw the
+ticket by winning the same removal. If removal fails, the client reports
+a lost response and leaves the decision to rerun to the caller. All
+cases checked exactly **one** build-script execution and also verified
+the next explicit command. For the withdrawal case, Linux pauses the
+actual host with `SIGSTOP`. Windows simulates the timing by holding a
+test marker in the killed host's directory until the client has claimed
+the original idle ticket.
+
+| Case | Windows 11 | WSL2 Ubuntu |
+| --- | ---: | ---: |
+| Idle host killed, next command succeeds | 415 ms | 95 ms |
+| Request withdrawn before dispatch, replacement succeeds | 647 ms | 325 ms |
+| Script started, client reports lost response | 262 ms | 287 ms |
+
+Each cell is one diagnostic command. With the initial five-second probe
+interval [Windows](session-interruption.jsonl) and
+[WSL2](session-linux.jsonl) both took 5,021 ms to report the lost response.
+The current [Windows](session-fast-windows.jsonl) and
+[WSL2](session-fast-linux.jsonl) runs use an initial 200 ms check when
+resuming a host. The stale heartbeat threshold is still five seconds.
+On a volume without Unix advisory locking, the client can use the
+timestamp and withdraw an unaccepted request after it expires.
