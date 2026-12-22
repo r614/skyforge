@@ -54,6 +54,11 @@ processes](docs/usage.md#reuse-a-prepared-session-across-commands) for
 up to ten idle seconds and [isolate edited functions](docs/driver.md#isolating-an-edited-function)
 in large codegen units. Tests run in fresh foreground processes. Add
 `--no-run` to measure compilation alone.
+
+Run [`skyforge session shutdown`](docs/usage.md#close-idle-sessions)
+to close idle sessions across your projects. This leaves running builds
+and incremental files alone.
+
 Cargo and rustup still select the project's toolchain. Other Rust versions
 and custom backends keep their configured compiler.
 
@@ -73,6 +78,11 @@ Skyforge discovers Git worktrees automatically. For
 `SKYFORGE_COPIES` to their paths. Each checkout can start from a compatible
 build and keeps its own incremental history, binaries and generated files.
 Rustc validates what it can reuse.
+
+With a warm baseline, a [second ripgrep checkout](docs/results/rc2/dependencies.md)
+built in **1.95 s** with the prepared compiler and **22.92 s** with Cargo
+on WSL2. The first checkout took 2.77 s longer with Skyforge. Once both
+were warm, two simultaneous edits took **381 ms** versus **396 ms**.
 
 Sharing enables incremental release builds and remaps source paths, which
 can affect diagnostics and `file!()`. Use ordinary Cargo for final release

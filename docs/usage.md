@@ -125,6 +125,12 @@ The next test starts a fresh Cargo session. Incremental files, saved
 link histories and project outputs stay on disk. The scheduling
 coordinator still expires on its own. See the [shutdown checks](results/rc2/sessions.md#closing-idle-sessions).
 
+To reset the build outputs for one checkout, stop its builds and run
+`cargo clean` there. Cargo removes that project's target files. Any shared
+target directory is also affected. A [live session rechecks ownership](results/rc2/sessions.md#cleaning-or-copying-a-target)
+before using a recreated target. Shared histories outside the target
+directory survive a clean.
+
 ## Try Cranelift for development
 
 With a compatible nightly toolchain and its `rustc-codegen-cranelift`
