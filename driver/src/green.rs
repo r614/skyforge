@@ -3,10 +3,11 @@
 //! does not store a separate on-disk value. No TyCtxt data survives a job.
 use rustc_data_structures::fingerprint::Fingerprint;
 use rustc_middle::{
-    dep_graph::{hash_result, DepKind, DepNode, TaskDepsRef},
+    dep_graph::{hash_result, DepKind, DepNode, DepNodeKey, TaskDepsRef},
     queries,
     ty::{self, Ty, TyCtxt},
 };
+use rustc_span::def_id::DefId;
 use std::{
     env,
     sync::{
@@ -17,19 +18,23 @@ use std::{
 
 type Input<'tcx> = ty::PseudoCanonicalInput<'tcx, Ty<'tcx>>;
 type Predicate = for<'tcx> fn(TyCtxt<'tcx>, Input<'tcx>) -> bool;
+type Clauses = for<'tcx> fn(TyCtxt<'tcx>, (DefId, ty::GenericArgsRef<'tcx>)) -> bool;
 
 // Common trait selection and drop glue. The latter reads tcx.limits(())
 // for its recursion budget. rustc must validate that edge, along with
 // destructor selection and all component types, before we can recover it.
-const NAMES: [&str; 5] = [
+const PREDICATES: usize = 5;
+const NAMES: [&str; PREDICATES + 1] = [
     "is_copy_raw",
     "is_sized_raw",
     "is_freeze_raw",
     "is_unpin_raw",
     "needs_drop_raw",
+    "instantiate_and_check_impossible_clauses",
 ];
 struct Hooks {
-    original: [Predicate; NAMES.len()],
+    original: [Predicate; PREDICATES],
+    clauses: Clauses,
     audit: bool,
     trace: bool,
 }
@@ -38,6 +43,7 @@ static HASHES: OnceLock<[Fingerprint; 2]> = OnceLock::new();
 static REPORT: AtomicBool = AtomicBool::new(false);
 static RUNS: [AtomicUsize; NAMES.len()] = [const { AtomicUsize::new(0) }; NAMES.len()];
 static MATCHES: [AtomicUsize; NAMES.len()] = [const { AtomicUsize::new(0) }; NAMES.len()];
+static IMPOSSIBLE: AtomicUsize = AtomicUsize::new(0);
 
 pub fn install(providers: &mut queries::Providers) {
     let audit = match env::var("SKYFORGE_GREEN").as_deref() {
@@ -46,22 +52,25 @@ pub fn install(providers: &mut queries::Providers) {
         _ => return,
     };
     let trace = env::var_os("SKYFORGE_TRACE").is_some();
-    let original: [Predicate; NAMES.len()] = [
+    let original: [Predicate; PREDICATES] = [
         providers.is_copy_raw,
         providers.is_sized_raw,
         providers.is_freeze_raw,
         providers.is_unpin_raw,
         providers.needs_drop_raw,
     ];
+    let clauses: Clauses = providers.instantiate_and_check_impossible_clauses;
     // A worker serves serial jobs with the same backend. Decline a change
     // of provider table or mode rather than call the wrong original.
     let hooks = HOOKS.get_or_init(|| Hooks {
         original,
+        clauses,
         audit,
         trace,
     });
     if hooks.audit != audit
         || hooks.trace != trace
+        || !std::ptr::fn_addr_eq(hooks.clauses, clauses)
         || !hooks
             .original
             .iter()
@@ -74,10 +83,14 @@ pub fn install(providers: &mut queries::Providers) {
         for counter in RUNS.iter().chain(&MATCHES) {
             counter.store(0, Relaxed);
         }
+        IMPOSSIBLE.store(0, Relaxed);
         REPORT.store(true, Relaxed);
     }
     macro_rules! wrap {
         ($name:ident, $index:expr) => {
+            wrap!($name, $index, original[$index]);
+        };
+        ($name:ident, $index:expr, $($original:tt)+) => {
             providers.$name = |tcx, key| {
                 let query = &tcx.query_system.query_vtables.$name;
                 let answer = if query.hash_value_fn.is_some()
@@ -90,7 +103,7 @@ pub fn install(providers: &mut queries::Providers) {
                 } else {
                     None
                 };
-                resolve(tcx, key, $index, answer)
+                resolve($index, answer, |h| (h.$($original)+)(tcx, key))
             };
         };
     }
@@ -99,9 +112,16 @@ pub fn install(providers: &mut queries::Providers) {
     wrap!(is_freeze_raw, 2);
     wrap!(is_unpin_raw, 3);
     wrap!(needs_drop_raw, 4);
+    // The collector and vtable builder must agree on which methods can
+    // exist. The key includes both method and concrete arguments.
+    wrap!(
+        instantiate_and_check_impossible_clauses,
+        PREDICATES,
+        clauses
+    );
 }
 
-fn recovered<'tcx>(tcx: TyCtxt<'tcx>, kind: DepKind, key: &Input<'tcx>) -> Option<bool> {
+fn recovered<'tcx>(tcx: TyCtxt<'tcx>, kind: DepKind, key: &impl DepNodeKey<'tcx>) -> Option<bool> {
     // rustc_query_impl::execution::load_from_disk_or_invoke_provider_green
     // calls the provider under with_ignore *after* checking dependencies
     // and promoting diagnostics. A normal computation records reads under
@@ -138,11 +158,14 @@ fn recovered<'tcx>(tcx: TyCtxt<'tcx>, kind: DepKind, key: &Input<'tcx>) -> Optio
     }
 }
 
-fn resolve<'tcx>(tcx: TyCtxt<'tcx>, key: Input<'tcx>, i: usize, answer: Option<bool>) -> bool {
+fn resolve(i: usize, answer: Option<bool>, original: impl FnOnce(&Hooks) -> bool) -> bool {
     let hooks = HOOKS.get().unwrap();
     if let Some(expected) = answer {
         if hooks.trace {
             MATCHES[i].fetch_add(1, Relaxed);
+            if i == PREDICATES && expected {
+                IMPOSSIBLE.fetch_add(1, Relaxed);
+            }
         }
         if !hooks.audit {
             return expected;
@@ -151,7 +174,7 @@ fn resolve<'tcx>(tcx: TyCtxt<'tcx>, key: Input<'tcx>, i: usize, answer: Option<b
     if hooks.trace {
         RUNS[i].fetch_add(1, Relaxed);
     }
-    let result = (hooks.original[i])(tcx, key);
+    let result = original(hooks);
     if let Some(expected) = answer {
         assert_eq!(result, expected, "green {} disagrees with rustc", NAMES[i]);
     }
@@ -163,6 +186,7 @@ pub fn report() {
         return;
     }
     let audit = HOOKS.get().unwrap().audit;
+    eprintln!("skyforge: green impossible={}", IMPOSSIBLE.load(Relaxed));
     for (i, name) in NAMES.iter().enumerate() {
         let runs = RUNS[i].load(Relaxed);
         let hits = MATCHES[i].load(Relaxed);

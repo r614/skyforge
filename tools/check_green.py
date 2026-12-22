@@ -8,10 +8,39 @@ import re
 import tempfile
 
 from check_persistent import FOLDER, SUFFIX, environment, run
-from profile_edit import limit_cpus
+from profile_edit import limit_cpus, numbers
 
 
-def source(count, change, invalid):
+CLAUSES = "instantiate_and_check_impossible_clauses"
+
+
+def vtable(edit, invalid):
+    # The same method, type and impl remain in the source. Only the
+    # availability of the required Copy bound changes.
+    enabled = edit in (2, 4)
+    marker = "impl Copy for Argument {}" if enabled else ""
+    call = "assert_eq!(object.conditional(&Argument(13)).0, 13);" if enabled or invalid else ""
+    return """
+#[derive(Clone)]
+struct Argument(u32);
+trait Dispatch<T> {
+    fn read(&self) -> u32;
+    #[allow(dead_code)]
+    fn conditional(&self, value: &T) -> T where T: Copy { *value }
+}
+impl Dispatch<Argument> for Argument {
+    fn read(&self) -> u32 { self.0 }
+}
+fn dispatch() {
+    let object: &dyn Dispatch<Argument> = std::hint::black_box(&Argument(42));
+    assert_eq!(object.read(), 42);
+    CALL
+}
+IMPL
+""".replace("IMPL", marker).replace("CALL", call)
+
+
+def source(count, change, invalid, invalid_method=False):
     # Each edit changes the body which demands these queries. Keep the types
     # stable except for a negative control where P0 loses its Copy impl.
     definitions = []
@@ -51,6 +80,7 @@ fn check_moves(x: u32) -> u32 {{
 }}
 #[test]
 fn answer() {{
+    dispatch();
     let expected = std::env::var("EXPECTED").unwrap().parse::<u32>().unwrap();
     assert_eq!(check_moves(std::hint::black_box(7)), expected);
     assert_eq!(env!("COPY_TAG"), std::env::var("COPY_TAG").unwrap());
@@ -59,7 +89,7 @@ fn answer() {{
     assert!(!std::mem::needs_drop::<Wrap<[Token; 0]>>());
     assert_eq!(COUNT.load(std::sync::atomic::Ordering::Relaxed), drops);
 }}
-"""
+""" + vtable(change, invalid_method)
 
 
 def counters(log, mode):
@@ -71,7 +101,8 @@ def counters(log, mode):
     if mode == "off":
         assert not results, log
     else:
-        assert set(results) == {"is_copy_raw", "is_sized_raw", "is_freeze_raw", "is_unpin_raw", "needs_drop_raw"}, log
+        assert set(results) == {"is_copy_raw", "is_sized_raw", "is_freeze_raw", "is_unpin_raw",
+                                "needs_drop_raw", CLAUSES}, log
         for row in results.values():
             assert row["audited"] <= row["runs"], log
             assert not row["reused" if mode == "audit" else "audited"], log
@@ -88,32 +119,39 @@ def probe(root, args):
                "-Cincremental=target/frontend-v1/unit", "-Cmetadata=green", "-Ccodegen-units=4",
                "--out-dir", "target"]
 
-    def compile_one(case, copy, mode, edit, *, restored=False, invalid=False):
+    def compile_one(case, copy, mode, edit, *, restored=False, invalid=False, invalid_method=False):
         tree = root / copy
         (tree / "target").mkdir(parents=True, exist_ok=True)
-        (tree / "lib.rs").write_text(source(args.types, edit, invalid), encoding="utf-8")
+        (tree / "lib.rs").write_text(source(args.types, edit, invalid, invalid_method), encoding="utf-8")
         exe = tree / "target" / ("green_probe" + SUFFIX)
         exe.unlink(missing_ok=True)
         expected = edit + 2 * sum(range(7, 7 + args.types))
         env = dict(base, SKYFORGE_GREEN=mode, COPY_TAG=f"{copy}-{edit}", EXPECTED=str(expected),
                    DROPS="0" if edit in (2, 4) else "2")
-        ms, log = run(command, tree, env, success=not invalid)
+        error = invalid or invalid_method
+        ms, log = run(command, tree, env, success=not error)
         assert ("semantic restored=1" in log) == restored, log
         assert "frontend flight=" not in log, log
-        if invalid:
-            assert "E0382" in log and not exe.exists(), log
+        if error:
+            assert ("E0277" if invalid_method else "E0382") in log and not exe.exists(), log
         else:
             run([exe], tree, env, required_stdout="test result: ok. 1 passed")
         rows = counters(log, mode)
-        if mode != "off" and not invalid:
+        impossible = sum(numbers(log, "impossible"))
+        if mode != "off" and not error:
             metric = "audited" if mode == "audit" else "reused"
             # Most Copy calls are nested in needs_drop. A direct green
             # answer can eliminate that entire subtree on a hit.
             assert rows["needs_drop_raw"][metric] > 0, log
+            assert rows[CLAUSES][metric] > 0, log
+            if case in ("peer", "audit"):
+                assert impossible > 0, log
+            if case in ("warm", "restore_drop", "remove_drop"):
+                assert rows[CLAUSES]["runs"] > 0, log
             if mode == "audit":
                 assert rows["is_copy_raw"][metric] > 0, log
         print(json.dumps(dict(case=case, mode=mode, wall_ms=ms, restored=restored,
-                              invalid=invalid, providers=rows)), flush=True)
+                              invalid=error, impossible=impossible, providers=rows)), flush=True)
 
     # Prime with the optimization off. The only shared inputs are files
     # rustc already wrote, with no per-predicate sidecar or election wait.
@@ -137,6 +175,8 @@ def probe(root, args):
     compile_one("repaired", "peer", "1", 4)
     compile_one("restore_drop", "peer", "1", 5)
     compile_one("remove_drop", "without", "1", 2, restored=True)
+    compile_one("missing_bound", "without", "1", 5, invalid_method=True)
+    compile_one("bound_repaired", "without", "1", 4)
     assert before == {p: hashlib.sha256(p.read_bytes()).digest()
                       for p in store.rglob("*") if p.is_file()}
 
