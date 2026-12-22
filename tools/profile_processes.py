@@ -1,12 +1,14 @@
-"""One or two itoa checkouts, one job each. Separate Windows Jobs per arm."""
+"""One or two OSS copies. Separate Windows Jobs or Linux cgroup v2 scopes."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 import json
 import multiprocessing
 import os
 from pathlib import Path
 import shutil
 from statistics import median
+import sys
 import tempfile
 import time
 
@@ -15,14 +17,17 @@ from profile_edit import limit_cpus
 from session_bench import Meter
 
 
-def measure(channel, command, trees, env):
+def measure(channel, command, trees, env, setup_timeout=60, linux=None):
     # Each observer owns its Job for the whole trial. This includes persistent
     # children but excludes the other arm, even during the host's idle window.
-    from cpu_profile import CpuProfile
-    meter = Meter(CpuProfile())
-    def invoke(tree):
+    if linux is None:
+        from cpu_profile import CpuProfile
+        meter = Meter(CpuProfile())
+    else:
+        meter = linux
+    def invoke(tree, timeout=60):
         expected = None if "--no-run" in command else "test result: ok. 11 passed"
-        return run(command, tree, env, required_stdout=expected)[0]
+        return run(command, tree, env, required_stdout=expected, timeout=timeout)[0]
 
     with channel, ThreadPoolExecutor(max_workers=len(trees)) as pool:
         while request := channel.recv():
@@ -30,7 +35,7 @@ def measure(channel, command, trees, env):
             try:
                 if isinstance(request, int):
                     # Keep cold setup serial and out of warm distributions.
-                    latencies = [invoke(trees[request - 1])]
+                    latencies = [invoke(trees[request - 1], setup_timeout)]
                     wall = latencies[0]
                 elif len(trees) == 1:
                     latencies = [invoke(trees[0])]
@@ -41,6 +46,12 @@ def measure(channel, command, trees, env):
                     wall = (time.monotonic_ns() - before) / 1_000_000
             finally:
                 usage = meter.finish()
+            if linux is not None:
+                row = dict(wall_ms=wall, tree_cpu_ms=usage["tree_cpu_us"] / 1000,
+                           user_cpu_ms=usage["user_cpu_us"] / 1000, system_cpu_ms=usage["kernel_cpu_us"] / 1000,
+                           cgroup_peak_mib=usage["cgroup_peak_bytes"] / 2**20)
+                channel.send((row, latencies))
+                continue
             cpu = usage["observed_cpu_us"]
             procs = usage["observed_processes"]
             row = dict(wall_ms=wall, tree_cpu_ms=usage["tree_cpu_us"] / 1000,
@@ -88,6 +99,51 @@ def retained_objects(home):
     return result
 
 
+def project_copies(root, args, env, trees):
+    import scaling
+    fixture = args.fixture.resolve()
+    info, project, original, source = scaling.load(fixture, scaling.environment(fixture))
+    if info["project"] not in ("regex", "ripgrep"):
+        raise ValueError("use a prepared regex or ripgrep fixture")
+    # Only the verified source and oracle go into each disposable directory.
+    # Exclude previous targets, untracked files and the original Git metadata.
+    files = scaling.oss.command(source[0], env, "git", "ls-files", "-z").strip("\0").split("\0")
+    for tree in trees:
+        for name in set(files) | {"Cargo.lock", "skyforge.expected"}:
+            path = source[0] / name
+            if path.resolve() != path or not path.is_relative_to(source[0]) or not path.is_file():
+                raise ValueError(f"unexpected fixture input {name}")
+            (tree / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(path, tree / name)
+    env["GIT_CEILING_DIRECTORIES"] = str(root)
+    env["CARGO_HOME"] = str(fixture / "home")
+    if args.share:
+        # The sharing store lives under CARGO_HOME. Never publish trial
+        # histories into the fixture used by the other benchmark scripts.
+        home = root / "home"
+        for directory in ("index", "cache"):
+            part = Path("registry") / directory
+            shutil.copytree(fixture / "home" / part, home / part)
+        env["CARGO_HOME"] = str(home)
+    return (info["project"], project.target,
+            [lambda n, t=t: scaling.edit(t, project, original, f"{n+1000:06x}") for t in trees])
+
+
+def verify_project(tree, env, name, prepared, development, split=False):
+    if name == "itoa":
+        return verify_itoa(tree, env, prepared, development, split)
+    import oss
+    target = oss.PROJECTS[name].target[-1]
+    executable, = [p for p in (tree / "target").rglob(target + "-*" + SUFFIX)
+                   if p.parent.name in ("deps", "out") and p.is_file() and os.access(p, os.X_OK)
+                   and any(s.startswith(("skyforge-session", "skyforge-dev")) for s in p.parts) == prepared]
+    if development and not executable.with_suffix(".ilk").is_file():
+        raise RuntimeError("missing development link database")
+    if split and b"$ORIGIN/libsf_test_v2_" not in executable.read_bytes():
+        raise RuntimeError("missing prepared test runtime dependency")
+    oss.verify(tree, env, executable)
+
+
 def profile(root, args):
     import compare
     ctx = multiprocessing.get_context("spawn")
@@ -95,27 +151,42 @@ def profile(root, args):
     env.pop("SKYFORGE_TRACE")
     if args.proxy:
         env["PATH"] = os.environ["PATH"]
-    if not args.one:
-        env.pop("SKYFORGE_RUSTC_WORKERS")
+    env.pop("SKYFORGE_RUSTC_WORKERS")
     trees = [root / f"copy-{i}" for i in range(args.copies)]
-    if args.share:
+    home = root / "home"
+    if args.share and args.itoa:
         # Keep the store and Cargo's cache local to this trial. The optional
         # no-panic dependency needs an offline index but is never compiled.
-        home = root / "home"
         shutil.copytree(args.itoa / "home/registry/index", home / "registry/index")
         env["CARGO_HOME"] = str(home)
-    edits = []
-    for tree in trees:
-        tree.mkdir()
-        edits.append(itoa(tree, args.itoa.resolve()))
+    if args.fixture:
+        project, selection, edits = project_copies(root, args, env, trees)
+    else:
+        project, selection, edits = "itoa", ("--test", "test"), []
+        for tree in trees:
+            tree.mkdir()
+            edits.append(itoa(tree, args.itoa.resolve()))
     env.update(SKYFORGE_JOBS=str(args.copies), RUST_TEST_THREADS="1")
     observers = {}
+    scopes = ExitStack()
     samples = {}
     try:
         for name in ("cargo", "skyforge"):
             settings = dict(env)
             if name == "skyforge":
                 settings["SKYFORGE_PORT"] = str(compare.port())
+                if args.one or args.fresh:
+                    settings["SKYFORGE_RUSTC_WORKERS"] = "1" if args.one else "0"
+                if args.gnu_tools:
+                    settings["SKYFORGE_GNU_TOOLS"] = "1"
+                if args.split_runtime:
+                    settings["SKYFORGE_TEST_RUNTIME"] = "1"
+                if args.green:
+                    settings["SKYFORGE_GREEN"] = "1"
+                if args.imports:
+                    settings["SKYFORGE_CGU_GROUPS"] = "imports"
+                if args.fixture:
+                    settings["SKYFORGE_PERSIST"] = "1"
                 if args.frontend:
                     settings["SKYFORGE_FRONTEND_DIR"] = str(root / "queries")
                 if args.share:
@@ -126,27 +197,35 @@ def profile(root, args):
                 settings["SKYFORGE_PIN_DRIVER"] = "0"
             if name == "skyforge" and args.trim:
                 settings["SKYFORGE_TRIM_WORKERS"] = "1"
+            if name == "skyforge" and args.development:
+                settings["SKYFORGE_DEVELOPMENT"] = args.development
             exe = cargo(settings) if name == "cargo" else args.launcher.resolve()
-            command = [exe, "test", "--release", "--frozen", "--test", "test"]
+            command = [exe, "test", "--release", "--frozen", *selection]
             if args.share and name == "skyforge":
                 command.insert(1, "share")
             if not args.run_tests:
                 command.append("--no-run")
-            caller, child = ctx.Pipe()
-            proc = ctx.Process(target=measure, args=(child, command, trees, settings))
-            proc.start()
-            child.close()
+            timeout = 360 if args.fixture else 60
+            if args.linux_cgroup:
+                from profile_scope import Observer
+                caller = Observer(scopes, name, settings, command, trees, timeout)
+                proc = None
+            else:
+                caller, child = ctx.Pipe()
+                proc = ctx.Process(target=measure, args=(child, command, trees, settings, timeout))
+                proc.start()
+                child.close()
             observers[name] = (caller, proc)
-        for n in range(5):
+        for n in range(args.rounds + 1):
             for i, edit in enumerate(edits):
                 edit(n + 100 * i)
-            for name in list(observers) if n % 2 else reversed(observers):
+            for name in list(observers) if n % 2 or (not n and args.fixture) else reversed(observers):
                 for kind in ("edit", "unchanged"):
                     caller, _ = observers[name]
                     if not n:
                         for index in range(len(trees)):
                             caller.send(index + 1)
-                            if not caller.poll(75):
+                            if not caller.poll(375 if args.fixture else 75):
                                 raise TimeoutError(f"{name} setup did not report")
                             row, procs, latencies = caller.recv()
                             if args.share and kind == "edit":
@@ -170,21 +249,31 @@ def profile(root, args):
                     if kind == "edit" and sum(v for k, v in procs.items() if k.startswith("rustc/")) < len(trees):
                         raise RuntimeError(f"no compiler observed in {procs}")
                     samples.setdefault((name, kind), []).append(row)
-                    print(json.dumps(dict(mode=name, kind=kind, round=n, processes=procs,
+                    print(json.dumps(dict(mode=name, project=project, kind=kind, round=n, processes=procs,
                                           copies=len(trees), run_tests=args.run_tests, calls_ms=latencies,
                                           share=args.share and name == "skyforge", objects=sharing,
+                                          workers=("1" if args.one else "0" if args.fresh else "auto") if name == "skyforge" else None,
                                           trim=args.trim and name == "skyforge",
                                           cpus=args.cpus, frontend=args.frontend and name == "skyforge",
+                                          gnu_tools=args.gnu_tools and name == "skyforge",
+                                          split_runtime=args.split_runtime and name == "skyforge",
+                                          green=args.green and name == "skyforge",
+                                          imports=args.imports and name == "skyforge",
                                           checkpoint=args.checkpoint and name == "skyforge",
+                                          development=args.development if name == "skyforge" else None,
                                           **{k: round(v, 3) for k, v in row.items()})), flush=True)
                 if not args.run_tests:
                     for tree in trees:
-                        verify_itoa(tree, env, name == "skyforge")
+                        verify_project(tree, env, project, name == "skyforge", name == "skyforge" and args.development,
+                                       name == "skyforge" and args.split_runtime)
         for (name, kind), rows in samples.items():
             result = {k: round(median(r[k] for r in rows), 3) for k in rows[0]}
             print(json.dumps(dict(mode=name, kind=kind, median=result)), flush=True)
     finally:
+        scopes.close()
         for caller, proc in observers.values():
+            if proc is None:
+                continue
             with caller:
                 if proc.is_alive():
                     caller.send(False)
@@ -193,10 +282,19 @@ def profile(root, args):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--worker"] and sys.platform == "linux":
+        from profile_scope import worker
+        worker(measure)
+        sys.exit(0)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--itoa", type=Path, required=True)
+    fixtures = parser.add_mutually_exclusive_group(required=True)
+    fixtures.add_argument("--itoa", type=Path)
+    fixtures.add_argument("--fixture", type=Path, help="a pinned regex or ripgrep scaling fixture")
+    parser.add_argument("--rounds", type=int, default=4, choices=range(1, 5))
     parser.add_argument("--proxy", action="store_true")
-    parser.add_argument("--one", action="store_true", help="retain just one rustc worker")
+    workers = parser.add_mutually_exclusive_group()
+    workers.add_argument("--one", action="store_true", help="retain one rustc worker per checkout")
+    workers.add_argument("--fresh", action="store_true", help="reuse Cargo with one-shot rustc processes")
     parser.add_argument("--trim", action="store_true", help="request allocator trimming between compilations")
     parser.add_argument("--copies", type=int, choices=[1, 2], default=1,
                         help="prime separately, then measure simultaneous divergent edits")
@@ -207,12 +305,29 @@ if __name__ == "__main__":
     parser.add_argument("--cpus", type=int, nargs="+", help="limit both arms to the same logical CPUs")
     parser.add_argument("--launcher", type=Path, default=FOLDER / ("skyforge" + SUFFIX))
     parser.add_argument("--checkpoint", action="store_true", help="use every third full save on the native driver")
+    parser.add_argument("--development", choices=("slots", "retained"), help="select an MSVC development link preset")
     parser.add_argument("--hash-driver", action="store_true", help="reread the driver for every command")
+    parser.add_argument("--linux-cgroup", action="store_true", help="measure separate systemd user scopes")
+    parser.add_argument("--gnu-tools", action="store_true", help="use host binutils for the Linux test link")
+    parser.add_argument("--split-runtime", action="store_true", help="enable the prepared Linux test runtime")
+    parser.add_argument("--green", action="store_true", help="recover checked trait predicates")
+    parser.add_argument("--imports", action="store_true", help="co-locate a generic definition with its sole importer")
     args = parser.parse_args()
-    if os.name != "nt":
-        parser.error("process-tree accounting uses Windows Jobs")
-    if args.checkpoint and not args.launcher.with_name("skyforge-native-session-v1").is_file():
-        parser.error("--checkpoint needs the experimental --bitcode build")
+    if args.linux_cgroup:
+        if sys.platform != "linux" or not shutil.which("systemd-run"):
+            parser.error("--linux-cgroup needs systemd-run on Linux")
+    elif os.name != "nt" or args.gnu_tools or args.split_runtime:
+        parser.error("use --linux-cgroup on Linux, or Windows Jobs on Windows")
+    if args.split_runtime and args.run_tests:
+        parser.error("use --no-run with a separate test runtime dependency check")
+    if args.fresh and args.trim:
+        parser.error("one-shot workers exit before trimming")
+    if args.fixture and args.run_tests:
+        parser.error("medium fixtures use --no-run and a separate runtime oracle")
+    if (args.checkpoint or args.development) and not args.launcher.with_name("skyforge-native-session-v1").is_file():
+        parser.error("checkpoint and development experiments need a --bitcode build")
+    if args.development and (args.checkpoint or args.run_tests):
+        parser.error("development link measurement needs the preset's checkpoint interval and --no-run oracle")
     limit_cpus(args.cpus)
     with tempfile.TemporaryDirectory() as tmp:
         profile(Path(tmp), args)

@@ -98,7 +98,7 @@ fn select<'tcx>(tcx: TyCtxt<'tcx>, units: &[CodegenUnit<'tcx>]) -> Option<Choice
 // Rustc can undo normal internalization when a new cross-unit caller
 // appears. It cannot do that for explicit linkage on *either* side of
 // the cut. Assembly can also have dependencies outside the usage map.
-fn ordinary<'tcx>(tcx: TyCtxt<'tcx>, unit: &CodegenUnit<'tcx>) -> bool {
+pub(super) fn ordinary<'tcx>(tcx: TyCtxt<'tcx>, unit: &CodegenUnit<'tcx>) -> bool {
     for item in unit.items().keys() {
         if item.explicit_linkage(tcx).is_some() {
             return false;

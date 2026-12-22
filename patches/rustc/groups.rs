@@ -536,6 +536,144 @@ fn focus(id: u16, units: &[CodegenUnit<'_>], groups: &mut [Vec<u16>]) -> bool {
     true
 }
 
+// A small generic-only upstream unit may export all its instances to one
+// caller unit. ThinLocal can otherwise reoptimize both whenever one of the
+// instances changes. Use rustc's own CGU merge before internalization. This
+// is a placement policy only. No LLVM import or object is assumed reusable.
+fn single_importer<'tcx>(
+    cx: &PartitioningCx<'_, 'tcx>,
+    units: &[CodegenUnit<'tcx>],
+    index: usize,
+) -> Option<(usize, usize, DefId)> {
+    let source = &units[index];
+    if source.items().len() > 128 {
+        return None;
+    }
+    let mut family = None;
+    let mut roots = 0;
+    let mut destination = None;
+    let mut edges = 0;
+    for (&item, data) in source.items() {
+        if data.inlined {
+            continue;
+        }
+        let MonoItem::Fn(instance) = item else {
+            return None;
+        };
+        let InstanceKind::Item(id) = instance.def else {
+            return None;
+        };
+        if id.is_local()
+            || instance.args.is_empty()
+            || data.linkage != Linkage::External
+            || family.replace(id).is_some_and(|old| old != id)
+            || !matches!(cx.tcx.def_kind(id), DefKind::Fn | DefKind::AssocFn)
+        {
+            return None;
+        }
+        roots += 1;
+        for user in cx.usage_map.get_user_items(item) {
+            edges += 1;
+            if edges > 128 {
+                return None;
+            }
+            let mut found = false;
+            for (i, unit) in units.iter().enumerate() {
+                if i == index || !unit.items().contains_key(user) {
+                    continue;
+                }
+                if destination.replace(i).is_some_and(|old| old != i) {
+                    return None;
+                }
+                found = true;
+            }
+            if !found {
+                return None;
+            }
+        }
+    }
+    let dst = destination?;
+    let family = family?;
+    if !(2..=16).contains(&roots)
+        || cx.tcx.codegen_fn_attrs(family).inline == InlineAttr::Never
+        || units[dst].items().len() > 256
+        || !isolation::ordinary(cx.tcx, source)
+        || !isolation::ordinary(cx.tcx, &units[dst])
+    {
+        return None;
+    }
+    Some((dst, roots, family))
+}
+
+// Mirror rustc's sorted two-unit name. A previous placement is a hint,
+// never a key for accepting a cached computation.
+fn prior_merge(tcx: TyCtxt<'_>, a: Symbol, b: Symbol) -> bool {
+    let mut names = [a.as_str(), b.as_str()];
+    names.sort_unstable();
+    let name = CodegenUnit::mangle_name(&names.join("--"));
+    let name: &str = &name;
+    tcx.dep_graph
+        .previous_work_products()
+        .get(&WorkProductId::from_cgu_name(name))
+        .is_some_and(|wp| wp.cgu_name == name)
+}
+
+fn merge_imports<'tcx>(
+    cx: &PartitioningCx<'_, 'tcx>,
+    units: &mut Vec<CodegenUnit<'tcx>>,
+    contents: &mut UnordMap<Symbol, Vec<Symbol>>,
+    eager: bool,
+) {
+    let tcx = cx.tcx;
+    if !(3..=32).contains(&units.len())
+        || !cx.tcx.sess.opts.test
+        || cx.tcx.sess.lto() != rustc_session::config::Lto::ThinLocal
+        || !isolation::supported(cx.tcx)
+    {
+        return;
+    }
+    if env::var_os("SKYFORGE_FUNCTIONS").as_deref() == Some("0".as_ref())
+        || env::var_os("SKYFORGE_CGU_ISOLATION").as_deref() == Some("one".as_ref())
+        || env::var_os("CARGO_PRIMARY_PACKAGE").as_deref() != Some("1".as_ref())
+        || env::var_os("SKYFORGE_SESSION_DRIVER").as_deref() != Some("1".as_ref())
+        || (!eager && tcx.dep_graph.previous_work_products().is_empty())
+    {
+        return;
+    }
+    // Prefer an established placement. New placements require the
+    // imported definition itself to change, even if the caller is red.
+    let mut candidate = None;
+    for i in 0..units.len() {
+        let Some((dst, roots, family)) = single_importer(cx, units, i) else {
+            continue;
+        };
+        let keep = !eager && prior_merge(tcx, units[i].name(), units[dst].name());
+        if eager || keep {
+            candidate = Some((i, dst, roots, keep));
+            break;
+        }
+        let node = DepNode::construct(
+            tcx,
+            tcx.query_system.query_vtables.optimized_mir.dep_kind,
+            &family,
+        );
+        if candidate.is_none() && tcx.dep_graph.is_red(&node) {
+            candidate = Some((i, dst, roots, false));
+        }
+    }
+    if let Some((i, dst, roots, keep)) = candidate {
+        let mut src = units.remove(i);
+        let dst = &mut units[dst - usize::from(i < dst)];
+        dst.items_mut().append(src.items_mut());
+        dst.compute_size_estimate();
+        let mut names = contents.remove(&src.name()).unwrap();
+        contents.get_mut(&dst.name()).unwrap().append(&mut names);
+        if env::var_os("SKYFORGE_TRACE").is_some() {
+            eprintln!("skyforge: measurements merged_instances={roots} kept_import={}", u8::from(keep));
+        }
+    }
+}
+
 pub(super) fn prepare<'tcx>(
     cx: &PartitioningCx<'_, 'tcx>,
     units: &mut Vec<CodegenUnit<'tcx>>,
@@ -545,15 +683,19 @@ pub(super) fn prepare<'tcx>(
     let tcx = cx.tcx;
     let mode = match env::var("SKYFORGE_CGU_GROUPS") {
         Ok(mode) => mode,
-        Err(env::VarError::NotPresent) if cfg!(skyforge_partition) => "caller".to_owned(),
+        Err(env::VarError::NotPresent) if cfg!(skyforge_partition) => "auto".to_owned(),
         _ => return None,
     };
     if !cfg!(windows) && matches!(mode.as_str(), "pool" | "feedback") {
         return None;
     }
+    if matches!(mode.as_str(), "imports" | "auto") && units.len() <= cap {
+        merge_imports(cx, units, contents, mode == "imports");
+        return None;
+    }
     let named = match mode.as_str() {
         "keep" | "record" => false,
-        "adapt" | "focus" | "caller" | "feedback" | "pool" => true,
+        "adapt" | "focus" | "caller" | "feedback" | "pool" | "imports" | "auto" => true,
         _ => return None,
     };
     if cap < 2
@@ -597,7 +739,8 @@ pub(super) fn prepare<'tcx>(
     } else {
         None
     };
-    let callers = matches!(mode.as_str(), "caller" | "feedback" | "pool").then_some(cx.usage_map);
+    let callers =
+        matches!(mode.as_str(), "caller" | "feedback" | "pool" | "imports" | "auto").then_some(cx.usage_map);
     let Some((mut layout, mut changes)) = read(tcx, units, cap, named, pool, callers) else {
         return Some(plan);
     };

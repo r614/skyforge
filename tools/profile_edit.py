@@ -4,11 +4,12 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 from statistics import median
 import tempfile
 import time
 
-from check_persistent import FOLDER, SUFFIX, environment, itoa, products, run, verify_itoa
+from check_persistent import FOLDER, SUFFIX, environment, itoa, latest_session, products, run, verify_itoa
 
 
 def limit_cpus(cpus):
@@ -32,6 +33,11 @@ def numbers(log, key):
 
 
 def metrics(log, wall, unchanged, previous, current):
+    providers = re.findall(r"skyforge: green query=(\w+) runs=(\d+) reused=(\d+) audited=(\d+)", log)
+    # The Cargo trace also uses the field 'reused' for worker processes.
+    if providers:
+        log = "\n".join(line for line in log.splitlines() if "skyforge: green query=" not in line)
+
     def one(key):
         value, = numbers(log, key)
         return value
@@ -62,18 +68,31 @@ def metrics(log, wall, unchanged, previous, current):
         names = [n for n in current if n.endswith(suffix)]
         result["files" + suffix] = len(names)
         result["retained" + suffix] = sum(current[n] == previous.get(n) for n in names)
+    if providers:
+        for i, label in enumerate(("runs", "reused", "audited"), start=1):
+            result["trait_" + label] = sum(int(row[i]) for row in providers if row[0] != "needs_drop_raw")
+            result["drop_" + label] = sum(int(row[i]) for row in providers if row[0] == "needs_drop_raw")
+    if numbers(log, "anon_swap_bytes"):
+        result["worker_anon_swap_mib"] = sum(numbers(log, "anon_swap_bytes")) / 2**20
     if numbers(log, "private_bytes"):
         result["worker_private_mib"] = sum(numbers(log, "private_bytes")) / 2**20
     return {k: round(v, 3) for k, v in result.items()}
 
 
 def profile(root, args):
+    import compare
+    # Use the prepared/offline index (including optional dependencies).
+    # Never rely on a prior global Cargo invocation populating CARGO_HOME.
+    home = root / "home"
+    shutil.copytree(args.itoa / "home/registry/index", home / "registry/index")
+    port = str(compare.port())
     cases = {}
     for mode in args.modes:
         tree = root / mode
         tree.mkdir()
         update = itoa(tree, args.itoa.resolve())
-        env = dict(environment(), SKYFORGE_SESSION_TRACE="1", CARGO_INCREMENTAL="1")
+        env = dict(environment(), SKYFORGE_SESSION_TRACE="1", CARGO_INCREMENTAL="1",
+                   CARGO_HOME=str(home), SKYFORGE_PORT=port)
         if args.proxy:
             env["PATH"] = os.environ["PATH"]
         exe = args.launcher.resolve()
@@ -82,6 +101,18 @@ def profile(root, args):
             env["SKYFORGE_PERSIST"] = "1"
         elif mode != "one":
             env.pop("SKYFORGE_RUSTC_WORKERS")
+        if mode in ("green", "audit"):
+            env["SKYFORGE_GREEN"] = "1" if mode == "green" else "audit"
+        if mode in ("observe", "isolate", "caller"):
+            env["SKYFORGE_CGU_GROUPS"] = "caller"
+        elif mode == "imports":
+            env["SKYFORGE_CGU_GROUPS"] = "imports"
+        trace_objects = mode in ("observe", "isolate") or (
+            mode in ("imports", "adaptive") and exe.with_name("skyforge-native-session-v1").is_file())
+        if trace_objects:
+            env["SKYFORGE_OBSERVE_CGUS"] = "1"
+            if mode == "isolate":
+                env["SKYFORGE_FUNCTIONS"] = "1"
         if mode == "lld":
             env.update(SKYFORGE_RUST_LLD="1", SKYFORGE_LLD_JOBS="1")
         if mode == "lto-off":
@@ -92,12 +123,12 @@ def profile(root, args):
             env["SKYFORGE_PIN_DRIVER"] = "0"
         flags = ["--offline"] if mode == "resolve" else ["--frozen"]
         cmd = [exe, "test", "--release", *flags, "--test", "test", "--no-run"]
-        cases[mode] = (tree, update, env, cmd)
+        cases[mode] = (tree, update, env, cmd, trace_objects)
     history = {}
     samples = {mode: [] for mode in cases}
     for n in range(5):
         for mode in (list(cases) if n % 2 else reversed(cases)):
-            tree, update, env, cmd = cases[mode]
+            tree, update, env, cmd, trace_objects = cases[mode]
             update(n)
             ms, log = run(cmd, tree, env)
             unchanged, clean = run(cmd, tree, env)
@@ -112,6 +143,18 @@ def profile(root, args):
                     row[key] = sum(numbers(log, key))
                 if mode == "checkpoint":
                     assert row["borrowed_objects"] > 0, log
+                row["merged_instances"] = sum(numbers(log, "merged_instances"))
+                row["kept_import"] = sum(numbers(log, "kept_import"))
+                if trace_objects:
+                    row["instantiations"] = sum(numbers(log, "instances"))
+                    row["dedicated"] = sum(numbers(log, "split"))
+                    session = latest_session(unit)
+                    row["dirty_bytes"] = sum((session / name).stat().st_size
+                                             for name in current if name.endswith(".o")
+                                             and current[name] != history[mode].get(name))
+                    for field in ("thin_generated", "thin_reoptimized", "thin_restored", "thin_equal",
+                                  "thin_same_key", "thin_checked", "thin_identical", "unknown_units", "assembly_units"):
+                        row[field], = numbers(log, field)
                 observed = sorted(set(map(int, re.findall(r"\blogical_\w+=(\d+)", log))))
                 if args.cpus and os.name == "nt":
                     assert observed and set(observed) <= set(args.cpus), observed
@@ -129,7 +172,7 @@ if __name__ == "__main__":
     parser.add_argument("--itoa", required=True, type=Path)
     parser.add_argument("--modes", nargs="+", default=["one", "auto"],
                         choices=["previous", "one", "auto", "lld", "resolve", "lto-off",
-                                 "hash", "checkpoint"])
+                                 "hash", "checkpoint", "green", "audit", "observe", "isolate", "imports", "adaptive", "caller"])
     parser.add_argument("--launcher", type=Path, default=FOLDER / ("skyforge" + SUFFIX))
     parser.add_argument("--proxy", action="store_true", help="keep the normal PATH for rustup")
     parser.add_argument("--cpus", type=int, nargs="+", help="limit only this probe (requires psutil)")

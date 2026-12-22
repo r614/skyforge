@@ -190,7 +190,7 @@ pub fn persistent_session(args: &[OsString], detached: bool) -> io::Result<Comma
     {
         for (key, value) in [
             ("SKYFORGE_BATCH_CGU", "borrow"),
-            ("SKYFORGE_CGU_GROUPS", "caller"),
+            ("SKYFORGE_CGU_GROUPS", "auto"),
             ("SKYFORGE_FUNCTIONS", "auto"),
         ] {
             if variable(key).is_none() {

@@ -57,7 +57,7 @@ fn development(persistent: bool) -> Result<(), &'static str> {
     } else if persistent {
         // Keep the same placement policy as the compact persistent path.
         for (key, value) in [
-            ("SKYFORGE_CGU_GROUPS", "caller"),
+            ("SKYFORGE_CGU_GROUPS", "auto"),
             ("SKYFORGE_FUNCTIONS", "auto"),
         ] {
             if env::var_os(key).is_none() {
