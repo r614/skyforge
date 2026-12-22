@@ -1,6 +1,7 @@
 //! Prepared test sessions. Only the original process creates the
 //! Cargo command. Later requests can ask for another cycle, never supply
 //! arguments, environment, source data or executable paths to that command.
+mod budget;
 mod heartbeat;
 mod terminal;
 mod watch;
@@ -162,18 +163,18 @@ fn run<T>(
     // An atomic rename claims exactly one idle process. Concurrent callers
     // use a fresh foreground invocation instead of racing the same pipe.
     let mut busy = false;
-    let mut live = 0;
     'hosts: for entry in fs::read_dir(&root)?.flatten() {
-        if !entry.file_type()?.is_dir() {
+        if !entry
+            .file_name()
+            .as_encoded_bytes()
+            .starts_with(prefix.as_bytes())
+            || !entry.file_type().is_ok_and(|kind| kind.is_dir())
+        {
             continue;
         }
         let dir = entry.path();
         let alive = dir.join("alive");
         if !heartbeat::recent(&alive) {
-            continue;
-        }
-        live += 1;
-        if !entry.file_name().to_string_lossy().starts_with(&prefix) {
             continue;
         }
         // The last client can start a new process before the host has
@@ -197,23 +198,22 @@ fn run<T>(
             // Only the process that removes this ticket may dispatch. A
             // missing ticket means Cargo may already have run the command.
             if answer.is_err() && fs::remove_file(&request).is_ok() {
-                live -= 1;
                 continue 'hosts;
             }
             return answer;
         }
         if heartbeat::recent(&alive) {
             busy = true;
-        } else {
-            live -= 1;
         }
     }
-    // Soft ceiling across unrelated projects. A racing launch may briefly
-    // exceed it. An occupied process never blocks another client's ticket.
-    if busy || live >= 2 {
+    // Only a new session needs to observe unrelated hosts.
+    let (live, limit) = budget::admission(&root)?;
+    if busy || live >= limit {
         // This command owns the caller's console and can run tests directly.
         if variable("SKYFORGE_TRACE").is_some() {
-            eprintln!("skyforge: prepared session running once busy={busy} live={live}");
+            eprintln!(
+                "skyforge: prepared session running once busy={busy} live={live} limit={limit}"
+            );
         }
         let mut cmd = runtime::persistent_session(args, false)?;
         cmd.env("SKYFORGE_INTERNAL_ONCE", "1");
@@ -356,6 +356,7 @@ fn serve<T>(dir: &Path, cmd: &mut Command, owner: T) -> io::Result<()> {
         .stderr(err.try_clone()?)
         .spawn()?;
     const CYCLES: usize = 32;
+    let mut budget = budget::Idle::default();
     for cycle in 1..=CYCLES {
         let status = loop {
             if complete.is_file() {
@@ -369,7 +370,7 @@ fn serve<T>(dir: &Path, cmd: &mut Command, owner: T) -> io::Result<()> {
             }
             pause(Duration::from_millis(64))?;
         };
-        let retiring = status != 0 || cycle == CYCLES;
+        let retiring = status != 0 || cycle == CYCLES || !budget.keep(dir);
         if retiring {
             // Release worker seals and the private object directory before
             // the terminal reply. An immediate successor can then acquire
@@ -399,7 +400,7 @@ fn serve<T>(dir: &Path, cmd: &mut Command, owner: T) -> io::Result<()> {
         }
         File::create_new(&idle)?;
         while !request.exists() {
-            if start.elapsed() >= Duration::from_secs(10) {
+            if start.elapsed() >= Duration::from_secs(10) || !budget.keep(dir) {
                 if let Err(error) = fs::remove_file(&idle) {
                     if request.exists() {
                         break;

@@ -63,31 +63,43 @@ struct MemoryStatus {
     load: u32,
     total: u64,
     available: u64,
-    remaining: [u64; 5],
+    commit_limit: u64,
+    commit_available: u64,
+    remaining: [u64; 3],
+}
+
+// MEMORYSTATUSEX reports available physical pages and the commit
+// headroom of this process. A Job limit can make the latter smaller.
+pub fn memory() -> Option<[(u64, u64); 2]> {
+    let mut memory = MemoryStatus {
+        length: size_of::<MemoryStatus>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: memory is a writable MEMORYSTATUSEX with initialized length.
+    if unsafe { GlobalMemoryStatusEx(&mut memory) } == 0 {
+        return None;
+    }
+    Some([
+        (memory.total, memory.available),
+        (memory.commit_limit, memory.commit_available),
+    ])
 }
 
 pub fn system() -> Option<(u64, u64, u64, u64)> {
     let mut idle = FileTime::default();
     let mut kernel = FileTime::default();
     let mut user = FileTime::default();
-    let mut memory = MemoryStatus {
-        length: size_of::<MemoryStatus>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: Both APIs write only to these live, correctly sized C records.
-    unsafe {
-        if GetSystemTimes(&mut idle, &mut kernel, &mut user) == 0
-            || GlobalMemoryStatusEx(&mut memory) == 0
-        {
-            return None;
-        }
+    let [(ram, free), _] = memory()?;
+    // SAFETY: Each argument points to a distinct writable FILETIME.
+    if unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) } == 0 {
+        return None;
     }
     // Kernel time includes idle time.
     Some((
         kernel.ticks().checked_add(user.ticks())?,
         idle.ticks(),
-        memory.total,
-        memory.available,
+        ram,
+        free,
     ))
 }
 

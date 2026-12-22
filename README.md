@@ -51,7 +51,7 @@ With the [prepared 0.0.2 component](docs/usage.md#repeat-tests-in-a-session)
 on x86-64 GNU/Linux and Windows MSVC, run `skyforge test` again
 after an edit. Compatible Rust 1.100.1 builds can [reuse Cargo and rustc
 processes](docs/usage.md#reuse-a-prepared-session-across-commands) for
-ten idle seconds and [isolate edited functions](docs/driver.md#isolating-an-edited-function)
+up to ten idle seconds and [isolate edited functions](docs/driver.md#isolating-an-edited-function)
 in large codegen units. Tests run in fresh foreground processes. Add
 `--no-run` to measure compilation alone.
 Cargo and rustup still select the project's toolchain. Other Rust versions

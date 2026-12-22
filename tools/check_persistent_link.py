@@ -371,7 +371,8 @@ def probe(root, args):
             # identity through the one-shot path, then resume the original
             # one against the same target. Each must own its link receipt.
             original = arms[args.preset][0]
-            fallback = dict(original, SKYFORGE_LINK_RECEIPT="invalid", SKYFORGE_LINK_SLOTS="invalid")
+            fallback = dict(original, SKYFORGE_LINK_RECEIPT="invalid", SKYFORGE_LINK_SLOTS="invalid",
+                            SKYFORGE_SESSION_LIMIT="2")
             scratch.mkdir()
             sentinel = scratch / "previous"
             sentinel.write_bytes(b"abandoned")

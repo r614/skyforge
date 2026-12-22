@@ -9,7 +9,9 @@ improved arithmetic edit time but made the formatting loop slower.
 reduced frontend time and peak memory with mixed wall-time results.
 The [Linux memory report](linux-memory.md) separates page cache, live
 compilers and idle retention. The [restart check](restart.md) covers
-preserving and resetting incremental links on Windows.
+preserving and resetting incremental links on Windows. The
+[session checks](sessions.md) measure the cost of restarting Cargo
+in a third checkout and of retaining additional processes.
 
 ## Combining shared history with persistent tests on Windows
 

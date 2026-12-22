@@ -1,0 +1,3 @@
+{"case": "idle", "client_ms": 403, "exit_code": 0, "script_executions": 1, "next_command_checked": true}
+{"case": "unclaimed", "client_ms": 649, "exit_code": 0, "script_executions": 1, "next_command_checked": true}
+{"case": "accepted", "client_ms": 254, "exit_code": 1, "script_executions": 1, "next_command_checked": true}

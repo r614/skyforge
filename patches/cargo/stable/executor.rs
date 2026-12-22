@@ -377,6 +377,19 @@ impl Pool {
         Some(key)
     }
 
+    pub(super) fn has_workers(&self) -> bool {
+        !self.slots.is_empty()
+    }
+
+    pub(super) fn release_workers(&self) {
+        for slot in &self.slots {
+            // A running worker is always taken out of its slot. Drop the
+            // mutex before closing the idle process and waiting for exit.
+            let idle = slot.idle.lock().ok().and_then(|mut slot| slot.take());
+            drop(idle);
+        }
+    }
+
     pub(super) fn counts(&self) -> (usize, usize, usize) {
         (
             self.spawned.swap(0, Relaxed),

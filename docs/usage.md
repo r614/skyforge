@@ -85,9 +85,13 @@ invocations keep their existing behavior.
   compiler workers. Skyforge never adds lock or offline flags.
 * Arguments, environment, directory and toolchain must match. Diagnostics
   and status are returned after compilation, using a per-user directory
-  for buffered output. The host expires after ten idle seconds, a failed
-  build or 32 cycles. A busy session or two existing live hosts trigger a
-  one-shot build. The host cap is best effort during concurrent starts.
+  for buffered output. A host exits after ten idle seconds, a failed
+  build or 32 cycles. The [session budget](driver.md#worker-memory)
+  adapts to available memory on Windows and Linux. With three or more
+  active sessions, idle compilers can exit after two seconds while Cargo
+  stays warm. A busy session or a full budget triggers a one-shot build.
+  Set `SKYFORGE_SESSION_LIMIT=2` to cap retention at the old limit.
+  Simultaneous starts can briefly exceed the budget.
   A dead host's idle ticket is ignored. If a host dies during handoff,
   Skyforge retries only when it can withdraw the unaccepted ticket.
   Once the host has claimed it, a lost response is reported as an error

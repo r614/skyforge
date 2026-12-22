@@ -144,7 +144,29 @@ pub(crate) fn defer_sccache(
     Ok(true)
 }
 
-fn next(timeout: Duration) -> Result<bool> {
+// The launcher owns the authoritative liveness check and idle deadline.
+// A recent sibling marker is only a hint to give up idle workers. A stale
+// hint can cost a compiler startup but cannot dispatch or cancel a build.
+fn crowded(dir: &std::path::Path) -> bool {
+    let Some(entries) = dir.parent().and_then(|root| root.read_dir().ok()) else {
+        return false;
+    };
+    entries
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter(|entry| {
+            std::fs::symlink_metadata(entry.path().join("alive"))
+                .ok()
+                .filter(|m| m.is_file())
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age < Duration::from_secs(5))
+        })
+        .nth(2)
+        .is_some()
+}
+
+fn next(timeout: Duration, pool: &executor::Pool) -> Result<bool> {
     use mpsc::RecvTimeoutError;
     // Read only between invocations, while Cargo holds no target/cache lock.
     // A blocked read on timeout dies with this foreground process.
@@ -162,7 +184,31 @@ fn next(timeout: Duration) -> Result<bool> {
             let read = io::stdin().lock().read_line(&mut line).map(|n| (n, line));
             let _ = tx.send(read);
         })?;
-    match rx.recv_timeout(timeout) {
+    // Keep the Cargo graph for ten seconds. With several active projects
+    // release idle compilers earlier, while this thread is outside Cargo's
+    // target and cache locks. The input thread can still accept a request.
+    let mut watch = std::env::var_os("SKYFORGE_INTERNAL_READY").filter(|_| pool.has_workers());
+    let started = Instant::now();
+    let input = loop {
+        let remaining = timeout.saturating_sub(started.elapsed());
+        let interval = Duration::from_secs(2);
+        if watch.is_none() || remaining <= interval {
+            break rx.recv_timeout(remaining);
+        }
+        match rx.recv_timeout(interval) {
+            Err(RecvTimeoutError::Timeout) => {
+                if watch
+                    .as_deref()
+                    .is_some_and(|p| crowded(std::path::Path::new(p)))
+                {
+                    pool.release_workers();
+                    watch = None;
+                }
+            }
+            result => break result,
+        }
+    };
+    match input {
         Ok(Ok((0, _))) | Err(RecvTimeoutError::Timeout) => Ok(false),
         Ok(Ok((_, line))) => match line.trim() {
             "" => Ok(true),
@@ -348,7 +394,7 @@ pub(crate) fn run<'gctx>(
             eprintln!("skyforge: ready cycle={cycle}");
         }
         if std::env::var_os("SKYFORGE_INTERNAL_ONCE").is_some()
-            || !next(Duration::from_secs(timeout))?
+            || !next(Duration::from_secs(timeout), &pool)?
         {
             return Ok(());
         }

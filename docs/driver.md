@@ -246,6 +246,35 @@ Eligible commands get stable slots for the lifetime of a validated graph. The po
 
 ### Worker memory
 
+There are two independent limits. The coordinator schedules active jobs.
+The [session budget](../src/persistent/budget.rs) sizes the pool of
+prepared Cargo hosts across projects for the current user.
+
+The launcher bases the estimate on one eighth of available memory.
+It counts 64 MiB for a Cargo graph and 64 MiB per compiler worker,
+with at least two workers in the estimate for each host. Explicit counts
+above two raise the estimate up to a maximum of eight workers. With
+the ordinary settings, about 1.5 GiB of headroom permits one host.
+Linux considers available physical memory and each visible cgroup v2
+limit. Windows uses the tighter of available physical memory and
+[commit headroom](https://learn.microsoft.com/en-us/windows/win32/api/sysinfoapi/ns-sysinfoapi-memorystatusex).
+Below 10% headroom the budget falls to zero. At most 12 hosts can stay
+warm. If memory information is unavailable the fallback is two.
+`SKYFORGE_SESSION_LIMIT` sets a lower ceiling. This estimate is a
+retention policy. It places no hard byte limit on an active build.
+
+A matching client skips heartbeat probes for other sessions. New hosts
+use the existing per-user markers to break ties after simultaneous
+starts. The host checks for pressure between builds and during idle
+periods at most once every two seconds. It can retire a process after
+a completed build. An already claimed request must finish first.
+
+With three or more recent hosts, the prepared Cargo component can close
+idle compiler pipes after two seconds. It waits for the workers to exit
+and keeps its own graph until the usual ten-second deadline. Cargo still
+checks freshness and starts a new worker if the next edit requires one.
+See [third-checkout and shutdown checks](results/rc2/sessions.md).
+
 The prepared launcher normally retains up to two compiler workers per
 session. On glibc Linux it keeps at most one test worker when Cargo
 resolves one job, or when Cargo resolves two jobs and the process has

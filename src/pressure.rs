@@ -95,13 +95,25 @@ fn visit_limits(
 // Leave space for active compiles and the other seven possible slots.
 // Do not retain workers while a group risks throttling or the scheduler
 // would halve concurrency due to low available memory.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", windows, test))]
 fn idle_limit(total: u64, free: u64) -> u64 {
     if free < total.div_ceil(10) {
         0
     } else {
         free / 8
     }
+}
+
+pub(crate) fn session_allowance() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    return worker_retention_limit();
+    #[cfg(windows)]
+    return crate::resources::memory()?
+        .into_iter()
+        .map(|(total, free)| idle_limit(total, free))
+        .min();
+    #[cfg(not(any(target_os = "linux", windows)))]
+    None
 }
 
 #[cfg(target_os = "linux")]
