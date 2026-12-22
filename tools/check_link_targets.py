@@ -37,6 +37,34 @@ def edit(tree, name, value):
     (tree / f"expected-{name}").write_text(str(sum(range(count)) + changed * value), encoding="ascii")
 
 
+def retire_workers(root, launcher, env):
+    """Crowd the host pool so rustc exits while the original Cargo stays up."""
+    settings = dict(env, SKYFORGE_RUSTC_WORKERS="0")
+    for name in ("SKYFORGE_DEVELOPMENT", "SKYFORGE_RESUME_LINK", "SKYFORGE_COPIES"):
+        settings.pop(name, None)
+    for i in range(2):
+        project = root / f"neighbour-{i}"
+        project.mkdir()
+        (project / "Cargo.toml").write_text(
+            '[package]\nname="neighbour"\nversion="0.1.0"\nedition="2021"\n'
+            '[workspace]\n[lib]\npath="lib.rs"\n')
+        (project / "lib.rs").write_text("#[test] fn local() {}\n")
+        run(["cargo", "generate-lockfile", "--offline"], project, settings)
+        run([launcher, "test", "--release", "--lib", "--frozen", "--no-run"], project, settings)
+
+    state = root / "local/.skyforge/sessions-v2"
+    if len(list(state.glob("*/alive"))) != 3:
+        raise RuntimeError("expected three live Cargo sessions, check available headroom")
+    # Wait for both worker-only handoffs. A later request proves the same
+    # Cargo graph survived and the two fresh workers consumed the seals.
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        if sum(p.stat().st_size > 8 for p in state.glob("links-*.sfl")) == len(NAMES):
+            return
+        time.sleep(.05)
+    raise RuntimeError("failed to seal both links before Cargo shutdown")
+
+
 def probe(root, args):
     tree = root / "project"
     spool = root / "spool"
@@ -62,9 +90,13 @@ def probe(root, args):
                "test", "--release", "--frozen", "--test", "east", "--test", "west", "--no-run"]
     baseline = None
     cases = [("prime", (90, 140)), ("edit", (91, 141)), ("revert", (90, 140))]
+    if args.retire:
+        cases.extend([("retire", (95, 145)), ("after_retire", (96, 146))])
     if args.resume:
         cases.extend([("restart", (92, 142)), ("reset", (93, 143)), ("after_reset", (94, 144))])
     for kind, values in cases:
+        if kind == "retire":
+            retire_workers(root, args.launcher.resolve(), env)
         new_host = kind in ("restart", "reset")
         if new_host:
             time.sleep(11)
@@ -92,6 +124,11 @@ def probe(root, args):
                 or log.count("stage_reserved=1") != 2):
             raise RuntimeError(f"missing distinct journals on {kind}: {rows}\n{log[-1800:]}")
         if not warm:
+            baseline = slots
+        elif kind == "retire":
+            if not all(s in log for s in (
+                    "resumed prepared session", "graph_hit=1", "spawned=2 reused=0 fallback=0")):
+                raise RuntimeError(f"expected two replacement workers on a live graph: {log[-1400:]}")
             baseline = slots
         elif new_host:
             # The order of the two target invocations can change when
@@ -126,7 +163,10 @@ if __name__ == "__main__":
     parser.add_argument("--share", action="store_true")
     parser.add_argument("--resume", action="store_true", help="also check idle expiry and a receipt reset")
     parser.add_argument("--cpus", type=int, nargs="+")
+    parser.add_argument("--retire", action="store_true", help="also check early compiler retirement")
     args = parser.parse_args()
+    if args.retire and not args.resume:
+        parser.error("--retire requires --resume")
     if os.name != "nt" or not args.launcher.with_name("skyforge-native-session-v1").is_file():
         parser.error("requires a prepared x64 MSVC --bitcode launcher")
     limit_cpus(args.cpus)

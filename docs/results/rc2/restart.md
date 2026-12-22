@@ -57,7 +57,7 @@ if necessary.
 ```sh
 python tools/check_persistent_link.py --cpus 6 12 --preset slots --share --resume --assert-switch --recover --restart --foreground --rounds 2
 python tools/check_persistent_link.py --cpus 6 12 --preset slots --share --recover --assert-switch --rounds 2
-python tools/check_link_targets.py --cpus 6 12 --share --resume
+python tools/check_link_targets.py --cpus 6 12 --share --resume --retire
 python tools/check_link_shutdown.py --cpus 6 12
 python tools/check_persistent_link.py --cpus 6 12 --preset slots --share --resume --stamps --rounds 4
 python tools/check_persistent_link.py --cpus 6 12 --preset slots --share --resume --timing --restart --reverse --rounds 4
@@ -122,6 +122,16 @@ and LINK updated both images incrementally. Removing just the records
 after the next shutdown forced fresh links. The following edit again
 produced two incremental links. The tests exercise correctness through
 runtime oracles independent of the compiled source.
+
+The [worker retirement check](retire-pair-win.jsonl) also starts two
+other small projects, one at a time. This exercises the
+[shorter compiler deadline](sessions.md) while Cargo is still alive.
+The probe waited for both output records to appear. The next command
+reused Cargo's graph and started two new compilers. LINK reported two
+incremental updates, both tests passed, and the following edit reused
+both workers. The same run repeated the full host restart and reset.
+All 16 executions passed. The `--retire` check needs enough free memory
+for three prepared sessions.
 
 ### Opening only the attributes during a warm build
 
