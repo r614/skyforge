@@ -1,0 +1,113 @@
+"""Prove that two MSVC test executables keep independent journals in one host."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import tempfile
+import time
+
+from check_persistent import ROOT, environment, run
+from check_persistent_link import decision
+from compare import port
+from profile_edit import limit_cpus
+
+
+NAMES = ("east", "west")
+
+
+def edit(tree, name, value):
+    # Keep the same module names in both crates. A stale binary cannot
+    # satisfy the external oracle after an edit or source reversion.
+    # Cargo deduplicates identical LINK warnings. Change four modules
+    # in east to get a distinct changed-module count in the two links.
+    count = 32
+    changed = 4 if name == "east" else 1
+    code = "".join(f"mod m{i} {{ #[inline(never)] pub fn f()->u32 {{ "
+                   f"std::hint::black_box({i + (value if i < changed else 0)}) }} }}\n"
+                   for i in range(count))
+    terms = "+".join(f"m{i}::f()" for i in range(count))
+    code += f"""#[test] fn current() {{
+        assert_eq!(env!("CARGO_CRATE_NAME"), "{name}");
+        let expected = std::fs::read_to_string("expected-{name}").unwrap();
+        assert_eq!(({terms}).to_string(), expected);
+    }}
+    """
+    (tree / f"{name}.rs").write_text(code, encoding="ascii")
+    (tree / f"expected-{name}").write_text(str(sum(range(count)) + changed * value), encoding="ascii")
+
+
+def probe(root, args):
+    tree = root / "project"
+    spool = root / "spool"
+    tree.mkdir()
+    spool.mkdir()
+    env = dict(environment(), CARGO_HOME=str(root / "home"), CARGO_INCREMENTAL="1",
+               TEMP=str(spool), TMP=str(spool), LOCALAPPDATA=str(root / "local"),
+               SKYFORGE_PORT=str(port()), SKYFORGE_DEVELOPMENT="slots", VSLANG="1033",
+               SKYFORGE_SESSION_TRACE="1", SKYFORGE_TIME_PASSES="1", RUST_TEST_THREADS="1",
+               SKYFORGE_RUSTC_WORKERS="2", SKYFORGE_BACKEND_JOBS="1", CARGO_BUILD_JOBS="1")
+    if args.share:
+        env["SKYFORGE_COPIES"] = str(tree)
+    manifest = ('[package]\nname="sf_pair"\nversion="0.1.0"\nedition="2021"\n[workspace]\n'
+                '[profile.release]\ncodegen-units=16\n')
+    for name in NAMES:
+        manifest += f'[[test]]\nname="{name}"\npath="{name}.rs"\n'
+    (tree / "Cargo.toml").write_text(manifest, encoding="ascii")
+    # A constant Cargo command is essential. Selecting a different --test
+    # per invocation would create two hosts and never exercise alternation.
+    command = [args.launcher.resolve(), *(["share"] if args.share else []),
+               "test", "--release", "--frozen", "--test", "east", "--test", "west", "--no-run"]
+    baseline = None
+    for kind, values in (("prime", (90, 140)), ("edit", (91, 141)), ("revert", (90, 140))):
+        for name, value in zip(NAMES, values):
+            edit(tree, name, value)
+        if kind == "prime":
+            run(["cargo", "generate-lockfile", "--offline"], tree, env)
+        elapsed, log = run(command, tree, env)
+        warm = kind != "prime"
+        rows = re.findall(r"journal_slot=(\d+) journal_warm=([01])(?: journal_crate=(\w+))?", log)
+        slots = {int(slot): name for slot, _, name in rows}
+        if (len(rows) != 2 or len(slots) != 2 or any(int(hit) != warm for _, hit, _ in rows)
+                or (any(slots.values()) and set(slots.values()) != set(NAMES))
+                or log.count("stage_reserved=1") != 2):
+            raise RuntimeError(f"missing distinct journals on {kind}: {rows}\n{log[-1800:]}")
+        if not warm:
+            baseline = slots
+        elif slots != baseline or not all(s in log for s in (
+                "resumed prepared session", "graph_hit=1", "reused=2")):
+            raise RuntimeError(f"lost host or target identity on {kind}: {slots}\n{log[-1800:]}")
+        # Only real LINK decisions count. An ILK or a matched receipt
+        # alone doesn't establish that either link ran incrementally.
+        verdict = decision(log)
+        updates = log.lower().count("modules have changed since prior linking")
+        if warm and (verdict != "incremental" or updates != 2):
+            facts = [line[:300] for line in log.splitlines()
+                     if re.search(r"(?i)lnk\d+|performing full|modules have|linker|journal_", line)]
+            raise RuntimeError(f"expected two incremental links on {kind}: {facts}")
+        for name in NAMES:
+            exe, = (tree / "target").glob(f"**/skyforge-dev/**/{name}-*.exe")
+            if not exe.with_suffix(".ilk").is_file():
+                raise RuntimeError(f"missing LINK database for {exe}")
+            run([exe], tree, env, required_stdout="test result: ok. 1 passed")
+        print(json.dumps(dict(kind=kind, slots=slots, share=args.share, diagnostic_ms=elapsed,
+                              decision=verdict, verified_images=2)), flush=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--launcher", type=Path, default=ROOT / "target/experiment/release/skyforge.exe")
+    parser.add_argument("--share", action="store_true")
+    parser.add_argument("--cpus", type=int, nargs="+")
+    args = parser.parse_args()
+    if os.name != "nt" or not args.launcher.with_name("skyforge-native-session-v1").is_file():
+        parser.error("requires a prepared x64 MSVC --bitcode launcher")
+    limit_cpus(args.cpus)
+    with tempfile.TemporaryDirectory() as tmp:
+        try:
+            probe(Path(tmp), args)
+        finally:
+            time.sleep(11)  # wait for the detached host outside diagnostics
+        if list((Path(tmp) / "spool").glob("skyforge-objects-*")) or list(
+                (Path(tmp) / "spool").glob("skyforge-link-*.tmp")):
+            raise RuntimeError("host left private link inputs behind")

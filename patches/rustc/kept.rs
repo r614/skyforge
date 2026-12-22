@@ -15,7 +15,7 @@ use std::{
         ffi::OsStrExt,
         fs::{MetadataExt, OpenOptionsExt},
     },
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf, Prefix},
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -27,6 +27,66 @@ const BACKUP_SEMANTICS: u32 = 0x0200_0000;
 const REPARSE_POINT: u32 = 0x400;
 const MAX_LINKS: u32 = 512;
 const MAX_BYTES: u64 = 64 << 20;
+
+/// share test deliberately uses a relative --out-dir for rustc's hashes.
+/// Resolve just that directory once for LINK. Do not canonicalize through
+/// junctions or accept drive-relative, rooted or arbitrary parent paths.
+struct RelativeOutput {
+    original: PathBuf,
+    absolute: PathBuf,
+}
+
+impl RelativeOutput {
+    fn resolve(out: &Path) -> Option<Self> {
+        if out.as_os_str().is_empty() {
+            return None;
+        }
+        if out.starts_with("..") {
+            let absolute = if let Some(original) = super::original_output() {
+                // The compiler chose this scratch directory under the
+                // guarded target itself. It is not Cargo's deps directory.
+                if super::current().as_deref()? != out {
+                    return None;
+                }
+                super::nested_output(&original)?;
+                std::path::absolute(out).ok()?
+            } else {
+                super::nested_output(out)?
+            };
+            let Component::Prefix(prefix) = absolute.components().next()? else {
+                return None;
+            };
+            if !matches!(prefix.kind(), Prefix::Disk(_)) || absolute.to_str().is_none() {
+                return None;
+            }
+            return Some(Self { original: out.to_owned(), absolute });
+        }
+        for part in out.components() {
+            let Component::Normal(s) = part else {
+                return None;
+            };
+            let name = s.to_str()?;
+            if name.contains(':') || name.ends_with(['.', ' ']) {
+                return None;
+            }
+        }
+        let absolute = std::path::absolute(out).ok()?;
+        let Component::Prefix(prefix) = absolute.components().next()? else {
+            return None;
+        };
+        if !matches!(prefix.kind(), Prefix::Disk(_))
+            || !absolute.is_absolute()
+            || !absolute.ends_with(out)
+            || absolute.to_str().is_none()
+        {
+            return None;
+        }
+        Some(Self {
+            original: out.to_owned(),
+            absolute,
+        })
+    }
+}
 
 /// Reference a compiler-selected object while waiting for the final
 /// partition. Its actual LINK name can depend on all the work products.
@@ -60,6 +120,7 @@ impl Source {
 /// journal slots never occupy the same directory.
 pub struct Pool {
     dir: PathBuf,
+    relative: Option<RelativeOutput>,
     _guard: File,
     session: Option<rustc_data_structures::flock::Lock>,
     existing: BTreeSet<String>,
@@ -72,10 +133,25 @@ impl Pool {
     /// Borrow directly from rustc's chosen session. The existing compiler
     /// reader lock protects the handoff to this second shared lock. It
     /// remains held until the backend (including LINK) has finished.
-    pub fn borrow(old: &Path, local_ntfs: fn(&File) -> bool) -> Option<Self> {
+    pub fn borrow(old: &Path, probe: &Path, local_ntfs: fn(&File) -> bool) -> Option<Self> {
         if !old.is_absolute() || old.to_str().is_none() || super::current().is_some() {
             return None;
         }
+        let relative = if probe.is_absolute() {
+            None
+        } else {
+            let out = RelativeOutput::resolve(probe.parent()?)?;
+            // No digest reservation in compact mode. Bound all ordinary
+            // CGUs, global asm and allocator names before eliding a copy.
+            if out.absolute.as_os_str().encode_wide().count()
+                + 1
+                + rustc_session::config::MAX_FILENAME_LENGTH
+                >= 260
+            {
+                return None;
+            }
+            Some(out)
+        };
         let guard = File::options()
             .read(true)
             .share_mode(READ | WRITE)
@@ -88,6 +164,7 @@ impl Pool {
         }
         Some(Self {
             dir: old.to_owned(),
+            relative,
             session: Some(rustc_incremental::pin_for_link(old).ok()?),
             _guard: guard,
             existing: BTreeSet::new(),
@@ -125,17 +202,25 @@ impl Pool {
         })
     }
 
-    pub fn open(local_ntfs: fn(&File) -> bool, slots: bool) -> Option<Self> {
+    pub fn open(local_ntfs: fn(&File) -> bool, slots: bool, digest: bool) -> Option<Self> {
         let out = super::current()?;
-        if !out.is_absolute() || out.to_str().is_none() {
+        let relative = if out.is_absolute() {
+            None
+        } else if digest || slots {
+            // stage::reserve already checked absolute lengths before
+            // enabling digest or slot mode. Receipt keys use the leaf.
+            Some(RelativeOutput::resolve(&out)?)
+        } else {
             return None;
-        }
+        };
+        let out = relative.as_ref().map_or(&out, |r| &r.absolute);
+        out.to_str()?;
         let (dir, guard) = if slots {
             let (dir, guard) = journal::receipt::slots()?;
             let target = File::options()
                 .read(true)
                 .custom_flags(BACKUP_SEMANTICS | OPEN_REPARSE_POINT)
-                .open(&out)
+                .open(out)
                 .ok()?;
             let target = target.metadata().ok()?;
             if !target.is_dir()
@@ -194,6 +279,7 @@ impl Pool {
         }
         Some(Self {
             dir,
+            relative,
             _guard: guard,
             session: None,
             existing,
@@ -282,7 +368,7 @@ impl Pool {
     // A name carrying different bytes needs a newly written input on
     // *every* subsequent use. Remove only a verified alias in our own
     // temporary directory. Never truncate or retimestamp a hardlink.
-    fn temporary(&self, path: &Path, pending: &mut Pending) -> Option<(PathBuf, File)> {
+    fn project(&self, path: &Path, immutable: bool, pending: &mut Pending) -> Option<(PathBuf, File)> {
         assert!(self.slots);
         let leaf = Self::leaf(path)?;
         let dest = self.dir.join(&leaf);
@@ -309,7 +395,11 @@ impl Pool {
         if cleanup::identity(&guard)? != expected {
             return None;
         }
-        pending.track(&dest);
+        // A slot that has always carried the same bytes can stay in the
+        // host-owned pool. A changed name never receives this exemption.
+        if !immutable {
+            pending.track(&dest);
+        }
         Some((dest, guard))
     }
 }
@@ -359,7 +449,7 @@ impl Input {
 pub struct Inputs {
     pub pool: Option<Pool>,
     pub modules: BTreeMap<String, Input>,
-    pub(super) project: BTreeSet<PathBuf>,
+    pub(super) project: BTreeMap<PathBuf, bool>,
 }
 
 impl Inputs {
@@ -410,16 +500,31 @@ impl Inputs {
         let use_allocator = !info.dependency_formats[&CrateType::Executable]
             .iter()
             .any(|&l| l == Linkage::Dynamic);
-        let borrowed = self.pool.as_ref()?.borrowed();
+        let pool = self.pool.as_ref()?;
+        let borrowed = pool.borrowed();
+        if let Some(out) = &pool.relative
+            && std::path::absolute(&out.original).ok()? != out.absolute
+        {
+            return None;
+        }
         let mut prefix = Vec::new();
         let mut names = BTreeSet::new();
         let mut push = |path: &Path| -> Option<()> {
             // The native library loop elides adjacent identical arguments.
             // Do not allow any of our names to participate in that.
-            if !path.is_absolute() || !names.insert(path.to_path_buf()) {
+            let path = if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                let out = pool.relative.as_ref()?;
+                if path.parent()? != out.original {
+                    return None;
+                }
+                out.absolute.join(path.file_name()?)
+            };
+            let name = Symbol::intern(path.to_str()?);
+            if !names.insert(path) {
                 return None;
             }
-            let name = Symbol::intern(path.to_str()?);
             prefix.push(NativeLib {
                 kind: NativeLibKind::LinkArg,
                 name,
@@ -449,8 +554,8 @@ impl Inputs {
                     if borrowed {
                         pending.track(&path);
                     }
-                    if self.project.contains(&path) {
-                        if let Some((dest, guard)) = self.pool.as_ref()?.temporary(&path, pending) {
+                    if let Some(&immutable) = self.project.get(&path) {
+                        if let Some((dest, guard)) = pool.project(&path, immutable, pending) {
                             guards.push(guard);
                             projected += 1;
                             push(&dest)?;

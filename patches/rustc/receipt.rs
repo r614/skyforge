@@ -12,9 +12,13 @@ use std::{
 
 pub const TOKEN: &str = "SKYFORGE_LINK_RECEIPT";
 pub const SLOTS: &str = "SKYFORGE_LINK_SLOTS";
-const MAGIC: &[u8; 8] = b"SFLINK02";
+const MAGIC: &[u8; 8] = b"SFLINK03";
 const TEMPORARY: u32 = 0x100;
-pub const HEADER: usize = MAGIC.len() + 32;
+// Keep the 40-byte header. Encoding the 128-bit owner nonce as bytes
+// leaves room for eight independent 16-bit publication counts.
+pub const TARGETS: usize = 8;
+const COUNTS: usize = MAGIC.len() + 16;
+pub const HEADER: usize = COUNTS + 2 * TARGETS;
 
 // Uniqueness only. File creation is exclusive, and the receiver checks
 // the volume and file ID of the still-open temporary file.
@@ -41,7 +45,7 @@ fn directory(token: &str) -> Option<std::path::PathBuf> {
         .then(|| env::temp_dir().join(format!("skyforge-objects-{}", &token[..32])))
 }
 
-fn guard(dir: &std::path::Path) -> Option<(File, String)> {
+pub(crate) fn guard(dir: &std::path::Path) -> Option<(File, String)> {
     const SHARE_READ_WRITE: u32 = 1 | 2;
     const BACKUP_SEMANTICS: u32 = 0x0200_0000;
     const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
@@ -137,7 +141,8 @@ fn identity(file: &File) -> Option<String> {
 #[allow(dead_code)]
 pub fn create() -> io::Result<(File, String)> {
     const DELETE_ON_CLOSE: u32 = 0x0400_0000;
-    let key = format!("{:016x}{:016x}", nonce(), nonce());
+    let owner = (u128::from(nonce()) << 64) | u128::from(nonce());
+    let key = format!("{owner:032x}");
     let mut file = File::options()
         .read(true)
         .write(true)
@@ -146,13 +151,15 @@ pub fn create() -> io::Result<(File, String)> {
         .custom_flags(DELETE_ON_CLOSE)
         .open(path(&key))?;
     let id = identity(&file).ok_or_else(|| io::Error::other("unsupported session volume"))?;
-    file.write_all(MAGIC)?;
-    file.write_all(key.as_bytes())?;
+    let mut header = [0; HEADER];
+    header[..MAGIC.len()].copy_from_slice(MAGIC);
+    header[MAGIC.len()..COUNTS].copy_from_slice(&owner.to_le_bytes());
+    file.write_all(&header)?;
     Ok((file, key + &id))
 }
 
 #[allow(dead_code)]
-pub fn claim() -> Option<File> {
+pub fn claim() -> Option<(File, String, [u16; TARGETS])> {
     const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     let token = env::var(TOKEN).ok()?;
     if token.len() != 56 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -171,5 +178,23 @@ pub fn claim() -> Option<File> {
     }
     let mut header = [0; HEADER];
     file.read_exact(&mut header).ok()?;
-    (&header[..8] == MAGIC && &header[8..] == key.as_bytes()).then_some(file)
+    let owner = u128::from_str_radix(key, 16).ok()?;
+    if &header[..MAGIC.len()] != MAGIC || header[MAGIC.len()..COUNTS] != owner.to_le_bytes() {
+        return None;
+    }
+    let mut counts = [0; TARGETS];
+    for (count, pair) in counts.iter_mut().zip(header[COUNTS..].chunks_exact(2)) {
+        *count = u16::from_le_bytes([pair[0], pair[1]]);
+    }
+    Some((file, token, counts))
+}
+
+// The caller holds the receipt lock from selection through publication.
+// Zero means that the old payload must never supply a link namespace.
+#[allow(dead_code)]
+pub fn publish(file: &mut File, slot: usize, count: u16) -> io::Result<()> {
+    use std::io::{Seek, SeekFrom};
+    assert!(slot < TARGETS);
+    file.seek(SeekFrom::Start((COUNTS + 2 * slot) as u64))?;
+    file.write_all(&count.to_le_bytes())
 }

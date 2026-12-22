@@ -13,12 +13,15 @@ use rustc_session::{
     config::{OutFileName, OutputFilenames, OutputType},
 };
 use rustc_structures::CrateType;
+pub use rustc_monomorphize::layout::is_family;
 #[path = "cleanup.rs"]
 mod cleanup;
 #[path = "journal.rs"]
 mod journal;
 #[path = "kept.rs"]
 pub mod kept;
+#[path = "skyforge_member.rs"]
+mod member;
 pub use cleanup::Pending;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -35,6 +38,12 @@ use std::{
 enum Reservation {
     Directory(PathBuf),
     Tag(PathBuf, String),
+    Short {
+        scratch: PathBuf,
+        output: PathBuf,
+        tag: String,
+        _guard: fs::File,
+    },
 }
 
 static OWNED: Mutex<Option<Reservation>> = Mutex::new(None);
@@ -45,6 +54,7 @@ static JOURNAL: Mutex<Option<journal::Journal>> = Mutex::new(None);
 // digest or journal namespace.
 const COMPACT: &str = "--c";
 const COMPACT_SUFFIX: &str = ".--c.rcgu.o";
+const MAX_CGU_NAME: usize = 36; // "sff1" and a 128-bit lowercase hex hash
 
 // The pinned compiler only generates alphanumeric invocation tags. Two
 // hyphens cannot collide with it. Check *all* directory entries, including
@@ -79,6 +89,85 @@ fn reserve_tag(out: &Path, tag: &str) -> Option<Reservation> {
     }
 }
 
+// A workspace below the checkout can have a synthesized parent-relative
+// output. Only the exact spelling the sharing plan computed is eligible.
+// Recheck the same Cargo directories and reject redirected ancestors.
+fn nested_output(out: &Path) -> Option<PathBuf> {
+    if env::var("SKYFORGE_INTERNAL_SESSION_SHARE").as_deref() != Ok("1")
+        || env::var("SKYFORGE_SESSION_DRIVER").as_deref() != Ok("1")
+        || !out.starts_with("..")
+    {
+        return None;
+    }
+    let absolute = std::path::absolute(out).ok()?;
+    let mut incr = std::ffi::OsString::from("incremental=");
+    incr.push(member::profile(&absolute)?.join("incremental"));
+    let expected = member::output(
+        Path::new(&env::var_os("SKYFORGE_INTERNAL_SOURCE")?),
+        &env::current_dir().ok()?,
+        Path::new(&env::var_os("CARGO_MANIFEST_DIR")?),
+        absolute.as_os_str(),
+        &incr,
+    )?;
+    // Cargo can join `build/<crate>/<hash>` as a single component string
+    // with forward slashes. GetFullPathNameW normalizes separators.
+    (expected == out).then_some(absolute)
+}
+
+/// rustc hashes the temporary *directory*, but deliberately ignores the
+/// invocation tag. Use a stable sibling under Cargo's private dev target.
+/// Keep the full receipt nonce in the tag and require an empty directory
+/// created exclusively for this invocation. Do not reuse abandoned files.
+fn reserve_short(out: &Path, tag: &str, suffix: usize) -> Option<Reservation> {
+    use std::path::Component;
+    if env::var("SKYFORGE_SESSION_DRIVER").as_deref() != Ok("1")
+        || (out.components().any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+            && nested_output(out).is_none())
+    {
+        return None;
+    }
+    let root = out.ancestors().find(|dir| dir.file_name().is_some_and(|s| s == "skyforge-dev"))?;
+    let relative = out.strip_prefix(root).ok()?;
+    let identity = relative.components().next()?.as_os_str().to_str()?;
+    let hex = identity.strip_prefix("s-").unwrap_or(identity);
+    if hex.len() != 32 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let hash = blake3::hash(relative.as_os_str().as_encoded_bytes());
+    let leaf = |n| root.join(format!(".sf-{n}{}", &hash.to_hex()[..23]));
+    if std::path::absolute(leaf(0)).ok()?.as_os_str().encode_wide().count() + 1 + suffix >= 260
+        || journal::receipt::guard(root)?.0.metadata().ok()?.volume_serial_number()?
+            != journal::receipt::guard(out)?.0.metadata().ok()?.volume_serial_number()?
+    {
+        return None;
+    }
+    let mut scratch = leaf(0);
+    for n in 1..=4 {
+        match fs::create_dir(&scratch) {
+            Ok(()) => break,
+            Err(e) if n < 4 && e.kind() == io::ErrorKind::AlreadyExists => {
+                // A previous process can have died before cleanup.
+                // Never open or remove the contents of an old reservation.
+                scratch = leaf(n);
+            }
+            Err(_) => return None,
+        }
+    }
+    let Some((guard, _)) = journal::receipt::guard(&scratch) else {
+        let _ = fs::remove_dir(&scratch);
+        return None;
+    };
+    if env::var_os("SKYFORGE_TRACE").is_some() {
+        eprintln!("skyforge: measurements scratch_leaf={}", scratch.file_name()?.to_str()?);
+    }
+    Some(Reservation::Short {
+        scratch,
+        output: out.to_owned(),
+        tag: tag.to_owned(),
+        _guard: guard,
+    })
+}
+
 /// Called only after all normal incremental-link eligibility checks.
 pub fn reserve(config: &Config) {
     if !config.opts.test
@@ -103,6 +192,7 @@ pub fn reserve(config: &Config) {
     }
     let mode = env::var("SKYFORGE_OBJECT_STAGE");
     let mut tag = "--d";
+    let mut short = None;
     if matches!(mode.as_deref(), Ok("digest" | "journal")) {
         // MoveFileExW and LINK can have different long-path support.
         // Keep room for the longest ordinary object or symbol name,
@@ -117,20 +207,37 @@ pub fn reserve(config: &Config) {
             .as_deref()
             .unwrap_or_else(|| config.input.filestem());
         let stem = name.encode_utf16().count() + config.opts.cg.extra_filename.len();
-        let suffix = ".--d.".len() + 64 + ".symbols.o".len();
+        let symbols = ".--d.".len() + 64 + ".symbols.o".len();
+        // Original CGUs exist before digest naming. A journal tag adds
+        // a 32-digit nonce, even for an assembly object.
+        let suffix = if mode.as_deref() == Ok("journal") {
+            symbols.max(1 + MAX_CGU_NAME + ".--j".len() + 32 + ".rcgu.asm.o".len())
+        } else {
+            symbols
+        };
         if config.opts.unstable_opts.human_readable_cgu_names {
             return;
         }
         let dir = abs.as_os_str().encode_wide().count() + 1;
-        if dir + stem + suffix >= 260 {
-            // Bound the original 25-character CGU, compact digest,
-            // symbol list and retained pool paths separately. Journals
-            // include a nonce and retain the old fallback.
-            let longest = (stem + 1 + 25 + ".--c.rcgu.asm.o".len())
+        let oversized = dir + stem + suffix >= 260;
+        if mode.as_deref() == Ok("journal") {
+            // Use the same relative directory in both long and short
+            // checkouts. Changing it invalidates every codegen unit.
+            if env::var("SKYFORGE_BATCH_CGU").as_deref() == Ok("slots")
+                && (oversized || env::var("SKYFORGE_INTERNAL_SESSION_SHARE").as_deref() == Ok("1"))
+            {
+                short = Some(stem + suffix);
+            } else if oversized {
+                return;
+            }
+        } else if oversized {
+            // A family CGU can occupy 36 characters. Bound it, the
+            // compact digest, symbol list and pool paths separately.
+            let longest = (stem + 1 + MAX_CGU_NAME + ".--c.rcgu.asm.o".len())
                 .max("sf.-h".len() + 64 + COMPACT_SUFFIX.len())
                 .max("sf.--c.".len() + 64 + ".symbols.o".len())
                 .max(".sf-objects-v1/-h".len() + 64 + ".o".len());
-            if mode.as_deref() != Ok("digest") || dir + longest >= 260 {
+            if dir + longest >= 260 {
                 return;
             }
             tag = COMPACT;
@@ -151,8 +258,13 @@ pub fn reserve(config: &Config) {
             rustc_incremental::graph::digest_link(reserved.is_some(), false);
             reserved
         }
-        Ok("journal") => journal::Journal::begin(out, id).and_then(|(journal, tag)| {
-            let reservation = reserve_tag(out, &tag)?;
+        Ok("journal") => journal::Journal::begin(
+            out, id, config.opts.crate_name.as_deref().unwrap_or_else(|| config.input.filestem()),
+        ).and_then(|(journal, tag)| {
+            let reservation = match short {
+                Some(suffix) => reserve_short(out, &tag, suffix)?,
+                None => reserve_tag(out, &tag)?,
+            };
             // Publish a complete checkpoint at session entry. Otherwise a
             // deferred save can repeat a large change on the next two edits.
             rustc_incremental::graph::digest_link(true, !journal.warm());
@@ -200,7 +312,8 @@ pub fn journal_inputs<'a>(
     let mut bound = Vec::new();
     for name in names {
         let previous = journal.previous(&outputs.temp_path_for_cgu(OutputType::Object, name));
-        let alias = original.as_ref().is_some_and(|set| !set.contains(name));
+        // Family names are already stable and live outside the layout.
+        let alias = original.as_ref().is_some_and(|set| !is_family(name) && !set.contains(name));
         if alias || previous == Some(true) {
             private.insert(name.to_owned());
         }
@@ -304,6 +417,7 @@ fn digest_inputs(
     modules: &mut CompiledModules,
     mut names: DigestInputs,
     kept: &mut kept::Inputs,
+    local_ntfs: fn(&fs::File) -> bool,
     aliases: Option<BTreeMap<String, String>>,
     move_if_vacant: fn(&Path, &Path) -> bool,
 ) -> io::Result<()> {
@@ -332,6 +446,20 @@ fn digest_inputs(
     let mut used = BTreeSet::new();
     if journal.is_some() && !names.copied.is_empty() {
         return Err(io::Error::other("cannot journal pre-named inputs"));
+    }
+    // On the first link there is no ThinLTO copy plan. Project the LLVM
+    // outputs into this host's slots now, or LINK would see every regular
+    // module renamed on the first edit. No output name grants a cache hit.
+    if journal.is_some()
+        && kept.pool.is_none()
+        && !kept.active()
+        && names.copied.is_empty()
+        && env::var("SKYFORGE_BATCH_CGU").as_deref() == Ok("slots")
+        && env::var("SKYFORGE_FIRST_LINK").as_deref() != Ok("0")
+        && sess.opts.unstable_opts.link_native_libraries
+        && info.crate_types == [CrateType::Executable]
+    {
+        kept.pool = kept::Pool::open(local_ntfs, true, false);
     }
     for module in modules
         .modules
@@ -433,7 +561,7 @@ fn digest_inputs(
                         if !used.insert(key) {
                             return Err(io::Error::other("duplicate linker slot"));
                         }
-                        kept.project.insert(path.clone());
+                        kept.project.insert(path.clone(), entry.reusable(path, &hash));
                     }
                     continue;
                 }
@@ -517,6 +645,15 @@ pub fn current() -> Option<PathBuf> {
     match OWNED.lock().unwrap().as_ref()? {
         Reservation::Directory(dir) => Some(dir.clone()),
         Reservation::Tag(marker, _) => marker.parent().map(Path::to_owned),
+        Reservation::Short { scratch, .. } => Some(scratch.clone()),
+    }
+}
+
+/// Persistent import libraries always belong beside the real output.
+pub fn original_output() -> Option<PathBuf> {
+    match OWNED.lock().unwrap().as_ref()? {
+        Reservation::Short { output, .. } => Some(output.clone()),
+        _ => None,
     }
 }
 
@@ -533,6 +670,7 @@ pub fn suffix() -> String {
     match OWNED.lock().unwrap().as_ref() {
         Some(Reservation::Directory(_)) => ".sf.rcgu.o".into(),
         Some(Reservation::Tag(_, tag)) => format!(".{tag}.rcgu.o"),
+        Some(Reservation::Short { tag, .. }) => format!(".{tag}.rcgu.o"),
         None => ".sf.o".into(),
     }
 }
@@ -546,6 +684,7 @@ pub(crate) fn names(
     match OWNED.lock().unwrap().as_ref() {
         Some(Reservation::Directory(dir)) => (Some(dir.clone()), Some("sf".into())),
         Some(Reservation::Tag(_, tag)) => (temps, Some(tag.clone())),
+        Some(Reservation::Short { scratch, tag, .. }) => (Some(scratch.clone()), Some(tag.clone())),
         None => (temps, random),
     }
 }
@@ -586,6 +725,7 @@ pub fn anchor(
     products: &WorkProductMap,
     names: DigestInputs,
     kept: &mut kept::Inputs,
+    local_ntfs: fn(&fs::File) -> bool,
     move_if_vacant: fn(&Path, &Path) -> bool,
 ) {
     if rustc_incremental::graph::digest_reserved() {
@@ -602,6 +742,7 @@ pub fn anchor(
             modules,
             names,
             kept,
+            local_ntfs,
             aliases,
             move_if_vacant,
         ) {
@@ -749,9 +890,10 @@ pub fn pending(modules: &CompiledModules) -> Pending {
 pub fn clear() {
     rustc_incremental::graph::digest_link(false, false);
     JOURNAL.lock().unwrap().take();
-    if let Some(Reservation::Directory(path) | Reservation::Tag(path, _)) =
-        OWNED.lock().unwrap().take()
-    {
-        let _ = fs::remove_dir(path);
-    }
+    let path = match OWNED.lock().unwrap().take() {
+        Some(Reservation::Directory(path) | Reservation::Tag(path, _)) => path,
+        Some(Reservation::Short { scratch, .. }) => scratch,
+        None => return,
+    };
+    let _ = fs::remove_dir(path);
 }

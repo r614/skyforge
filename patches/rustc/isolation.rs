@@ -4,13 +4,14 @@
 use super::*;
 use rustc_middle::dep_graph::DepNode;
 use rustc_middle::mir::TerminatorKind;
+use rustc_structures::CrateType;
 use std::env;
 
 const PREFIX: &str = "sfi1";
 
 #[path = "families.rs"]
 mod families;
-pub(super) use families::{family_key, reserve};
+pub(super) use families::{LIMIT as FAMILY_LIMIT, family_key, reserve};
 
 struct Choice<'tcx> {
     index: usize,
@@ -125,8 +126,19 @@ fn ordinary<'tcx>(tcx: TyCtxt<'tcx>, unit: &CodegenUnit<'tcx>) -> bool {
 
 pub(super) fn supported(tcx: TyCtxt<'_>) -> bool {
     let opts = &tcx.sess.opts;
-    opts.test
-        && opts.incremental.is_some()
+    // Restrict non-test placement to local primary Cargo targets. An
+    // rlib can export generic instances to consumers, so keep rustc's
+    // ordinary visibility and internalization pass after the split.
+    if !opts.test
+        && !(matches!(tcx.crate_types(), [CrateType::Executable | CrateType::Rlib])
+            && opts.optimize != rustc_session::config::OptLevel::No
+            && env::var_os("SKYFORGE_SESSION_DRIVER").as_deref() == Some("1".as_ref())
+            && env::var_os("CARGO_PRIMARY_PACKAGE").as_deref() == Some("1".as_ref())
+            && !tcx.crate_name(LOCAL_CRATE).as_str().starts_with("build_script_"))
+    {
+        return false;
+    }
+    opts.incremental.is_some()
         && opts.target_triple.to_string() == env!("SKYFORGE_HOST")
         && tcx.dep_graph.is_fully_enabled()
         && !tcx.sess.instrument_coverage()
@@ -146,7 +158,8 @@ pub(super) fn place<'tcx>(
     contents: &mut UnordMap<Symbol, Vec<Symbol>>,
 ) {
     let tcx = cx.tcx;
-    if env::var("SKYFORGE_CGU_ISOLATION").as_deref() != Ok("one")
+    if !tcx.sess.opts.test
+        || env::var("SKYFORGE_CGU_ISOLATION").as_deref() != Ok("one")
         || !supported(tcx)
         || units.len() < 2
         || units.len() != tcx.sess.codegen_units().as_usize()

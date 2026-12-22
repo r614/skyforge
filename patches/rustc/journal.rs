@@ -21,24 +21,37 @@ type Hash = [u8; 32];
 
 pub(super) struct Journal {
     file: File,
+    slot: usize,
+    old_len: u64,
     prefix: [u8; PREFIX],
     inputs: BTreeMap<Hash, Option<Hash>>,
     latest: u64,
     pub matched: usize,
 }
 
-// Canonicalize the reserved output directory once. No target-controlled
-// path from a receipt is ever opened.
-fn target(dir: &Path, id: &str) -> Option<Hash> {
+// Bind each payload to the live receipt and the actual executable. Two
+// targets can have the same crate name or the same Cargo suffix. No path
+// derived from a receipt is ever opened.
+fn target(dir: &Path, id: &str, name: &str, owner: &str) -> Option<Hash> {
     let mut hash = blake3::Hasher::new();
+    hash.update(owner.as_bytes()).update(&[0]);
     hash.update(dir.canonicalize().ok()?.as_os_str().as_encoded_bytes());
     Some(
         *hash
             .update(&[0])
             .update(id.as_bytes())
+            .update(&[0])
+            .update(name.as_bytes())
             .finalize()
             .as_bytes(),
     )
+}
+
+// Fixed offsets prevent one target from relocating or truncating a
+// neighbour's records. The first target costs exactly as much space as
+// the single-target format. Never allocate or decode another target's map.
+fn offset(slot: usize) -> u64 {
+    (receipt::HEADER + slot * MAX_BYTES) as u64
 }
 
 // Match Windows case folding only for known ASCII spellings. Other
@@ -62,53 +75,87 @@ fn nanos(t: SystemTime) -> Option<u64> {
 }
 
 impl Journal {
-    pub fn begin(dir: &Path, id: &str) -> Option<(Self, String)> {
-        let mut file = receipt::claim()?;
-        let scope = target(dir, id)?;
-        let mut prior = Vec::new();
-        Read::by_ref(&mut file)
-            .take(MAX_BYTES as u64 + 1)
-            .read_to_end(&mut prior)
-            .ok()?;
+    pub fn begin(dir: &Path, id: &str, name: &str) -> Option<(Self, String)> {
+        // One non-blocking writer for the receipt and its bounded hardlink
+        // pool. A competing compiler keeps rustc's ordinary temporary names.
+        let (mut file, owner, counts) = receipt::claim()?;
+        let scope = target(dir, id, name, &owner)?;
+        let mut slot = None;
+        let mut old_len = file.metadata().ok()?.len();
+        if old_len > offset(receipt::TARGETS) {
+            return None;
+        }
         let mut prefix = [0; PREFIX];
         let mut inputs = BTreeMap::new();
         let mut latest = 0;
-        if !prior.is_empty() {
-            if prior.len() > MAX_BYTES
-                || prior.len() < PREFIX + INPUT + 32
-                || (prior.len() - PREFIX - 32) % INPUT != 0
+        for (index, &count) in counts.iter().enumerate() {
+            if count == 0 {
+                continue;
+            }
+            let size = PREFIX + INPUT * usize::from(count) + 32;
+            let end = offset(index) + size as u64;
+            // An interrupted write to a *different*, unpublished region
+            // can extend the file past this region. Ignore that tail.
+            if size > MAX_BYTES || old_len < end || (old_len > end && old_len <= offset(index + 1))
             {
                 return None;
             }
+            if index != 0 {
+                file.seek(SeekFrom::Start(offset(index))).ok()?;
+            }
+            let mut header = [0; PREFIX];
+            file.read_exact(&mut header).ok()?;
+            if header[24..] != scope {
+                continue;
+            }
+            if slot.replace(index).is_some() {
+                return None;
+            }
+            let mut prior = vec![0; size];
+            prior[..PREFIX].copy_from_slice(&header);
+            file.read_exact(&mut prior[PREFIX..]).ok()?;
             let (body, sum) = prior.split_at(prior.len() - 32);
             if blake3::hash(body).as_bytes() != sum {
                 return None;
             }
-            if body[24..PREFIX] == scope {
-                prefix.copy_from_slice(&body[..PREFIX]);
-                latest = u64::from_le_bytes(prefix[16..24].try_into().ok()?);
-                for part in body[PREFIX..].chunks_exact(INPUT) {
-                    let name = part[..32].try_into().ok()?;
-                    let value = match part[32] {
-                        0 => Some(part[33..].try_into().ok()?),
-                        1 if part[33..] == [0; 32] => None,
-                        _ => return None,
-                    };
-                    if inputs.insert(name, value).is_some() {
-                        return None;
-                    }
+            prefix = header;
+            latest = u64::from_le_bytes(prefix[16..24].try_into().ok()?);
+            for part in body[PREFIX..].chunks_exact(INPUT) {
+                let name = part[..32].try_into().ok()?;
+                let value = match part[32] {
+                    0 => Some(part[33..].try_into().ok()?),
+                    1 if part[33..] == [0; 32] => None,
+                    _ => return None,
+                };
+                if inputs.insert(name, value).is_some() {
+                    return None;
                 }
             }
         }
-        if inputs.is_empty() {
+        let slot = if let Some(slot) = slot {
+            // Invalidate only this target before exposing its namespace.
+            // Failure or interruption forces a fresh nonce on its next use.
+            receipt::publish(&mut file, slot, 0).ok()?;
+            if counts.iter().filter(|&&count| count != 0).count() == 1 {
+                old_len = receipt::HEADER as u64;
+                file.set_len(old_len).ok()?;
+            }
+            slot
+        } else {
+            // Leave a full receipt untouched. Evicting a live namespace
+            // would also consume more names in its shared object pool.
+            let vacant = counts.iter().position(|&count| count == 0)?;
             prefix[..8].copy_from_slice(&receipt::nonce().to_le_bytes());
             prefix[8..16].copy_from_slice(&receipt::nonce().to_le_bytes());
             prefix[24..].copy_from_slice(&scope);
+            vacant
+        };
+        if std::env::var_os("SKYFORGE_TRACE").is_some() {
+            eprintln!(
+                "skyforge: measurements journal_slot={slot} journal_warm={} journal_crate={name}",
+                u8::from(!inputs.is_empty())
+            );
         }
-        // A failed link or interrupted writer can only restart with
-        // another namespace. Never issue the old one during publication.
-        file.set_len(receipt::HEADER as u64).ok()?;
-        file.seek(SeekFrom::Start(receipt::HEADER as u64)).ok()?;
         let tag = format!(
             "--j{:032x}",
             u128::from_le_bytes(prefix[..16].try_into().ok()?)
@@ -116,6 +163,8 @@ impl Journal {
         Some((
             Self {
                 file,
+                slot,
+                old_len,
                 prefix,
                 inputs,
                 latest,
@@ -186,6 +235,8 @@ impl Journal {
     pub fn commit(self) {
         let Self {
             mut file,
+            slot,
+            old_len,
             mut prefix,
             inputs,
             ..
@@ -198,6 +249,7 @@ impl Journal {
         };
         let limit = u64::from_le_bytes(prefix[16..24].try_into().unwrap()).max(now);
         prefix[16..24].copy_from_slice(&limit.to_le_bytes());
+        let count = inputs.len() as u16;
         let mut next = Vec::with_capacity(PREFIX + INPUT * inputs.len() + 32);
         next.extend_from_slice(&prefix);
         for (key, value) in inputs {
@@ -206,6 +258,16 @@ impl Journal {
             next.extend_from_slice(&value.unwrap_or([0; 32]));
         }
         next.extend_from_slice(blake3::hash(&next).as_bytes());
-        let _ = file.write_all(&next);
+        // The count remains zero until the entire payload and checksum
+        // have been written. Trim only a failed write in this last region.
+        let start = offset(slot);
+        let end = start + next.len() as u64;
+        if file.seek(SeekFrom::Start(start)).is_err()
+            || file.write_all(&next).is_err()
+            || (old_len > end && old_len <= offset(slot + 1) && file.set_len(end).is_err())
+        {
+            return;
+        }
+        let _ = receipt::publish(&mut file, slot, count);
     }
 }

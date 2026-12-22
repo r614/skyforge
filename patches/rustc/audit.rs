@@ -32,10 +32,11 @@ pub(super) fn enabled() -> bool {
 }
 
 fn name_ok(name: &str) -> bool {
-    name.len() == 25
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_digit() || b.is_ascii_lowercase())
+    stage::is_family(name)
+        || (name.len() == 25
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_digit() || b.is_ascii_lowercase()))
 }
 
 pub(super) fn begin(tcx: TyCtxt<'_>) {

@@ -214,7 +214,7 @@ pub(crate) fn file_info(file: &fs::File) -> io::Result<(FileId, u64, u64)> {
 
 #[cfg(windows)]
 #[allow(unsafe_code)]
-pub(crate) fn local_ntfs(file: &fs::File) -> bool {
+pub fn local_ntfs(file: &fs::File) -> bool {
     use std::{ffi::c_void, os::windows::io::AsRawHandle, ptr::null_mut};
     #[link(name = "kernel32")]
     unsafe extern "system" {

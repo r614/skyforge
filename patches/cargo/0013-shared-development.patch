@@ -1,0 +1,22 @@
+diff --git a/src/workspace/workspace.rs b/src/workspace/workspace.rs
+--- a/src/workspace/workspace.rs
++++ b/src/workspace/workspace.rs
+@@ -252,11 +252,14 @@
+             // Driver-only link flags are invisible to Cargo. Use a
+             // sibling under the resolved target, keeping LINK paths short.
+             ws.target_dir = Some(if gctx.get_env_os("SKYFORGE_MSVC_INCREMENTAL") == Some("tests".as_ref()) {
+-                let mut hash = blake3::Hasher::new();
+-                hash.update(name.as_bytes()).update(&[0]).update(manifest);
+-                ws.target_dir().join("skyforge-dev").join(&hash.finalize().to_hex()[..32])
++                let suffix = crate::skyforge::shared_output(&ws, name, true).unwrap_or_else(|| {
++                    let mut hash = blake3::Hasher::new();
++                    hash.update(name.as_bytes()).update(&[0]).update(manifest);
++                    hash.finalize().to_hex()[..32].to_owned()
++                });
++                ws.target_dir().join("skyforge-dev").join(suffix)
+             } else {
+-                let suffix = crate::skyforge::shared_output(&ws, name)
++                let suffix = crate::skyforge::shared_output(&ws, name, false)
+                     .unwrap_or_else(|| blake3::hash(manifest).to_hex()[..32].to_owned());
+                 ws.target_dir().join(name).join(suffix)
+             });

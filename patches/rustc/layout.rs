@@ -1,6 +1,7 @@
 //! Small, optional placement hints shared by compatible warm test crates.
 //! A slot is just a routing hint. The partitioner validates every group
 //! against the receiving compiler's own previous work products.
+pub use crate::partitioning::groups::is_family;
 use rustc_middle::dep_graph::WorkProductMap;
 use rustc_session::IncrCompSession;
 use std::env;
@@ -89,7 +90,10 @@ pub fn anchors(
     let mut current = groups::anchors(&b, products)?;
     if !delta {
         for root in current.values_mut() {
-            root.insert_str(0, "-g");
+            // A dedicated CGU already has a stable, disjoint name.
+            if !is_family(root) {
+                root.insert_str(0, "-g");
+            }
         }
         return Some(current);
     }

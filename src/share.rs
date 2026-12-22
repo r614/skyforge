@@ -5,6 +5,11 @@ use crate::{fingerprint, value, variable};
 #[cfg(windows)]
 mod borrow;
 #[cfg(any(windows, target_os = "linux"))]
+#[path = "share/borrow/frame.rs"]
+mod frame;
+#[cfg(any(windows, target_os = "linux"))]
+mod member;
+#[cfg(any(windows, target_os = "linux"))]
 mod objects;
 #[cfg(any(windows, target_os = "linux"))]
 mod rolling;
@@ -15,6 +20,32 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
 };
+
+// This is a cheap structural check for the pinned compiler's own files.
+// It does not authenticate the producer or replace rustc's dep tracking.
+#[cfg(any(windows, target_os = "linux"))]
+#[doc(hidden)]
+pub fn validate_pinned_frame(mut input: fs::File, name: &OsStr) -> io::Result<()> {
+    use io::Read;
+    const HEADER: &[u8] = b"RSIC\0\0\x1e1.100.1 (20ddd0171 2026-11-25)";
+    let mut header = [0; HEADER.len()];
+    input.read_exact(&mut header)?;
+    let start = HEADER.len() as u64;
+    let valid = header.as_slice() == HEADER
+        && if name == "dep-graph.bin" {
+            frame::graph(input, start)?
+        } else {
+            frame::valid(input, start, name == "query-cache.bin")?
+        };
+    if valid {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid incremental frame",
+        ))
+    }
+}
 
 const VERSION: &str = "skyforge/v3";
 const MAPS: &str = "SKYFORGE_INTERNAL_ROOTS";
@@ -296,10 +327,18 @@ pub fn enabled() -> bool {
     variable("SKYFORGE_SHARE").as_deref() == Some(OsStr::new("1"))
 }
 
+#[cfg(any(windows, target_os = "linux"))]
+enum Prepared {
+    // Drop the ordered root list in favor of rustc's cwd-only mapping.
+    Root(usize),
+    // Keep the root list. The workspace can include files above its cwd.
+    Nested,
+}
+
 pub struct Plan {
     pub args: Vec<OsString>,
     #[cfg(any(windows, target_os = "linux"))]
-    cwd_map: Option<usize>,
+    prepared: Option<Prepared>,
     #[cfg(any(windows, target_os = "linux"))]
     managed: Option<rolling::cache::Lease>,
     dir: PathBuf,
@@ -315,6 +354,32 @@ pub struct Plan {
 /// rights and any cache claim local to one request, never to the worker.
 #[cfg(any(windows, target_os = "linux"))]
 pub struct SessionHistory(Option<Plan>);
+
+/// Only paths in a private, pinned session. The original plan holds the
+/// collector lease until the compiler exits, even on a failed native link.
+#[cfg(any(windows, target_os = "linux"))]
+pub struct ColdBaseline {
+    dir: PathBuf,
+    base: PathBuf,
+    key: u64,
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+impl ColdBaseline {
+    /// Called only at the pinned rustc backend's post-finalization link
+    /// boundary. No executable, ILK or Cargo fingerprint crosses it.
+    pub fn publish(&self, incremental: Option<&Path>) -> Option<u64> {
+        if incremental != Some(self.dir.as_path()) || self.base.exists() || !has_seed(&self.dir) {
+            return None;
+        }
+        rolling::refresh(&self.base, &self.dir);
+        self.base
+            .symlink_metadata()
+            .ok()?
+            .is_dir()
+            .then_some(self.key)
+    }
+}
 
 #[cfg(any(windows, target_os = "linux"))]
 impl SessionHistory {
@@ -339,6 +404,25 @@ impl SessionHistory {
 
     pub fn cold_key(&self) -> u64 {
         self.0.as_ref().unwrap().cold_key
+    }
+
+    /// Take a ticket before invoking rustc. Never publish a previous
+    /// private session on a warm edit or after a failed seed operation.
+    pub fn cold_baseline(&self) -> Option<ColdBaseline> {
+        let plan = self.0.as_ref()?;
+        if plan.cold_key == 0
+            || !plan.baseline.ends_with("base-cwd-v1")
+            || variable("SKYFORGE_EARLY_BASELINE").as_deref() != Some(OsStr::new("1"))
+            || plan.dir.try_exists().ok()?
+            || plan.baseline.try_exists().ok()?
+        {
+            return None;
+        }
+        Some(ColdBaseline {
+            dir: plan.dir.clone(),
+            base: plan.baseline.clone(),
+            key: plan.cold_key,
+        })
     }
 
     // Do the private fork only after scheduler admission. A competing
@@ -447,18 +531,24 @@ pub fn dependency_args(args: &[OsString]) -> Option<Vec<OsString>> {
 impl Plan {
     #[cfg(any(windows, target_os = "linux"))]
     pub fn use_partition_driver(&mut self) {
-        let Some(start) = self.cwd_map else { return };
+        let mapping = match self.prepared {
+            Some(Prepared::Root(start)) => {
+                let Ok(cwd) = env::current_dir() else { return };
+                let map = OsString::from(format!(
+                    "--remap-path-prefix={}=/skyforge/src",
+                    cwd.display()
+                ));
+                if !self.args[start..].contains(&map) {
+                    return;
+                }
+                Some((start, map))
+            }
+            Some(Prepared::Nested) => None,
+            None => return,
+        };
         let Some(unit) = self.dir.parent() else {
             return;
         };
-        let Ok(cwd) = env::current_dir() else { return };
-        let mapping = OsString::from(format!(
-            "--remap-path-prefix={}=/skyforge/src",
-            cwd.display()
-        ));
-        if !self.args[start..].contains(&mapping) {
-            return;
-        }
         if let Some(limit) = rolling::cache::limit() {
             let private = self.dir.with_extension("managed-v1");
             let Ok(lease) = rolling::cache::Lease::claim(&private, limit) else {
@@ -478,8 +568,10 @@ impl Plan {
         } else {
             fingerprint(&self.baseline)
         };
-        self.args.truncate(start);
-        self.args.push(mapping);
+        if let Some((start, map)) = mapping {
+            self.args.truncate(start);
+            self.args.push(map);
+        }
     }
 
     pub fn prepare(compiler: &OsStr, args: &[OsString]) -> io::Result<Option<Self>> {
@@ -494,7 +586,7 @@ impl Plan {
         else {
             return Ok(None);
         };
-        if value(args, "--crate-name") == Some(OsStr::new("build_script_build"))
+        if crate::build_script(args)
             || value(args, "--crate-type") == Some(OsStr::new("proc-macro"))
         {
             return Ok(None);
@@ -555,6 +647,57 @@ impl Plan {
         } else {
             unit
         };
+        let mut changed = args.to_vec();
+        // Absolute --out-dir can invalidate every CGU even when rustc
+        // accepts the dep graph. Keep the exact same output location.
+        let output = args
+            .windows(2)
+            .position(|p| p[0] == "--out-dir")
+            .map(|i| i + 1);
+        if let Some(i) = output {
+            if let Ok(rel) = Path::new(&args[i]).strip_prefix(&cwd) {
+                if !rel.as_os_str().is_empty()
+                    && rel
+                        .components()
+                        .all(|c| matches!(c, std::path::Component::Normal(_)))
+                {
+                    changed[i] = rel.into();
+                }
+            }
+        }
+        #[cfg(any(windows, target_os = "linux"))]
+        let prepared = if variable(MAP_DEPS).is_some()
+            || args
+                .iter()
+                .any(|a| a.as_encoded_bytes().starts_with(b"--remap-path-prefix"))
+        {
+            None
+        } else if cwd == repo.root {
+            Some(Prepared::Root(changed.len()))
+        } else if variable("SKYFORGE_INTERNAL_SESSION_SHARE").as_deref() == Some(OsStr::new("1"))
+            && variable("SKYFORGE_SESSION_DRIVER").as_deref() == Some(OsStr::new("1"))
+        {
+            output.and_then(|i| {
+                changed[i] = member::output(&repo.root, &cwd, &pkg, &args[i], &args[idx])?.into();
+                Some(Prepared::Nested)
+            })
+        } else {
+            None
+        };
+        #[cfg(any(windows, target_os = "linux"))]
+        let unit = if matches!(prepared, Some(Prepared::Nested)) {
+            fingerprint((
+                unit,
+                "nested-workspace-v1",
+                cwd.strip_prefix(&repo.root).ok(),
+                &repo.roots,
+            ))
+        } else {
+            unit
+        };
+        if !apply_mappings(&mut changed, &repo.roots) {
+            return Ok(None);
+        }
         let unit = repo.store.join(format!("unit-{unit:016x}"));
         // Different Cargo target locks must not share writable bitcode.
         let owner = fingerprint((&repo.root, &args[idx]));
@@ -567,30 +710,6 @@ impl Plan {
         {
             return Ok(None);
         }
-        let mut changed = args.to_vec();
-        // Absolute --out-dir can invalidate every CGU even when rustc
-        // accepts the dep graph. Keep the exact same output location.
-        if let Some(i) = args.iter().position(|a| a == "--out-dir") {
-            if let Ok(rel) = Path::new(&args[i + 1]).strip_prefix(&cwd) {
-                if !rel.as_os_str().is_empty()
-                    && rel
-                        .components()
-                        .all(|c| matches!(c, std::path::Component::Normal(_)))
-                {
-                    changed[i + 1] = rel.into();
-                }
-            }
-        }
-        #[cfg(any(windows, target_os = "linux"))]
-        let cwd_map = (cwd == repo.root
-            && variable(MAP_DEPS).is_none()
-            && !changed
-                .iter()
-                .any(|arg| arg.to_string_lossy().starts_with("--remap-path-prefix")))
-        .then_some(changed.len());
-        if !apply_mappings(&mut changed, &repo.roots) {
-            return Ok(None);
-        }
         let cold_key = if dir.is_dir() || baseline.is_dir() {
             0
         } else {
@@ -600,7 +719,7 @@ impl Plan {
         Ok(Some(Self {
             args: changed,
             #[cfg(any(windows, target_os = "linux"))]
-            cwd_map,
+            prepared,
             #[cfg(any(windows, target_os = "linux"))]
             managed: None,
             dir,
@@ -747,7 +866,8 @@ impl Plan {
                     crate::trace_tag()
                 );
             }
-            return Some("--skyforge-remap-cwd".into());
+            return matches!(self.prepared, Some(Prepared::Root(_)))
+                .then(|| "--skyforge-remap-cwd".into());
         }
         // Unlike temporary metadata links, green pre-LTO bitcode can
         // survive publication. Qualify *every* access, including warm
@@ -962,6 +1082,74 @@ fn copy_private(src: &Path, dst: &Path, _clone: &mut bool) -> io::Result<()> {
 mod tests {
     use super::*;
 
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn nested_output_requires_a_plain_cargo_layout() {
+        let root = env::temp_dir().join(format!("skyforge-member-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let cwd = root.join("projects/rust");
+        let pkg = cwd.join("crates/example");
+        let leaf = root.join("target/skyforge/skyforge-session/s-0123456789abcdef0123456789abcdef");
+        let deps = leaf.join("release/deps");
+        let incr = deps.with_file_name("incremental");
+        for dir in [&pkg, &deps, &incr] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        for dir in [&pkg, &cwd] {
+            fs::write(dir.join("Cargo.toml"), b"").unwrap();
+        }
+        let resolve = |pkg: &Path, out: &Path, sibling: &Path| {
+            let mut flag = OsString::from("incremental=");
+            flag.push(sibling);
+            member::output(&root, &cwd, pkg, out.as_os_str(), &flag)
+        };
+        assert_eq!(resolve(&pkg, &deps, &incr), None);
+        fs::write(leaf.join(".skyforge-owner"), [1; 32]).unwrap();
+        let relative = resolve(&pkg, &deps, &incr).unwrap();
+        assert_eq!(
+            relative,
+            Path::new("../..").join(deps.strip_prefix(&root).unwrap())
+        );
+        assert_eq!(
+            cwd.join(relative).canonicalize().unwrap(),
+            deps.canonicalize().unwrap()
+        );
+        assert_eq!(resolve(&pkg, &deps, &root), None);
+        assert_eq!(resolve(&pkg, &deps.with_file_name("examples"), &incr), None);
+        let out = leaf.join("release/build/example-1/0123456789abcdef/out");
+        fs::create_dir_all(&out).unwrap();
+        assert_eq!(
+            resolve(&pkg, &out, &incr),
+            Some(Path::new("../..").join(out.strip_prefix(&root).unwrap()))
+        );
+        assert_eq!(
+            resolve(&pkg, &out.with_file_name("fingerprint"), &incr),
+            None
+        );
+        assert_eq!(
+            resolve(&pkg, &out, &out.with_file_name("incremental")),
+            None
+        );
+        let wrong = leaf.join("release/build/example-1/invalid/out");
+        fs::create_dir_all(&wrong).unwrap();
+        assert_eq!(resolve(&pkg, &wrong, &incr), None);
+        let back = leaf.join("release/../release");
+        assert_eq!(
+            resolve(&pkg, &back.join("deps"), &back.join("incremental")),
+            None
+        );
+        #[cfg(target_os = "linux")]
+        {
+            let alias = cwd.join("alias");
+            std::os::unix::fs::symlink(&pkg, &alias).unwrap();
+            assert_eq!(resolve(&alias, &deps, &incr), None);
+            fs::remove_dir(&deps).unwrap();
+            std::os::unix::fs::symlink(&incr, &deps).unwrap();
+            assert_eq!(resolve(&pkg, &deps, &incr), None);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn preconfigured_roots_must_match_exactly() {
         let roots = [PathBuf::from("/one"), PathBuf::from("/two")];
@@ -997,7 +1185,7 @@ mod tests {
                 Plan {
                     args: vec![],
                     #[cfg(any(windows, target_os = "linux"))]
-                    cwd_map: None,
+                    prepared: None,
                     #[cfg(any(windows, target_os = "linux"))]
                     managed: None,
                     dir,

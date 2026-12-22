@@ -1,10 +1,12 @@
-"""Run independent Cargo tests against the split Windows test runtime."""
+"""Run independent Cargo tests against the split test runtime."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 from time import perf_counter_ns
 
@@ -51,8 +53,9 @@ pub fn verify() {
 """
 
 
-def check(driver, toolchain, root, rounds, incremental):
+def check(driver, toolchain, root, rounds, incremental, gnu_tools=False):
     runtime = prepare(driver, toolchain)
+    linux = sys.platform == "linux"
     cargo = Path(subprocess.check_output(
         ["rustup", "which", "--toolchain", toolchain, "cargo"], text=True).strip())
     env = {k: v for k, v in os.environ.items()
@@ -60,6 +63,9 @@ def check(driver, toolchain, root, rounds, incremental):
     env.update(CARGO_HOME=str(root / "home"), RUSTC=str(driver),
                PATH=str(cargo.parent) + os.pathsep + env["PATH"],
                CARGO_INCREMENTAL="1", RUSTUP_TOOLCHAIN=toolchain, SKYFORGE_TRACE="1")
+    if linux:
+        env["LD_LIBRARY_PATH"] = str(cargo.parent.parent / "lib")
+        env["LC_ALL"] = "C"
     (root / "Cargo.toml").write_text(
         '[package]\nname="split"\nversion="0.0.1"\nedition="2021"\n'
         '[dependencies]\nalloc_probe={path="alloc_probe"}\n[workspace]\n', encoding="ascii")
@@ -79,11 +85,15 @@ def check(driver, toolchain, root, rounds, incremental):
     edit("control")
     subprocess.run([cargo, "generate-lockfile", "--offline"], cwd=root, env=env, check=True)
     lock = (root / "Cargo.lock").read_bytes()
+    checksums = {}
 
     def run(mode, target, trial, fail=False, fresh=False, allocator=False,
             conflicting=False, raw=False, dynamic=False):
         child = dict(env, CARGO_TARGET_DIR=str(target))
-        runtime_requested = mode in ("split", "incremental", "lld")
+        use_tools = mode.endswith("-tools")
+        if use_tools:
+            child["SKYFORGE_GNU_TOOLS"] = "1"
+        runtime_requested = mode in ("split", "split-tools", "incremental", "lld")
         if runtime_requested:
             child["SKYFORGE_TEST_RUNTIME"] = "1"
         if mode == "incremental":
@@ -98,6 +108,8 @@ def check(driver, toolchain, root, rounds, incremental):
                            stderr=subprocess.STDOUT, encoding="utf-8", errors="replace")
         wall = (perf_counter_ns() - start) // 1000
         text = p.stdout
+        if use_tools and "gnu_tools=1" not in text:
+            raise RuntimeError(text)
         compiled = "Compiling split " in text
         if (p.returncode != 0) != fail or compiled == fresh:
             raise RuntimeError(text)
@@ -115,9 +127,33 @@ def check(driver, toolchain, root, rounds, incremental):
                 raise RuntimeError(text)
         if mode == "lld" and not fresh and "rust_lld=1" not in text:
             raise RuntimeError(f"expected rust-lld\n{text}")
-        exe, = target.rglob("split-*.exe")
-        dll = exe.with_name(runtime.name + ".dll")
-        imports_runtime = dll.name.encode() in exe.read_bytes()
+        if linux:
+            binaries = [p for p in target.rglob("split-*") if p.is_file()
+                        and not p.suffix and os.access(p, os.X_OK)]
+            if len(binaries) != 1:
+                raise RuntimeError(f"unexpected test images {list(target.rglob('split-*'))}")
+            exe = binaries[0]
+            if gnu_tools and isinstance(trial, int):
+                digest = hashlib.sha256(exe.read_bytes()).digest()
+                if checksums.setdefault((trial, runtime_requested), digest) != digest:
+                    raise RuntimeError("binutils lookup changed the executable")
+            dll = exe.with_name("lib" + runtime.name + ".so")
+            tags = subprocess.check_output(["readelf", "-dW", exe], text=True, env=env)
+            headers = subprocess.check_output(["readelf", "-lW", exe], text=True, env=env)
+            imports_runtime = f"[$ORIGIN/{dll.name}]" in tags
+            if "GNU_RELRO" not in headers or "BIND_NOW" not in tags or "RWE" in headers:
+                raise RuntimeError("unexpected ELF permissions or relocation protection")
+            if imports_runtime:
+                assert "RPATH" not in tags and "RUNPATH" not in tags
+                # A direct launch must resolve the same private helper even
+                # without Cargo's dynamic search path.
+                direct = {k: v for k, v in env.items() if k != "LD_LIBRARY_PATH"}
+                subprocess.run([exe, "--test-threads=1"], env=direct, cwd=root, check=True,
+                               stdout=subprocess.DEVNULL, timeout=20)
+        else:
+            exe, = target.rglob("split-*.exe")
+            dll = exe.with_name(runtime.name + ".dll")
+            imports_runtime = dll.name.encode() in exe.read_bytes()
         if imports_runtime != (runtime_requested and not allocator and not conflicting and not dynamic):
             raise RuntimeError(f"unexpected test runtime imports in {exe}\n{text}")
         result = dict(mode=mode, trial=trial, image_bytes=exe.stat().st_size,
@@ -136,6 +172,8 @@ def check(driver, toolchain, root, rounds, incremental):
 
     # Warm all histories separately. Timed trials alternate mode order.
     modes = ["driver", "split"]
+    if gnu_tools:
+        modes.extend(["driver-tools", "split-tools"])
     if incremental:
         modes.extend(["incremental", "lld"])
     original = None
@@ -227,9 +265,15 @@ if __name__ == "__main__":
     parser.add_argument("--rounds", type=int, default=4)
     parser.add_argument("--incremental", action="store_true",
                         help="also verify native LINK with the split runtime")
+    parser.add_argument("--gnu-tools", action="store_true",
+                        help="compare an explicit GNU tool prefix and check identical ELF images")
     args = parser.parse_args()
+    if args.gnu_tools and sys.platform != "linux":
+        parser.error("--gnu-tools requires Linux")
+    if args.incremental and sys.platform != "win32":
+        parser.error("--incremental requires MSVC LINK")
     if args.rounds < 1:
         parser.error("--rounds must be positive")
     with tempfile.TemporaryDirectory(prefix="sf link ") as tmp:
         check(args.driver.resolve(strict=True), args.toolchain, Path(tmp).resolve(),
-              args.rounds, args.incremental)
+              args.rounds, args.incremental, args.gnu_tools)

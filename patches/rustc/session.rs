@@ -7,11 +7,24 @@ mod receipt;
 // Only this experimental launcher understands the development preset.
 // Resolve it before starting Cargo, without changing the invoking shell,
 // Cargo's arguments or the project's files.
-fn development() -> Result<(), &'static str> {
+fn development(persistent: bool) -> Result<(), &'static str> {
     let Some(mode) = env::var_os("SKYFORGE_DEVELOPMENT") else {
         return Ok(());
     };
-    if !env::args_os().skip(1).take(2).eq(["session", "test"]) {
+    if persistent {
+        // Never interpret a test-harness argument as a Cargo profile flag.
+        if (mode != "retained" && mode != "slots")
+            || !env::args_os()
+                .skip(1)
+                .take_while(|s| s != "--")
+                .any(|s| s == "--release")
+            || env::var_os("SKYFORGE_PERSIST").is_some_and(|v| v != "1")
+            || env::var_os("SKYFORGE_REPEAT").is_some()
+            || env::var_os("SKYFORGE_SYSTEM").is_some()
+        {
+            return Ok(());
+        }
+    } else if !env::args_os().skip(1).take(2).eq(["session", "test"]) {
         return Ok(());
     }
     if !cfg!(skyforge_bitcode) {
@@ -38,9 +51,19 @@ fn development() -> Result<(), &'static str> {
     ] {
         env::set_var(key, value);
     }
-    if slots {
+    if slots && !persistent {
         env::set_var("SKYFORGE_CGU_GROUPS", "pool");
         env::remove_var("SKYFORGE_RECYCLE_INPUTS");
+    } else if persistent {
+        // Keep the same placement policy as the compact persistent path.
+        for (key, value) in [
+            ("SKYFORGE_CGU_GROUPS", "caller"),
+            ("SKYFORGE_FUNCTIONS", "auto"),
+        ] {
+            if env::var_os(key).is_none() {
+                env::set_var(key, value);
+            }
+        }
     } else {
         env::remove_var("SKYFORGE_CGU_GROUPS");
     }
@@ -69,17 +92,35 @@ fn development() -> Result<(), &'static str> {
     Ok(())
 }
 
-fn main() -> std::process::ExitCode {
-    // Detached requests need the same environment in every client and
-    // the host. The host creates one checkpoint tag for its lifetime.
-    if cfg!(skyforge_bitcode)
-        && env::args_os().nth(1).is_some_and(|arg| arg == "test" || arg == "--skyforge-host")
-    {
-        return cargo_skyforge::main();
+// The actual Cargo parent owns any link receipt, including when both
+// persistent slots are busy. No private tokens enter the rendezvous key.
+fn reserve(cmd: &mut std::process::Command) -> Option<(std::fs::File, receipt::Owner)> {
+    cmd.env_remove(receipt::TOKEN).env_remove(receipt::SLOTS);
+    if env::var("SKYFORGE_OBJECT_STAGE").as_deref() != Ok("journal") {
+        return None;
     }
-    if let Err(message) = development() {
+    let (file, token) = receipt::create().ok()?;
+    let (owner, slots) = receipt::create_slots(&token)?;
+    cmd.env(receipt::TOKEN, token).env(receipt::SLOTS, slots);
+    Some((file, owner))
+}
+
+fn main() -> std::process::ExitCode {
+    let mut args = env::args_os().skip(1);
+    let first = args.next();
+    if cfg!(skyforge_bitcode) && first.as_deref() == Some("--skyforge-host".as_ref()) {
+        return cargo_skyforge::prepared_main(reserve);
+    }
+    let persistent = cfg!(skyforge_bitcode)
+        && first.is_some_and(|arg| {
+            arg == "test" || (arg == "share" && args.next().is_some_and(|s| s == "test"))
+        });
+    if let Err(message) = development(persistent) {
         eprintln!("skyforge: {message}");
         return std::process::ExitCode::FAILURE;
+    }
+    if persistent {
+        return cargo_skyforge::prepared_main(reserve);
     }
     if env::var("SKYFORGE_GRAPH_WRITES").as_deref() == Ok("checkpoint") {
         // This tag controls only how often a complete checkpoint is

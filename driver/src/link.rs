@@ -17,15 +17,33 @@ use std::{fs, time::SystemTime};
 
 const ARGS: [&str; 2] = ["/OPT:NOREF,NOICF", "/INCREMENTAL"];
 
-#[cfg(all(windows, target_env = "msvc", target_arch = "x86_64"))]
+#[cfg(all(
+    target_arch = "x86_64",
+    any(
+        all(windows, target_env = "msvc"),
+        all(skyforge_shared, target_os = "linux", target_env = "gnu")
+    )
+))]
 #[path = "link_runtime.rs"]
 pub(crate) mod runtime;
 
 pub fn configure(config: &mut Config, trace: bool, select_lld: bool) -> bool {
-    #[cfg(all(windows, target_env = "msvc", target_arch = "x86_64"))]
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(
+            all(windows, target_env = "msvc"),
+            all(skyforge_shared, target_os = "linux", target_env = "gnu")
+        )
+    ))]
     if config.opts.test
         && env::var_os("SKYFORGE_TEST_RUNTIME").as_deref() == Some("1".as_ref())
-        && eligible(config)
+        && (eligible(config)
+            || (cfg!(target_os = "linux")
+                && config.opts.target_triple.to_string() == "x86_64-unknown-linux-gnu"
+                && config.opts.cg.link_args.is_empty()
+                && !config.opts.cg.rpath
+                && env::var_os("SKYFORGE_MOLD").is_none()
+                && standard_link(config)))
     {
         runtime::configure(config, trace);
     }
@@ -81,7 +99,17 @@ fn eligible(config: &Config) -> bool {
     let opts = &config.opts;
     cfg!(all(windows, target_env = "msvc"))
         && opts.target_triple.to_string() == "x86_64-pc-windows-msvc"
-        && opts.incremental.is_some()
+        && opts.cg.link_args.iter().all(|arg| {
+            matches!(arg.as_str(), "/MANIFEST:EMBED" | "/WX") || arg.starts_with("/MANIFESTINPUT:")
+        })
+        && env::var_os("LINK").is_none()
+        && env::var_os("_LINK_").is_none()
+        && standard_link(config)
+}
+
+fn standard_link(config: &Config) -> bool {
+    let opts = &config.opts;
+    opts.incremental.is_some()
         && (opts.test || opts.crate_types.as_slice() == [CrateType::Executable])
         && opts.output_types.contains_key(&OutputType::Exe)
         && !opts.output_types.contains_key(&OutputType::Object)
@@ -95,12 +123,7 @@ fn eligible(config: &Config) -> bool {
         && opts.unstable_opts.sanitizer.is_empty()
         && opts.cg.linker.is_none()
         && opts.cg.linker_flavor.is_none()
-        && opts.cg.link_args.iter().all(|arg| {
-            matches!(arg.as_str(), "/MANIFEST:EMBED" | "/WX") || arg.starts_with("/MANIFESTINPUT:")
-        })
         && opts.unstable_opts.pre_link_args.is_empty()
-        && env::var_os("LINK").is_none()
-        && env::var_os("_LINK_").is_none()
 }
 
 // Mirror rustc_codegen_ssa::back::{metadata::create_object_file,

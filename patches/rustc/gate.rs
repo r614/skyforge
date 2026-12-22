@@ -34,7 +34,7 @@ pub(super) struct Slot {
 impl Slot {
     pub(super) fn acquire(phase: Phase, link: Option<&str>) -> Option<Self> {
         let begin = Instant::now();
-        let socket = super::acquire_link(link)?;
+        let socket = super::acquire_link(link, 0)?;
         let started = Instant::now();
         Some(Self {
             socket,

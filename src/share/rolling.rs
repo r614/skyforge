@@ -126,8 +126,9 @@ fn publish_with(
     if !due(base, interval) {
         return;
     }
-    // Cargo still owns the checkout's build lock. Copy only after rustc
-    // exits successfully, retaining the producer's own warm lineage.
+    // Cargo still owns the checkout's build lock. The pinned backend
+    // can offer the finalized first session before the native link. All
+    // other publishers wait for successful compiler exit.
     let new = base.with_file_name("base-cwd-v1-new-working");
     let retired = base.with_file_name("base-cwd-v1-old-working");
     if retired.is_dir() && !base.exists() {

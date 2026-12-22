@@ -1,0 +1,125 @@
+"""Scoped rustc predicate reuse across private edits and a query-only checkpoint."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import json
+from pathlib import Path
+import re
+import tempfile
+
+from check_persistent import FOLDER, SUFFIX, environment, run
+from profile_edit import limit_cpus
+
+
+def source(count, change, invalid):
+    # Each edit changes the body which demands these queries. Keep the types
+    # stable except for a negative control where P0 loses its Copy impl.
+    definitions = []
+    operations = []
+    for i in range(count):
+        traits = "Clone      " if i == 0 and invalid else "Clone, Copy"
+        definitions.append(f"#[derive({traits})] struct P{i}(u32);")
+        operations.append(f"""
+    let value = P{i}(x + {i});
+    let next = value;
+    sum += next.0 + value.0;""")
+    return "\n".join(definitions) + f"""
+#[inline(never)]
+fn check_moves(x: u32) -> u32 {{
+    let mut sum = {change};
+    {''.join(operations)}
+    sum
+}}
+#[test]
+fn answer() {{
+    let expected = std::env::var("EXPECTED").unwrap().parse::<u32>().unwrap();
+    assert_eq!(check_moves(std::hint::black_box(7)), expected);
+    assert_eq!(env!("COPY_TAG"), std::env::var("COPY_TAG").unwrap());
+}}
+"""
+
+
+def counters(log, mode):
+    results = {}
+    for name, runs, reused, audited in re.findall(
+            r"skyforge: green query=(\w+) runs=(\d+) reused=(\d+) audited=(\d+)", log):
+        assert name not in results, log
+        results[name] = dict(runs=int(runs), reused=int(reused), audited=int(audited))
+    if mode == "off":
+        assert not results, log
+    else:
+        assert set(results) == {"is_copy_raw", "is_sized_raw", "is_freeze_raw", "is_unpin_raw"}, log
+        for row in results.values():
+            assert row["audited"] <= row["runs"], log
+            assert not row["reused" if mode == "audit" else "audited"], log
+    return results
+
+
+def probe(root, args):
+    driver = args.driver.resolve()
+    store = root / "queries"
+    base = dict(environment(), SKYFORGE_FRONTEND_DIR=str(store), SKYFORGE_SESSION_DRIVER="1",
+                SKYFORGE_BACKEND_JOBS="1", SKYFORGE_LLD_JOBS="1", RUST_TEST_THREADS="1",
+                CARGO_PRIMARY_PACKAGE="1", CARGO_CRATE_NAME="green_probe")
+    command = [driver, "--test", "lib.rs", "--edition=2021", "--crate-name", "green_probe",
+               "-Cincremental=target/frontend-v1/unit", "-Cmetadata=green", "-Ccodegen-units=4",
+               "--out-dir", "target"]
+
+    def compile_one(case, copy, mode, edit, *, restored=False, invalid=False):
+        tree = root / copy
+        (tree / "target").mkdir(parents=True, exist_ok=True)
+        (tree / "lib.rs").write_text(source(args.types, edit, invalid), encoding="utf-8")
+        exe = tree / "target" / ("green_probe" + SUFFIX)
+        exe.unlink(missing_ok=True)
+        expected = edit + 2 * sum(range(7, 7 + args.types))
+        env = dict(base, SKYFORGE_GREEN=mode, COPY_TAG=f"{copy}-{edit}", EXPECTED=str(expected))
+        ms, log = run(command, tree, env, success=not invalid)
+        assert ("semantic restored=1" in log) == restored, log
+        assert "frontend flight=" not in log, log
+        if invalid:
+            assert "E0382" in log and not exe.exists(), log
+        else:
+            run([exe], tree, env, required_stdout="test result: ok. 1 passed")
+        rows = counters(log, mode)
+        if mode != "off" and not invalid:
+            metric = "audited" if mode == "audit" else "reused"
+            assert rows["is_copy_raw"][metric] > 0, log
+        print(json.dumps(dict(case=case, mode=mode, wall_ms=ms, restored=restored,
+                              invalid=invalid, providers=rows)), flush=True)
+
+    # Prime with the optimization off. The only shared inputs are files
+    # rustc already wrote, with no per-predicate sidecar or election wait.
+    compile_one("producer", "donor", "off", 0)
+    files = [f for f in store.rglob("*") if f.is_file()]
+    assert sorted(f.name for f in files) == ["dep-graph.bin", "query-cache.bin"], files
+    before = {p: hashlib.sha256(p.read_bytes()).digest() for p in files}
+    compile_one("control", "stock", "off", 1, restored=True)
+    compile_one("audit", "audit", "audit", 1, restored=True)
+    if args.parallel:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            peer = pool.submit(compile_one, "peer", "peer", "1", 1, restored=True)
+            warm = pool.submit(compile_one, "warm", "donor", "1", 2)
+            peer.result()
+            warm.result()
+    else:
+        compile_one("peer", "peer", "1", 1, restored=True)
+        compile_one("warm", "donor", "1", 2)
+    compile_one("invalid_peer", "bad", "1", 3, restored=True, invalid=True)
+    compile_one("invalid_warm", "peer", "1", 3, invalid=True)
+    compile_one("repaired", "peer", "1", 4)
+    assert before == {p: hashlib.sha256(p.read_bytes()).digest()
+                      for p in store.rglob("*") if p.is_file()}
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--driver", type=Path, default=FOLDER / ("skyforge-rustc" + SUFFIX))
+    parser.add_argument("--types", type=int, default=32)
+    parser.add_argument("--cpus", type=int, nargs="+")
+    parser.add_argument("--parallel", action="store_true", help="overlap the donor edit and peer")
+    options = parser.parse_args()
+    if not 4 <= options.types <= 256:
+        parser.error("use 4 to 256 types")
+    limit_cpus(options.cpus)
+    with tempfile.TemporaryDirectory() as tmp:
+        probe(Path(tmp), options)

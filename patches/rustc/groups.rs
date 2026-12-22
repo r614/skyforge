@@ -5,7 +5,7 @@ use super::*;
 use crate::layout::{self, NAMED};
 #[cfg(target_os = "linux")]
 const NAMED: &str = "skyforge-groups-v2.bin";
-use rustc_middle::dep_graph::{DepNode, WorkProductId, WorkProductMap};
+use rustc_middle::dep_graph::{DepNode, WorkProduct, WorkProductId, WorkProductMap};
 #[cfg(windows)]
 use std::collections::BTreeMap;
 use std::env;
@@ -61,6 +61,16 @@ fn byte_len(inputs: usize, groups: usize, named: bool) -> usize {
     MAGIC.len() + 4 + 2 * (inputs + groups) + if named { inputs * NAME } else { 0 }
 }
 
+// A recorded merge plan implies a full partition. The remaining objects
+// must fit both the absolute and fractional limits used by reserve().
+fn group_cap(total: usize, dedicated: usize) -> Option<usize> {
+    (dedicated <= isolation::FAMILY_LIMIT.min(total / 4)).then(|| total - dedicated)
+}
+
+pub fn is_family(name: &str) -> bool {
+    isolation::family_key(name).is_some()
+}
+
 // Check the entire partition before mutating any compiler state. Every
 // input must occur exactly once. The proposed group names must reproduce
 // rustc's own previous work-product names, including all unmerged units.
@@ -74,17 +84,24 @@ fn read<'tcx>(
 ) -> Option<(Vec<Vec<u16>>, Changes)> {
     let old = tcx.incr_comp_session?.old_session_directory.as_ref()?;
     let products = tcx.dep_graph.previous_work_products();
-    if products.len() != tcx.sess.codegen_units().as_usize() {
+    // An rlib's separate metadata work product consumes no codegen unit.
+    // Subtract only the exact rustc-defined key and name.
+    let metadata = WorkProduct::METADATA_WORKPRODUCT_CGU_NAME;
+    let has_metadata = products
+        .get(&WorkProductId::from_cgu_name(metadata))
+        .is_some_and(|wp| wp.cgu_name == metadata);
+    let codegen_count = products.len() - usize::from(has_metadata);
+    if codegen_count != tcx.sess.codegen_units().as_usize() {
         return None;
     }
     // Dedicated function objects live outside the merge plan. Check each
     // identity before subtracting it from the prior group's count.
     let dedicated = products.items().filter(|(id, wp)| {
-        isolation::family_key(&wp.cgu_name).is_some()
+        is_family(&wp.cgu_name)
             && **id == WorkProductId::from_cgu_name(&wp.cgu_name)
     }).count();
-    let previous_cap = products.len() - dedicated;
-    if previous_cap.abs_diff(cap) > 4 {
+    let previous_cap = group_cap(codegen_count, dedicated)?;
+    if previous_cap.abs_diff(cap) > isolation::FAMILY_LIMIT {
         return None;
     }
     let local = hint(old.join(if named { NAMED } else { FILE }));
@@ -139,11 +156,24 @@ fn read<'tcx>(
 /// remain stable even when rustc's hash of all group members changes.
 #[cfg(windows)]
 pub(crate) fn anchors(bytes: &[u8], products: &WorkProductMap) -> Option<BTreeMap<String, String>> {
+    // Dedicated objects never enter the merge plan. Verify them against
+    // rustc's completed map and let each keep its own stable name.
+    let dedicated = products
+        .items()
+        .map(|(_, wp)| wp.cgu_name.as_str())
+        .filter(|name| is_family(name))
+        .into_sorted_stable_ord();
+    let cap = group_cap(products.len(), dedicated.len())?;
     let mut result = BTreeMap::new();
-    decode(bytes, &[], true, products, products.len(), |key, first| {
+    for name in dedicated {
+        let id = WorkProductId::from_cgu_name(name);
+        products.get(&id).filter(|wp| wp.cgu_name == name)?;
+        result.insert(name.to_owned(), name.to_owned());
+    }
+    decode(bytes, &[], true, products, cap, |key, first| {
         result.insert(key.to_owned(), first.to_owned());
     })?;
-    Some(result)
+    (result.len() == products.len()).then_some(result)
 }
 
 #[cfg(windows)]
@@ -151,8 +181,13 @@ pub(crate) fn original_names(
     bytes: &[u8],
     units: usize,
 ) -> Option<std::collections::BTreeSet<String>> {
+    // The journal asks before all work products exist. A bounded layout
+    // can suggest which ordinary objects need temporary names. anchors()
+    // still verifies the real map before assigning any name.
+    let recorded = u16::from_le_bytes(bytes.get(10..12)?.try_into().ok()?) as usize;
+    let cap = group_cap(units, units.checked_sub(recorded)?)?;
     let mut names = std::collections::BTreeSet::new();
-    parse(bytes, &[], true, units, |key, _| {
+    parse(bytes, &[], true, cap, |key, _| {
         names.insert(key.to_owned());
         Some(())
     })?;
@@ -167,20 +202,29 @@ pub(crate) fn link_names(
     baseline: &[u8],
     current: &BTreeMap<String, String>,
 ) -> Option<BTreeMap<String, String>> {
+    let dedicated = current.keys().filter(|key| is_family(key)).count();
+    let cap = group_cap(current.len(), dedicated)?;
     let mut by_root = BTreeMap::new();
-    parse(baseline, &[], true, current.len(), |key, first| {
+    parse(baseline, &[], true, cap, |key, first| {
         by_root.insert(first.to_owned(), key.to_owned());
         Some(())
     })?;
     let mut mapped = BTreeMap::new();
     for (key, first) in current {
+        if is_family(key) {
+            if key != first {
+                return None;
+            }
+            mapped.insert(key.clone(), key.clone());
+            continue;
+        }
         let alias = by_root.remove(first)?;
         if alias != *key && current.contains_key(&alias) {
             return None;
         }
         mapped.insert(key.clone(), alias);
     }
-    Some(mapped)
+    by_root.is_empty().then_some(mapped)
 }
 
 fn decode<'a>(

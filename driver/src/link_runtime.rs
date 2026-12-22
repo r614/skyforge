@@ -4,6 +4,7 @@ extern crate rustc_ast;
 extern crate rustc_crate_store;
 extern crate sha2;
 
+#[cfg(windows)]
 #[path = "link_import.rs"]
 pub(super) mod import;
 
@@ -34,6 +35,14 @@ const ID: &str = env!("SKYFORGE_COMPILER_ID");
 
 fn runtime_name() -> String {
     format!("sf_test_v2_{}", &ID[..16])
+}
+
+fn library(name: &str) -> String {
+    if cfg!(windows) {
+        format!("{name}.dll")
+    } else {
+        format!("lib{name}.so")
+    }
 }
 
 type Formats = for<'tcx> fn(TyCtxt<'tcx>, ()) -> Arc<Dependencies>;
@@ -75,7 +84,7 @@ pub(super) fn configure(config: &mut Config, trace: bool) {
     };
     // Cargo must re-evaluate a harness when its runtime disappears, and
     // returning to ordinary Cargo must restore standard linking.
-    let deployed = out.join(format!("{name}.dll"));
+    let deployed = out.join(library(&name));
     let prior = config.track_state.take();
     config.track_state = Some(Box::new(move |sess| {
         if let Some(track) = prior {
@@ -215,7 +224,7 @@ pub(crate) fn attach(info: &mut CrateInfo) {
             };
             if source.dylib.is_none() {
                 if let Some(rlib) = &source.rlib {
-                    let dll = rlib.with_file_name(format!("{name}.dll"));
+                    let dll = rlib.with_file_name(library(&name));
                     Arc::make_mut(source).dylib = Some(dll);
                 }
             }
@@ -226,16 +235,16 @@ pub(crate) fn attach(info: &mut CrateInfo) {
 
 fn prepare(name: &str, out: &Path) -> io::Result<PathBuf> {
     let dir = env::current_exe()?.with_file_name(name);
-    let dll = dir.join(format!("{name}.dll"));
+    let dll = dir.join(library(name));
     let rlib = dir.join(format!("lib{name}.rlib"));
-    let import = dir.join(format!("{name}.dll.lib"));
+    let import = cfg!(windows).then(|| dir.join(format!("{name}.dll.lib")));
     let manifest = fs::read_to_string(dir.join("manifest"))?;
     let mut fields = manifest.lines();
     let invalid = || io::Error::other("invalid test runtime");
     if fields.next() != Some(ID) {
         return Err(invalid());
     }
-    for path in [&rlib, &import, &dll] {
+    for path in [&rlib].into_iter().chain(import.iter()).chain([&dll]) {
         let data = fs::read(path)?;
         if fields.next() != Some(&format!("{:x}", Sha256::digest(&data))) {
             return Err(invalid());

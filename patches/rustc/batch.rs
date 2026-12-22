@@ -429,7 +429,10 @@ pub(super) fn join(
             || env::var_os("SKYFORGE_SESSION_TRACE").is_some()
         {
             if borrowed {
-                eprintln!("skyforge: measurements borrowed_objects={}", kept.modules.len());
+                eprintln!(
+                    "skyforge: measurements borrowed_objects={}",
+                    kept.modules.len()
+                );
             }
             if !plan.slots
                 && matches!(
@@ -620,17 +623,15 @@ impl WriteBackendMethods for Batch {
             let journal = digest && stage.as_deref() == Ok("journal");
             let mode = env::var("SKYFORGE_BATCH_CGU");
             let slots = journal && mode.as_deref() == Ok("slots");
-            let pool = if !digest
-                && mode.as_deref() == Ok("borrow")
-                && copies.len() <= 512
-                && c.output_filenames.temp_path_for_cgu(OutputType::Object, "probe").is_absolute()
-            {
+            let pool = if !digest && mode.as_deref() == Ok("borrow") && copies.len() <= 512 {
                 stage::kept::Pool::borrow(
                     c.old_incr_comp_session_dir.as_deref().unwrap(),
+                    &c.output_filenames
+                        .temp_path_for_cgu(OutputType::Object, "probe"),
                     crate::views::local_ntfs,
                 )
             } else if slots || (direct || journal) && mode.as_deref() == Ok("retain") {
-                stage::kept::Pool::open(crate::views::local_ntfs, slots)
+                stage::kept::Pool::open(crate::views::local_ntfs, slots, direct)
             } else {
                 None
             };

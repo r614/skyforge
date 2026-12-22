@@ -13,7 +13,7 @@ use std::{
 // Only limits the extra inspection. Larger files still go to the compiler.
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
 
-pub(crate) fn cargo_file<T: AsRef<OsStr> + From<String>>(args: &[T]) -> Option<Vec<T>> {
+pub fn cargo_file<T: AsRef<OsStr> + From<String>>(args: &[T]) -> Option<Vec<T>> {
     let [file] = args else { return None };
     let path = Path::new(file.as_ref().to_str()?.strip_prefix('@')?);
     let id = path.file_name()?.to_str()?.strip_prefix("cargo-argfile.")?;

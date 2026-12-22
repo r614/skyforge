@@ -43,7 +43,7 @@ pub(crate) fn enabled() -> bool {
 // remapping. Give independent share builds the same *relative* directory
 // under their own targets. Cargo can rebase fingerprints across checkouts,
 // so never accept a moved, pre-existing or redirected target on faith.
-pub(crate) fn shared_output(ws: &Workspace<'_>, name: &str) -> Option<String> {
+pub(crate) fn shared_output(ws: &Workspace<'_>, name: &str, development: bool) -> Option<String> {
     use std::fs::{self, File};
     use std::io::Write;
     use std::path::{Component, Path};
@@ -65,9 +65,15 @@ pub(crate) fn shared_output(ws: &Workspace<'_>, name: &str) -> Option<String> {
     {
         return None;
     }
-    let hash = blake3::hash(relative.as_os_str().as_encoded_bytes());
+    let mut hash = blake3::Hasher::new();
+    if development {
+        // All MSVC development profiles use one short parent. Preserve
+        // the runtime and registry profile distinction in the leaf.
+        hash.update(name.as_bytes()).update(&[0]);
+    }
+    let hash = hash.update(relative.as_os_str().as_encoded_bytes()).finalize();
     let suffix = format!("s-{}", &hash.to_hex()[..32]);
-    let parent = target.join(name);
+    let parent = target.join(if development { "skyforge-dev" } else { name });
     let dir = parent.as_path_unlocked().join(&suffix);
     let owner = dir.join(".skyforge-owner");
     let key = blake3::hash(manifest.as_os_str().as_encoded_bytes());
@@ -78,6 +84,9 @@ pub(crate) fn shared_output(ws: &Workspace<'_>, name: &str) -> Option<String> {
             .write_all(key.as_bytes())
             .ok()?,
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            if !dir.symlink_metadata().ok()?.is_dir() {
+                return None;
+            }
             let info = owner.symlink_metadata().ok()?;
             if !info.is_file()
                 || info.len() != 32

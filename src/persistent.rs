@@ -115,7 +115,10 @@ use process::Child as Host;
 
 // Only fall back before dispatch. An ambiguous response after sending the
 // request is an error, never permission to run a build script twice.
-pub fn try_run(args: &[OsString]) -> Option<io::Result<ExitCode>> {
+pub fn try_run<T>(
+    args: &[OsString],
+    reserve: fn(&mut Command) -> T,
+) -> Option<io::Result<ExitCode>> {
     if !enabled(args) || !runtime::prepared() {
         return None;
     }
@@ -145,10 +148,15 @@ pub fn try_run(args: &[OsString]) -> Option<io::Result<ExitCode>> {
         Err(_) => return None,
     };
     let root = root().ok()?;
-    Some(run(args, cmd, root))
+    Some(run(args, cmd, root, reserve))
 }
 
-fn run(args: &[OsString], cmd: Command, root: PathBuf) -> io::Result<ExitCode> {
+fn run<T>(
+    args: &[OsString],
+    cmd: Command,
+    root: PathBuf,
+    reserve: fn(&mut Command) -> T,
+) -> io::Result<ExitCode> {
     let prefix = format!("{}-", key(args, &cmd)?);
     // An atomic rename claims exactly one idle process. Concurrent callers
     // use a fresh foreground invocation instead of racing the same pipe.
@@ -197,11 +205,13 @@ fn run(args: &[OsString], cmd: Command, root: PathBuf) -> io::Result<ExitCode> {
     // exceed it. An occupied process never blocks another client's ticket.
     if busy || live >= 2 {
         // This command owns the caller's console and can run tests directly.
-        return Ok(crate::exit(
-            runtime::persistent_session(args, false)?
-                .env("SKYFORGE_INTERNAL_ONCE", "1")
-                .status()?,
-        ));
+        if variable("SKYFORGE_TRACE").is_some() {
+            eprintln!("skyforge: prepared session running once busy={busy} live={live}");
+        }
+        let mut cmd = runtime::persistent_session(args, false)?;
+        cmd.env("SKYFORGE_INTERNAL_ONCE", "1");
+        let _owner = reserve(&mut cmd);
+        return Ok(crate::exit(cmd.status()?));
     }
     let nonce = format!("{:016x}", fingerprint((process::id(), SystemTime::now())));
     #[cfg(windows)]
@@ -276,7 +286,11 @@ fn receive(
     }
 }
 
-pub fn host(nonce: &OsStr, args: &[OsString]) -> io::Result<ExitCode> {
+pub fn host<T>(
+    nonce: &OsStr,
+    args: &[OsString],
+    reserve: impl FnOnce(&mut Command) -> T,
+) -> io::Result<ExitCode> {
     let nonce = nonce
         .to_str()
         .ok_or_else(|| io::Error::other("invalid nonce"))?;
@@ -290,6 +304,9 @@ pub fn host(nonce: &OsStr, args: &[OsString]) -> io::Result<ExitCode> {
         // after computing the rendezvous key shared by all clients.
         cmd.env("SKYFORGE_CHECKPOINT_SESSION", nonce);
     }
+    // Session-private resources must live until Cargo and its workers
+    // exit. Their identities cannot participate in client rendezvous.
+    let _owner = reserve(&mut cmd);
     fs::create_dir(&dir)?;
     let result = serve(&dir, &mut cmd);
     let _ = fs::remove_dir_all(&dir);

@@ -436,8 +436,15 @@ fn session_command(
     prepend(&mut cmd, "DYLD_LIBRARY_PATH", [sysroot.join("lib")])?;
     #[cfg(all(unix, not(target_os = "macos")))]
     prepend(&mut cmd, "LD_LIBRARY_PATH", [sysroot.join("lib")])?;
-    let split = cfg!(all(windows, target_arch = "x86_64", target_env = "msvc"))
-        && variable("SKYFORGE_TEST_RUNTIME").is_none_or(|v| v == "1");
+    let split = if cfg!(all(windows, target_arch = "x86_64", target_env = "msvc")) {
+        variable("SKYFORGE_TEST_RUNTIME").is_none_or(|v| v == "1")
+    } else {
+        cfg!(all(
+            target_os = "linux",
+            target_arch = "x86_64",
+            target_env = "gnu"
+        )) && variable("SKYFORGE_TEST_RUNTIME").as_deref() == Some(OsStr::new("1"))
+    };
     cmd.args(["test", "--skyforge-session"])
         .args(&args[1..])
         .env_remove("RUSTC_BOOTSTRAP")

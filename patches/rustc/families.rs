@@ -3,18 +3,37 @@
 //! their common body normally invalidates all of them. Names are placement
 //! hints only. Rustc still validates the complete CGU and ThinLTO imports.
 use super::*;
+use rustc_data_structures::{fingerprint::Fingerprint, stable_hash::StableHasher};
+use std::hash::Hasher;
 
 const PREFIX: &str = "sff1";
-const LIMIT: usize = 4;
+pub(in super::super) const LIMIT: usize = 4;
 // Avoid adding object and ThinLTO traffic to already small partitions.
 const MIN_ROOTS: usize = 64;
 
 pub(in super::super) fn family_key(name: &str) -> Option<u128> {
     let digits = name.strip_prefix(PREFIX)?;
-    if digits.len() != 32 {
+    if digits.len() != 32
+        || !digits
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
         return None;
     }
     u128::from_str_radix(digits, 16).ok()
+}
+
+// A default trait method can be instantiated in several source modules,
+// and an upstream generic can be instantiated in several consumer crates.
+// Keep these placements distinct even when the definition is the same.
+// No checkout path, crate number or MIR body enters this placement hint.
+fn placement(tcx: TyCtxt<'_>, home: Symbol, id: DefId) -> u128 {
+    let mut hasher = StableHasher::new();
+    hasher.write(&tcx.stable_crate_id(LOCAL_CRATE).as_u64().to_le_bytes());
+    hasher.write(&tcx.def_path_hash(id).0.to_le_bytes());
+    hasher.write(home.as_str().as_bytes());
+    let hash: Fingerprint = hasher.finish();
+    u128::from_le_bytes(hash.to_le_bytes())
 }
 
 struct Candidate {
@@ -22,6 +41,12 @@ struct Candidate {
     id: DefId,
     key: u128,
     retained: bool,
+}
+
+impl Candidate {
+    fn priority(&self) -> (bool, u128, usize) {
+        (!self.retained, self.key, self.index)
+    }
 }
 
 pub(in super::super) fn reserve<'tcx>(
@@ -58,28 +83,37 @@ pub(in super::super) fn reserve<'tcx>(
     {
         return Vec::new();
     }
-    // Limit displacement at a full partition. Grow by at most one merge
-    // per edit and leave at least three quarters of the budget to rustc.
+    // Keep established placements when adding one module consumes the
+    // last free slots. Once ordinary units need merging, reserve at most
+    // one quarter of the requested units for dedicated objects.
     let single = mode.as_deref() == Ok("single");
-    let budget = if units.len() >= cap {
-        if cap < 4 {
-            return Vec::new();
-        }
-        (cap / 4).min(LIMIT).min(previous.len() + 1)
+    let free = cap.saturating_sub(units.len());
+    let merged_limit = (cap / 4).min(LIMIT);
+    let normal = if free == 0 {
+        merged_limit.min(previous.len() + 1)
     } else {
-        (cap - units.len()).min(LIMIT)
+        free.min(LIMIT).max(previous.len().min(merged_limit))
     };
-    let budget = if single { 1 } else { budget };
+    if normal == 0 {
+        return Vec::new();
+    }
+    // Rebuilding a large home twice for simultaneous edits is expensive.
+    // Only two local definitions from that same primary home can share
+    // the first rebuild. Other homes still grow one slot at a time.
+    let pair = free == 0
+        && normal < merged_limit
+        && automatic
+        && !single
+        && env::var_os("CARGO_PRIMARY_PACKAGE").as_deref() == Some("1".as_ref());
+    let budget = if single { 1 } else { normal + usize::from(pair) };
     let entry = tcx.entry_fn(()).map(|(id, _)| id);
     let mut candidates = Vec::new();
     for (index, unit) in units.iter().enumerate() {
         if unit.items().len() < 2 {
             continue;
         }
-        // A retained placement and a new red definition can belong to
-        // the same original unit. Keep both without collecting every
-        // dirty monomorphization in large builds.
-        let mut best: Option<Candidate> = None;
+        // Multiple edits can share a home. Keep at most the budget's
+        // best distinct definitions per home, independent of item order.
         let start = candidates.len();
         let can_split = !automatic || unit.items().len() > MIN_ROOTS;
         if !can_split && previous.is_empty() {
@@ -95,13 +129,24 @@ pub(in super::super) fn reserve<'tcx>(
             if data.inlined || Some(id) == entry || data.linkage != Linkage::External {
                 continue;
             }
-            let key = u128::from_le_bytes(tcx.def_path_hash(id).0.to_le_bytes());
+            let key = placement(tcx, unit.name(), id);
             let retained = previous.binary_search(&key).is_ok();
+            let candidate = Candidate {
+                index,
+                id,
+                key,
+                retained,
+            };
+            let Err(slot) = candidates[start..]
+                .binary_search_by_key(&candidate.priority(), Candidate::priority)
+            else {
+                continue;
+            };
+            if slot >= budget {
+                continue;
+            }
             if !retained {
-                if !can_split
-                    || candidates.len() - start >= budget
-                    || best.as_ref().is_some_and(|b| b.key <= key)
-                {
+                if !can_split {
                     continue;
                 }
                 let node = DepNode::construct(
@@ -121,29 +166,25 @@ pub(in super::super) fn reserve<'tcx>(
             {
                 continue;
             }
-            let candidate = Candidate {
-                index,
-                id,
-                key,
-                retained,
-            };
-            if !retained {
-                best = Some(candidate);
-            } else if !candidates[start..].iter().any(|c: &Candidate| c.key == key) {
-                candidates.push(candidate);
+            if candidates.len() - start == budget {
+                candidates.pop();
             }
-        }
-        if candidates.len() - start < budget {
-            candidates.extend(best);
+            candidates.insert(start + slot, candidate);
         }
     }
-    candidates.sort_unstable_by_key(|c| (!c.retained, c.key, c.index));
+    candidates.sort_unstable_by_key(Candidate::priority);
     let mut reserved = Vec::new();
     let mut retained = 0;
     let mut instances = 0;
+    let mut partner = None;
     for c in candidates {
-        if reserved.len() == budget {
+        // When crossing the free-slot boundary, only existing objects
+        // can justify an extra merge. Retained candidates sort first.
+        if reserved.len() == budget || (free > 0 && reserved.len() >= free && !c.retained) {
             break;
+        }
+        if reserved.len() == normal && (!c.id.is_local() || partner != Some(c.index)) {
+            continue;
         }
         let name = Symbol::intern(&format!("{PREFIX}{:032x}", c.key));
         if units
@@ -160,6 +201,9 @@ pub(in super::super) fn reserve<'tcx>(
         };
         if let Some((new, count)) = split(cx, &mut units[c.index], c.id, name, minimum) {
             reserved.push(new);
+            if pair && reserved.len() == normal && !c.retained && c.id.is_local() {
+                partner = Some(c.index);
+            }
             retained += usize::from(c.retained);
             instances += count;
         }

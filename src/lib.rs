@@ -1,5 +1,7 @@
 #![deny(unsafe_code)]
 mod args;
+#[doc(hidden)]
+pub use args::cargo_file as inspect_cargo_args;
 mod benchmark;
 mod broker;
 mod config;
@@ -13,7 +15,7 @@ mod runtime;
 mod share;
 #[cfg(any(windows, target_os = "linux"))]
 #[doc(hidden)]
-pub use share::SessionHistory;
+pub use share::{validate_pinned_frame, ColdBaseline, SessionHistory};
 mod storage;
 use std::{
     env,
@@ -23,6 +25,9 @@ use std::{
     path::Path,
     process::{self, Command, ExitCode, ExitStatus},
 };
+#[cfg(windows)]
+#[doc(hidden)]
+pub use storage::local_ntfs;
 
 const HELP: &str = "cargo skyforge <cargo-command> [arguments...]
 cargo skyforge status
@@ -86,7 +91,7 @@ fn schedule(cargo: &mut Command) -> io::Result<bool> {
     Ok(true)
 }
 
-fn subcommand(args: &[OsString]) -> io::Result<ExitCode> {
+fn subcommand<T>(args: &[OsString], reserve: fn(&mut Command) -> T) -> io::Result<ExitCode> {
     match args.first().and_then(|v| v.to_str()) {
         None | Some("help" | "-h" | "--help") => {
             if runtime::bundled() {
@@ -139,7 +144,7 @@ fn subcommand(args: &[OsString]) -> io::Result<ExitCode> {
         _ => {}
     }
     if args[0] == "test" || args[0] == "share" {
-        if let Some(result) = persistent::try_run(args) {
+        if let Some(result) = persistent::try_run(args, reserve) {
             return result;
         }
     }
@@ -256,7 +261,7 @@ fn session_args(args: &[OsString], detached: bool) -> bool {
             Some("--frozen") => frozen = true,
             Some("--locked") => locked = true,
             Some("--offline") => offline = true,
-            Some("--test") => {
+            Some("--test" | "--bin" | "--package" | "-p") => {
                 if !flags.next().and_then(|a| a.to_str()).is_some_and(|s| {
                     !s.is_empty()
                         && !s.starts_with('-')
@@ -299,6 +304,11 @@ fn automatic_sessions_keep_interactive_repeat_frozen_and_reject_unknown_options(
     assert!(session_args(&["test".into(), "--frozen".into()], false));
     assert!(!eligible("test -- --frozen"));
     assert!(eligible("test --frozen --test integration_suite --no-run"));
+    assert!(eligible("test -p tools --bin rg --release --no-run"));
+    assert!(eligible("test --package core-utils --lib"));
+    assert!(!eligible("test --bin --no-run"));
+    assert!(!eligible("test -p other:0.1"));
+    assert!(!eligible("test --bin *"));
     assert!(!eligible("test --frozen --test --no-run"));
     assert!(!eligible("test --frozen --target my-target"));
 }
@@ -341,8 +351,7 @@ fn cache_gate(args: &[OsString], wrapper: Option<&OsStr>) -> u64 {
 
 fn links_executable(args: &[impl AsRef<OsStr>]) -> bool {
     let executable = args.iter().any(|a| a.as_ref() == "--test")
-        || (value(args, "--crate-type") == Some(OsStr::new("bin"))
-            && value(args, "--crate-name") != Some(OsStr::new("build_script_build")));
+        || (value(args, "--crate-type") == Some(OsStr::new("bin")) && !build_script(args));
     executable
         && args.iter().any(|arg| {
             arg.as_ref()
@@ -350,6 +359,11 @@ fn links_executable(args: &[impl AsRef<OsStr>]) -> bool {
                 .and_then(|a| a.strip_prefix("--emit="))
                 .is_some_and(|list| list.split(',').any(|kind| kind == "link"))
         })
+}
+
+fn build_script(args: &[impl AsRef<OsStr>]) -> bool {
+    value(args, "--crate-name")
+        .is_some_and(|name| name.as_encoded_bytes().starts_with(b"build_script_"))
 }
 
 /// The opt-in compiler can take the same lease without a wrapper process.
@@ -613,22 +627,31 @@ fn wrapper(compiler: &OsStr, original: &[OsString]) -> io::Result<ExitCode> {
     result.map(exit)
 }
 
-fn run() -> io::Result<ExitCode> {
+fn run<T>(reserve: fn(&mut Command) -> T) -> io::Result<ExitCode> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     match args.first().and_then(|s| s.to_str()) {
-        Some("--skyforge-host") if args.len() >= 3 => persistent::host(&args[1], &args[2..]),
+        Some("--skyforge-host") if args.len() >= 3 => {
+            persistent::host(&args[1], &args[2..], reserve)
+        }
         Some("--skyforge-broker") => {
             broker::serve()?;
             Ok(ExitCode::SUCCESS)
         }
-        Some("skyforge") => subcommand(&args[1..]),
-        _ if runtime::direct() => subcommand(&args),
-        None | Some("--version" | "-V" | "-h" | "--help") => subcommand(&args),
+        Some("skyforge") => subcommand(&args[1..], reserve),
+        _ if runtime::direct() => subcommand(&args, reserve),
+        None | Some("--version" | "-V" | "-h" | "--help") => subcommand(&args, reserve),
         _ => wrapper(&args[0], &args[1..]),
     }
 }
 pub fn main() -> ExitCode {
-    run().unwrap_or_else(|e| {
+    prepared_main(|_| ())
+}
+
+/// Let the native launcher attach resources owned by the process that
+/// actually spawns Cargo, including a one-shot foreground build.
+#[doc(hidden)]
+pub fn prepared_main<T>(reserve: fn(&mut Command) -> T) -> ExitCode {
+    run(reserve).unwrap_or_else(|e| {
         eprintln!("skyforge: {e}");
         ExitCode::FAILURE
     })

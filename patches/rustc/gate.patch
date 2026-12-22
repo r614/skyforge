@@ -84,7 +84,7 @@ diff --git a/driver/src/main.rs b/driver/src/main.rs
 @@ -380,6 +395,7 @@
          info: &CrateInfo,
      ) -> (CompiledModules, WorkProductMap) {
-         let start = Instant::now();
+         let start = self.before_join(sess, incr);
 +        let (work, _slot) = gate::split(work);
          let mut names = rustc_interface::stage::DigestInputs::default();
          let mut result = if batch::handles(&*work) {

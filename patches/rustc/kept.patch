@@ -32,7 +32,7 @@ diff --git a/driver/src/main.rs b/driver/src/main.rs
          if self.incremental_link {
              rustc_interface::stage::anchor(
 -                sess, incr, outputs, info, &mut result.0, &result.1, names, link::move_if_vacant,
-+                sess, incr, outputs, info, &mut result.0, &result.1, names, &mut kept, link::move_if_vacant,
++                sess, incr, outputs, info, &mut result.0, &result.1, names, &mut kept, views::local_ntfs, link::move_if_vacant,
              );
          }
 +        if kept.active() {
@@ -124,7 +124,7 @@ diff --git a/driver/src/link.rs b/driver/src/link.rs
 diff --git a/driver/src/link_import.rs b/driver/src/link_import.rs
 --- a/driver/src/link_import.rs
 +++ b/driver/src/link_import.rs
-@@ -63,7 +63,17 @@
+@@ -63,7 +63,20 @@
      {
          return None;
      }
@@ -132,7 +132,10 @@ diff --git a/driver/src/link_import.rs b/driver/src/link_import.rs
 +    // All regular objects can be retained. Their names belong to a
 +    // pool, but the import library must stay in the output directory.
 +    let stage;
-+    let out = if let Some(path) = &modules.modules.first()?.object {
++    let original = rustc_interface::stage::original_output();
++    let out = if let Some(out) = original.as_deref() {
++        out
++    } else if let Some(path) = &modules.modules.first()?.object {
 +        path.parent()?
 +    } else if rustc_interface::stage::digest_reserved() {
 +        stage = rustc_interface::stage::current()?;

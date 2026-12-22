@@ -15,6 +15,11 @@ def limit_cpus(cpus):
     # Scope only the probe and inherited children. Never change the shell,
     # priority or the machine's power policy. CPU numbers are host-specific.
     if cpus:
+        if hasattr(os, "sched_getaffinity"):
+            if not set(cpus) <= os.sched_getaffinity(0):
+                raise ValueError("pick logical CPUs from the current affinity mask")
+            os.sched_setaffinity(0, cpus)
+            return
         import psutil
         process = psutil.Process()
         if not set(cpus) <= set(process.cpu_affinity()):

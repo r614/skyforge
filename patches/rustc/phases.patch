@@ -100,12 +100,12 @@ diff --git a/driver/src/main.rs b/driver/src/main.rs
                  "skyforge: backend join_us={} modules={} current_products={}",
 @@ -413,6 +415,7 @@
          let start = Instant::now();
-         let slot = acquire_link(self.link.as_deref());
+         let slot = acquire_link(self.link.as_deref(), published);
          let linking = Instant::now();
 +        rustc_interface::phases::mark("admitted");
-         #[cfg(all(windows, target_env = "msvc", target_arch = "x86_64"))]
-         if sess.opts.test && env::var_os("SKYFORGE_TEST_RUNTIME").as_deref() == Some("1".as_ref()) {
-             link::runtime::attach(&mut info);
+         #[cfg(all(
+             target_arch = "x86_64",
+             any(
 @@ -423,11 +426,13 @@
              modules
          };

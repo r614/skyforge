@@ -251,15 +251,15 @@ fn receive(mut s: TcpStream, id: u64, tx: Sender<Event>) -> io::Result<()> {
         return Ok(());
     }
     let profile = matches!(buf[4], b'j' | b'l');
-    if !profile && !matches!(buf[4], b'J' | b'L' | b'B' | b'C' | b'P') {
+    if !profile && !matches!(buf[4], b'J' | b'L' | b'B' | b'C' | b'P' | b'F') {
         return Ok(());
     }
     let key = u64::from_be_bytes(buf[13..].try_into().unwrap());
     let job = Job {
         id,
-        heavy: matches!(buf[4], b'L' | b'l' | b'B' | b'P'),
-        phase: buf[4] == b'P',
-        seed: matches!(buf[4], b'C' | b'B'),
+        heavy: matches!(buf[4], b'L' | b'l' | b'B' | b'P' | b'F'),
+        phase: matches!(buf[4], b'P' | b'F'),
+        seed: matches!(buf[4], b'C' | b'B' | b'F'),
         owner: u64::from_be_bytes(buf[5..13].try_into().unwrap()),
         key: if profile { 0 } else { key },
         profile: if profile { key } else { 0 },
@@ -289,6 +289,32 @@ fn receive(mut s: TcpStream, id: u64, tx: Sender<Event>) -> io::Result<()> {
 // another slot here deadlocks when every running compiler is ready to link.
 fn active(running: &[Job]) -> usize {
     running.iter().filter(|j| !j.phase).count()
+}
+
+// An F request is a regular link request plus a hint that rustc has
+// finalized the seed. It must never queue behind its own compiler. Only
+// the cold exclusion ends here. Both CPU and link budgets still apply.
+fn phase_ready(phase: &mut Job, running: &mut [Job]) -> Option<u64> {
+    if !phase.phase || !phase.seed {
+        return None;
+    }
+    phase.seed = false;
+    let key = std::mem::take(&mut phase.key);
+    let producer = running.iter_mut().find(|job| {
+        key != 0 && job.seed && !job.phase && job.key == key && job.owner == phase.owner
+    })?;
+    producer.key = 0;
+    producer.seed = false;
+    Some(key)
+}
+
+fn release_followers(queued: &mut [Pending], key: u64) {
+    for p in queued {
+        if p.job.seed && p.job.key == key {
+            p.job.key = 0;
+            p.job.seed = false;
+        }
+    }
 }
 
 // Drain ready link phases first, freeing their compiler slots and memory.
@@ -404,11 +430,14 @@ pub fn serve() -> io::Result<()> {
                     continue;
                 }
             }
-            Ok(Event::New(p)) => {
+            Ok(Event::New(mut p)) => {
                 if queued.len() + running.len() >= MAX_CLIENTS {
                     DROPPED.fetch_add(1, Ordering::Relaxed);
                     let _ = p.socket.shutdown(std::net::Shutdown::Both);
                     continue;
+                }
+                if let Some(key) = phase_ready(&mut p.job, &mut running) {
+                    release_followers(&mut queued, key);
                 }
                 if (!p.job.phase && active(&running) >= budget.jobs)
                     || (p.job.heavy && running.iter().filter(|a| a.heavy).count() >= budget.links)
@@ -428,12 +457,7 @@ pub fn serve() -> io::Result<()> {
                 // followers can read rustc's latest committed session together.
                 // A failed producer just leaves followers to compile cold.
                 if let Some(seed) = running.iter().find(|a| a.id == id && a.seed) {
-                    for p in &mut queued {
-                        if p.job.seed && p.job.key == seed.key {
-                            p.job.key = 0;
-                            p.job.seed = false;
-                        }
-                    }
+                    release_followers(&mut queued, seed.key);
                 }
                 running.retain(|a| a.id != id);
                 queued.retain(|p| p.job.id != id);
@@ -472,6 +496,41 @@ mod tests {
             phase: false,
         }
     }
+    #[test]
+    fn a_finalized_seed_releases_only_its_own_followers_without_freeing_capacity() {
+        let mut running = [
+            Job {
+                seed: true,
+                ..job(1, 42)
+            },
+            Job {
+                seed: true,
+                ..job(2, 43)
+            },
+        ];
+        let publish = |owner| Job {
+            phase: true,
+            heavy: true,
+            seed: true,
+            ..job(owner, 42)
+        };
+        let mut wrong = publish(2);
+        assert_eq!(phase_ready(&mut wrong, &mut running), None);
+        assert_eq!(wrong.key, 0);
+        assert_eq!(running[0].key, 42);
+        let mut phase = publish(1);
+        assert_eq!(phase_ready(&mut phase, &mut running), Some(42));
+        assert_eq!(phase.key, 0);
+        assert_eq!(active(&running), 2);
+        assert_eq!(running[1].key, 43);
+        assert_eq!(choose(&running, 2, 1, [phase].into_iter()), Some(0));
+        assert_eq!(choose(&running, 2, 1, [job(3, 42)].into_iter()), None);
+        assert_eq!(
+            choose(&running, 3, 1, [job(3, 43), job(4, 42)].into_iter()),
+            Some(1)
+        );
+    }
+
     #[test]
     fn prepared_link_budget_is_bounded() {
         assert_eq!(wrapper_links(24, 15 << 30), 2);

@@ -56,12 +56,12 @@ def cargo(env):
     return Path(path)
 
 
-def run(cmd, cwd, env, success=True, required_stdout=None):
+def run(cmd, cwd, env, success=True, required_stdout=None, timeout=60):
     if cmd[0] == "cargo":
         cmd = [cargo(env), *cmd[1:]]
     start = time.monotonic()
     result = subprocess.run(cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
-                            capture_output=True, text=True, timeout=60)
+                            capture_output=True, encoding="utf-8", errors="backslashreplace", timeout=timeout)
     ms = round(1000 * (time.monotonic() - start))
     if (result.returncode == 0) != success:
         raise RuntimeError(f"{cmd}: {result.stdout[-500:]} {result.stderr[-1800:]}")
@@ -234,7 +234,7 @@ pub fn value() -> i32 {{ {value} }}
             time.sleep(1)
 
 
-def shared(exe, root, env, race=False):
+def shared(exe, root, env, race=False, early=False):
     """Full native sharing plus persistent Cargo, rustc and foreground tests."""
     import compare
     trees = [root / "copy a", root / "copy b"]
@@ -243,6 +243,8 @@ def shared(exe, root, env, race=False):
                     SKYFORGE_PORT=str(compare.port()), SKYFORGE_SESSION_TRACE="1")
     if race:
         settings.update(SKYFORGE_JOBS="2", SKYFORGE_BACKEND_JOBS="1", RUST_TEST_THREADS="1")
+    if early:
+        settings["SKYFORGE_EARLY_BASELINE"] = "1"
     common = "".join(
         f"mod m{i} {{ #[inline(never)] pub fn run(x:u32)->u32 {{ x.wrapping_add({i}) }} }}\n"
         for i in range(24))
@@ -296,6 +298,10 @@ include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/included.rs"));
         for step, (idx, ms, log) in enumerate(builds()):
             route = ["producer", "baseline", "private", "private"][step]
             assert f"source={route}" in log and "session cycle=" in log, log
+            offered = "baseline prelink=1" in log
+            assert offered == (early and step == 0), log
+            if offered:
+                assert log.index("baseline prelink=1") < log.index("backend phase_slot=1"), log
             if step >= 2:
                 assert "resumed prepared session" in log and "graph_hit=1" in log and "reused=1" in log, log
             unit, = home.glob("skyforge/v3/copies-*/unit-*")
@@ -484,12 +490,16 @@ def itoa(tree, fixture):
     return lambda n: scaling.edit(tree, project, original, f"{n + 1000:06x}")
 
 
-def verify_itoa(tree, settings, prepared):
+def verify_itoa(tree, settings, prepared, development=False, split=False):
     binaries = [p for p in (tree / "target").rglob("test-*" + SUFFIX)
                 if p.is_file() and os.access(p, os.X_OK)
                 and p.parent.name in ("deps", "out")
-                and any(part.startswith("skyforge-session") for part in p.parts) == prepared]
+                and any(part.startswith(("skyforge-session", "skyforge-dev")) for part in p.parts) == prepared]
     assert len(binaries) == 1, binaries
+    if development and not binaries[0].with_suffix(".ilk").is_file():
+        raise RuntimeError("expected a development link database")
+    if split and b"$ORIGIN/libsf_test_v2_" not in binaries[0].read_bytes():
+        raise RuntimeError("expected a prepared test runtime dependency")
     run([binaries[0], "--test-threads=1"], tree, settings)
 
 
@@ -536,6 +546,7 @@ def timing(exe, root, env, fixture=None, auto=False):
 
 
 def main():
+    global FOLDER
     parser = argparse.ArgumentParser(description=__doc__)
     group = parser.add_mutually_exclusive_group()
     for option in ("frontend-only", "foreground-only", "shared-only", "automatic-only", "session-only", "pin-only", "toolchain-only",
@@ -545,21 +556,27 @@ def main():
     parser.add_argument("--auto", action="store_true", help="time automatic selection and default workers")
     parser.add_argument("--proxy", action="store_true", help="keep the normal PATH for rustup")
     parser.add_argument("--race", action="store_true", help="start both copies together with --shared-only")
+    parser.add_argument("--early", action="store_true", help="publish the cold baseline before native link")
+    parser.add_argument("--launcher", type=Path, help="use this prepared installation")
     args = parser.parse_args()
     if (args.itoa or args.auto or args.proxy) and not args.timing:
         parser.error("--itoa, --auto and --proxy require --timing")
     if args.race and not args.shared_only:
         parser.error("--race requires --shared-only")
+    if args.early and not args.race:
+        parser.error("--early requires --race")
     env = environment()
     if args.proxy:
         env["PATH"] = os.environ["PATH"]
-    exe = FOLDER / ("skyforge" + SUFFIX)
+    if args.launcher:
+        FOLDER = args.launcher.resolve(strict=True).parent
+    exe = args.launcher.resolve() if args.launcher else FOLDER / ("skyforge" + SUFFIX)
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         root = Path(tmp)
         if args.foreground_only:
             return foreground(exe, root, env)
         if args.shared_only:
-            return shared(exe, root, env, args.race)
+            return shared(exe, root, env, args.race, args.early)
         if args.pin_only:
             return pinned_driver(root, env)
         if args.toolchain_only:

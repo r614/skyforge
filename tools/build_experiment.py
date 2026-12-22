@@ -132,6 +132,26 @@ def apply_patch(stage, env, name):
             raise RuntimeError("missing Skyforge partition hooks in staged rustc")
 
 
+def stage_variance(stage, compiler):
+    """Use the pinned compiler's own constraint builder and map conversion."""
+    source = compiler / "rustc_hir_analysis/src/variance"
+    dest = stage / "driver/src/variance"
+    dest.mkdir()
+    for name in ("terms.rs", "constraints.rs"):
+        shutil.copyfile(source / name, dest / name)
+    original = (source / "solve.rs").read_text("utf-8")
+    if original.count("    solutions_cx.solve();") != 1:
+        raise RuntimeError("unexpected rustc variance solver")
+    patched = original.replace("    solutions_cx.solve();", "    schedule::run(&mut solutions_cx);")
+    (dest / "solve.rs").write_text(patched + '\n#[path = "schedule.rs"]\nmod schedule;\n', encoding="utf-8")
+    shutil.copyfile(PATCHES / "variance.rs", dest / "schedule.rs")
+    entry = (source / "mod.rs").read_text("utf-8")
+    provider = entry[entry.index("pub(super) fn crate_variances("):entry.index("pub(super) fn variances_of(")]
+    (dest / "mod.rs").write_text(
+        "use rustc_arena::DroplessArena;\nuse rustc_middle::ty::{CrateVariancesMap, TyCtxt};\n"
+        "mod terms;\nmod constraints;\nmod solve;\n" + provider, encoding="utf-8")
+
+
 def patch(stage, env, *, owners=False, candidates=False, expansion=False, parser=False, frontend=False, lazy=False,
           sysroot_view=False, recycle_inputs=False, walks=False, lookups=False):
     shutil.copytree(ROOT / "driver/src", stage / "driver/src")
@@ -192,6 +212,7 @@ def patch(stage, env, *, owners=False, candidates=False, expansion=False, parser
         shutil.copyfile(PATCHES / name, stage / "rustc_monomorphize/src" / name)
     for name in ("stage.rs", "cleanup.rs", "journal.rs", "receipt.rs", "phases.rs", "kept.rs"):
         shutil.copyfile(PATCHES / name, stage / "rustc_interface/src" / name)
+    shutil.copyfile(ROOT / "src/share/member.rs", stage / "rustc_interface/src/skyforge_member.rs")
     for name in ("batch.rs", "bitcode.rs", "audit.rs", "lowering.rs", "views.rs", "gate.rs"):
         shutil.copyfile(PATCHES / name, stage / "driver/src" / name)
     if recycle_inputs:
@@ -416,6 +437,7 @@ def build(stage, *, partition=False, bitcode=False, candidates=False, owners=Fal
         patch(stage, env, owners=owners, candidates=candidates, expansion=expansion, parser=parser,
               frontend=frontend, lazy=lazy, sysroot_view=sysroot_view, recycle_inputs=recycle_inputs,
               walks=walks, lookups=lookups)
+    stage_variance(stage, compiler)
     cfg = dict(env, CFG_RELEASE=STABLE, CFG_VERSION=version.splitlines()[0].removeprefix("rustc "),
                CFG_VER_DATE=fields["commit-date"], CFG_VER_HASH=REV, CFG_RELEASE_CHANNEL="stable",
                RUSTC_INSTALL_BINDIR="bin", CFG_DEFAULT_CODEGEN_BACKEND="llvm",
@@ -504,6 +526,7 @@ def build(stage, *, partition=False, bitcode=False, candidates=False, owners=Fal
                                   "--extern", f"rustc_driver={variants['rustc_driver_impl']}"])
     compile_crate("skyforge_rustc", "--edition=2021", stage / "driver/src/main.rs",
                   "--cfg", "skyforge_shared",
+                  "--extern", "rustc_arena", "--extern", "rustc_hir", "--extern", "tracing",
                   "--extern", f"cargo_skyforge={library}",
                   *providers,
                   *(["--extern", f"libc={variants['libc']}"] if LINUX else

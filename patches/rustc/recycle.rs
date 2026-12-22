@@ -5,7 +5,7 @@
 //! hard link. Only assemble *after* codegen, out of freshly written files
 //! and links separately proven to name the selected inputs. This assumes the
 //! same trusted incremental root and compiler as ordinary rustc.
-use crate::seed::{base36, directory, local_ntfs};
+use crate::seed::{cgu_name, directory, local_ntfs};
 use rustc_session::{IncrCompSession, Session, config::Lto};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -85,7 +85,7 @@ fn inventory(path: &Path) -> Option<BTreeSet<String>> {
             | "skyforge-candidate-v1.bin" => {}
             _ => {
                 let (stem, ext) = name.split_once('.')?;
-                if !base36(stem, 25) || !matches!(ext, "o" | "asm.o" | "pre-lto.bc") {
+                if !cgu_name(stem) || !matches!(ext, "o" | "asm.o" | "pre-lto.bc") {
                     return None;
                 }
             }
@@ -228,7 +228,7 @@ impl Slot {
                 .file_name()
                 .and_then(|s| s.to_str())
                 .and_then(|s| s.strip_suffix(".o"))
-                .is_some_and(|s| base36(s, 25))
+                .is_some_and(cgu_name)
         {
             return Ok(false);
         }
@@ -278,7 +278,7 @@ impl Slot {
         let leaf = source.file_name()?.to_str()?;
         let slot = self.files.get(leaf)?;
         let (stem, ext) = leaf.split_once('.')?;
-        if !base36(stem, 25)
+        if !cgu_name(stem)
             || !matches!(ext, "o" | "pre-lto.bc")
             || source != self.history.old.join(leaf)
             || dest != self.history.work.join(leaf)

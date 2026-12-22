@@ -13,8 +13,6 @@ use std::{
     process::Command,
 };
 
-mod frame;
-
 const METADATA: [&str; 2] = ["dep-graph.bin", "query-cache.bin"];
 const READ: u32 = 1;
 const WRITE: u32 = 2;
@@ -148,17 +146,7 @@ fn artifact(name: &OsStr) -> bool {
 // serialized inputs lacks the pinned header or end marker. These checks
 // detect obvious truncation and version mismatch, not arbitrary corruption.
 fn serialized(path: &Path, name: &OsStr) -> io::Result<()> {
-    const HEADER: &[u8] = b"RSIC\0\0\x1e1.100.1 (20ddd0171 2026-11-25)";
-    let mut input = pin(path)?;
-    let mut header = [0; HEADER.len()];
-    input.read_exact(&mut header)?;
-    require(header.as_slice() == HEADER)?;
-    let start = HEADER.len() as u64;
-    if name == "dep-graph.bin" {
-        require(frame::graph(input, start)?)
-    } else {
-        require(frame::valid(input, start, name == "query-cache.bin")?)
-    }
+    super::validate_pinned_frame(pin(path)?, name)
 }
 
 // rustc's work-product list does not include the separate bitcode files.

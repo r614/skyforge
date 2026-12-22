@@ -1,6 +1,7 @@
 #![feature(rustc_private)]
 #![deny(unsafe_code)]
 
+extern crate rustc_ast;
 extern crate rustc_attr_ir;
 extern crate rustc_codegen_ssa;
 extern crate rustc_data_structures;
@@ -36,7 +37,20 @@ mod protocol;
 mod queries;
 mod registry;
 mod semantic;
+#[cfg(skyforge_shared)]
+#[rustfmt::skip] // Generated from the pinned rustc sources in the build directory.
+mod variance;
 mod worker;
+
+#[cfg(all(
+    skyforge_shared,
+    target_os = "linux",
+    target_env = "gnu",
+    target_arch = "x86_64"
+))]
+mod gnu_tools;
+#[cfg(skyforge_shared)]
+mod green;
 
 use std::{
     any::Any,
@@ -47,7 +61,7 @@ use std::{
     time::Instant,
 };
 
-fn link_slot(token: &str) -> io::Result<TcpStream> {
+fn link_slot(token: &str, published: u64) -> io::Result<TcpStream> {
     let invalid = || io::Error::other("invalid link lease");
     let (port, owner) = token.split_once(':').ok_or_else(invalid)?;
     let port = port.parse::<u16>().map_err(|_| invalid())?;
@@ -57,13 +71,33 @@ fn link_slot(token: &str) -> io::Result<TcpStream> {
     s.set_read_timeout(Some(protocol::HANDSHAKE))?;
     s.set_write_timeout(Some(protocol::HANDSHAKE))?;
     s.set_nodelay(true)?;
-    protocol::request(&mut s, b'P', owner, 0)?;
-    protocol::wait_for_grant(&mut s)?;
+    protocol::request(
+        &mut s,
+        if published == 0 { b'P' } else { b'F' },
+        owner,
+        published,
+    )?;
+    if let Err(e) = protocol::wait_for_grant(&mut s) {
+        // Old brokers close an unknown operation before sending WAIT.
+        // A normal link lease still works with them. No job is resubmitted.
+        if published != 0
+            && matches!(
+                e.kind(),
+                io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+            )
+        {
+            drop(s);
+            return link_slot(token, 0);
+        }
+        return Err(e);
+    }
     Ok(s)
 }
 
-fn acquire_link(token: Option<&str>) -> Option<TcpStream> {
-    link_slot(token?).map(Some).unwrap_or_else(|e| {
+fn acquire_link(token: Option<&str>, published: u64) -> Option<TcpStream> {
+    link_slot(token?, published).map(Some).unwrap_or_else(|e| {
         if env::var_os("SKYFORGE_STRICT").as_deref() == Some("1".as_ref()) {
             eprintln!("skyforge: link scheduling failed: {e}");
             std::process::exit(1);
@@ -121,6 +155,15 @@ struct Driver {
     inputs: Option<Arc<inputs::Stats>>,
     checkpoint: Option<Arc<semantic::Checkpoint>>,
     reusable: bool,
+    #[cfg(skyforge_shared)]
+    cold: Option<cargo_skyforge::ColdBaseline>,
+    #[cfg(all(
+        skyforge_shared,
+        target_os = "linux",
+        target_env = "gnu",
+        target_arch = "x86_64"
+    ))]
+    gnu: Option<gnu_tools::Prefix>,
     link: Option<String>,
     frontend_leader: Option<Arc<std::fs::File>>,
     custom_slot: Option<TcpStream>,
@@ -130,8 +173,18 @@ struct Driver {
 }
 
 #[cfg(skyforge_partition)]
+fn partition_candidate(opts: &rustc_session::config::Options) -> bool {
+    opts.test
+        || (env::var_os("SKYFORGE_SESSION_DRIVER").as_deref() == Some("1".as_ref())
+            && matches!(
+                opts.crate_types.as_slice(),
+                [CrateType::Executable | CrateType::Rlib]
+            ))
+}
+
+#[cfg(skyforge_partition)]
 fn install_partition(sess: &rustc_session::Session, providers: &mut rustc_middle::util::Providers) {
-    if sess.opts.test
+    if partition_candidate(&sess.opts)
         && sess.opts.incremental.is_some()
         && env::var_os("SKYFORGE_CGU_GROUPS").as_deref() != Some("off".as_ref())
     {
@@ -162,7 +215,7 @@ impl Callbacks for Driver {
         registry::configure(config);
         // Leave custom backends alone.
         if config.opts.unstable_opts.codegen_backend.is_some() {
-            self.custom_slot = acquire_link(self.link.as_deref());
+            self.custom_slot = acquire_link(self.link.as_deref(), 0);
             return;
         }
         if config.opts.test && config.opts.incremental.is_some() {
@@ -213,7 +266,7 @@ impl Callbacks for Driver {
         // The split runtime registers both providers together. Leave
         // unrelated overrides alone when another backend owns the hook.
         #[cfg(skyforge_partition)]
-        if config.opts.test
+        if partition_candidate(&config.opts)
             && config.opts.incremental.is_some()
             && config.override_queries.is_none()
         {
@@ -233,6 +286,15 @@ impl Callbacks for Driver {
             && config.opts.cg.linker_features == Default::default()
             && config.opts.cg.link_args.is_empty()
             && config.opts.unstable_opts.pre_link_args.is_empty();
+        #[cfg(all(
+            skyforge_shared,
+            target_os = "linux",
+            target_env = "gnu",
+            target_arch = "x86_64"
+        ))]
+        if elf {
+            self.gnu = gnu_tools::Prefix::configure(config, self.trace);
+        }
         if elf && env::var_os("SKYFORGE_MOLD").as_deref() == Some("1".as_ref()) {
             // The user link args follow rustc's default -fuse-ld=lld.
             config.opts.cg.link_args.push("-fuse-ld=mold".into());
@@ -274,6 +336,8 @@ impl Callbacks for Driver {
                 config.file_loader = Some(Box::new(inputs::Sources(stats.clone())));
             }
         }
+        #[cfg(skyforge_shared)]
+        let cold = self.cold.take();
         config.make_codegen_backend = Some(Box::new(move |sess| {
             let dcx = EarlyDiagCtxt::new(sess.opts.error_format);
             let inner = rustc_interface::util::get_codegen_backend(
@@ -289,6 +353,8 @@ impl Callbacks for Driver {
                 link,
                 incremental_link,
                 handoff,
+                #[cfg(skyforge_shared)]
+                cold,
             })
         }));
     }
@@ -334,6 +400,24 @@ impl Callbacks for Driver {
         }
         Compilation::Continue
     }
+
+    fn after_crate_root_parsing(
+        &mut self,
+        compiler: &Compiler,
+        _: &mut rustc_ast::Crate,
+    ) -> Compilation {
+        // The pinned compiler opens the incremental graph when it creates
+        // the global context, after this callback. A nonwaiting compiler
+        // can pick up an offer made while it was parsing the crate root.
+        if self.frontend_leader.is_none()
+            && self.checkpoint.as_ref().is_some_and(|state| {
+                state.after_parse(compiler.sess.opts.incremental.as_deref(), self.trace)
+            })
+        {
+            self.checkpoint = None;
+        }
+        Compilation::Continue
+    }
 }
 
 struct Backend {
@@ -343,6 +427,37 @@ struct Backend {
     inner: Box<dyn CodegenBackend>,
     trace: bool,
     handoff: Option<(Arc<std::fs::File>, Arc<semantic::Checkpoint>)>,
+    #[cfg(skyforge_shared)]
+    cold: Option<cargo_skyforge::ColdBaseline>,
+}
+
+impl Backend {
+    fn after_submission(&self, tcx: TyCtxt<'_>) {
+        registry::attest(tcx);
+        #[cfg(skyforge_shared)]
+        if let Some((_, state)) = &self.handoff {
+            state.capture_hash(tcx);
+        }
+    }
+
+    fn before_join(&self, sess: &Session, incr: Option<&IncrCompSession>) -> Instant {
+        // GlobalCtxt has finished encoding both query files. The codegen
+        // workers can still be running. No native products are shared here.
+        if let (Some((lock, state)), Some(incr)) = (&self.handoff, incr) {
+            if sess.dcx().has_errors_or_delayed_bugs().is_none() {
+                match state.offer(incr, self.trace) {
+                    Ok(true) => {
+                        let _ = lock.unlock();
+                    }
+                    Err(error) if self.trace => {
+                        eprintln!("skyforge: frontend offer deferred: {error}");
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Instant::now()
+    }
 }
 
 impl CodegenBackend for Backend {
@@ -382,6 +497,13 @@ impl CodegenBackend for Backend {
     }
     fn provide(&self, providers: &mut Providers) {
         self.inner.provide(providers);
+        #[cfg(skyforge_shared)]
+        if matches!(
+            env::var("SKYFORGE_VARIANCE").as_deref(),
+            Ok("share" | "audit" | "local" | "worklist")
+        ) {
+            providers.queries.crate_variances = variance::crate_variances;
+        }
         // A prepared test's override_queries callback replaces this legacy
         // provider after backend setup. Other crates can still opt in.
         if self.name() == "llvm"
@@ -389,6 +511,8 @@ impl CodegenBackend for Backend {
         {
             functions::install(&mut providers.queries);
         }
+        #[cfg(skyforge_shared)]
+        green::install(&mut providers.queries);
         if self.trace {
             queries::install(&mut providers.queries);
         }
@@ -409,7 +533,7 @@ impl CodegenBackend for Backend {
     fn codegen_crate<'tcx>(&self, tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
         let start = Instant::now();
         let result = self.inner.codegen_crate(tcx);
-        registry::attest(tcx);
+        self.after_submission(tcx);
         if self.trace {
             cpu::report("submitted");
             eprintln!(
@@ -441,7 +565,7 @@ impl CodegenBackend for Backend {
         outputs: &OutputFilenames,
         info: &CrateInfo,
     ) -> (CompiledModules, WorkProductMap) {
-        let start = Instant::now();
+        let start = self.before_join(sess, incr);
         let result = self.inner.join_codegen(work, sess, incr, outputs, info);
         if self.trace {
             cpu::report("joined");
@@ -469,7 +593,7 @@ impl CodegenBackend for Backend {
         // The pinned rustc_interface::queries::Linker finalizes the
         // incremental directory *before* entering this method. No working
         // directory or native product is visible to a waiting compiler.
-        if let Some((lock, state)) = &self.handoff {
+        if let Some((lock, state)) = self.handoff.as_ref().filter(|(_, s)| !s.offered()) {
             if sess.dcx().has_errors_or_delayed_bugs().is_none() {
                 if let Err(e) = state.publish(self.trace) {
                     eprintln!("skyforge: semantic handoff failed: {e}");
@@ -479,10 +603,37 @@ impl CodegenBackend for Backend {
             }
             let _ = lock.unlock();
         }
+        #[cfg(skyforge_shared)]
+        let published = self
+            .cold
+            .as_ref()
+            .and_then(|cold| {
+                if sess.dcx().has_errors_or_delayed_bugs().is_some() {
+                    return None;
+                }
+                let start = Instant::now();
+                let key = cold.publish(sess.opts.incremental.as_deref())?;
+                if self.trace {
+                    eprintln!(
+                        "skyforge: baseline prelink=1 publish_us={}",
+                        start.elapsed().as_micros()
+                    );
+                }
+                Some(key)
+            })
+            .unwrap_or(0);
+        #[cfg(not(skyforge_shared))]
+        let published = 0;
         let start = Instant::now();
-        let slot = acquire_link(self.link.as_deref());
+        let slot = acquire_link(self.link.as_deref(), published);
         let linking = Instant::now();
-        #[cfg(all(windows, target_env = "msvc", target_arch = "x86_64"))]
+        #[cfg(all(
+            target_arch = "x86_64",
+            any(
+                all(windows, target_env = "msvc"),
+                all(skyforge_shared, target_os = "linux", target_env = "gnu")
+            )
+        ))]
         if sess.opts.test && env::var_os("SKYFORGE_TEST_RUNTIME").as_deref() == Some("1".as_ref()) {
             link::runtime::attach(&mut info);
         }
@@ -615,6 +766,19 @@ fn compile(
     };
     let mut driver = Driver {
         #[cfg(skyforge_shared)]
+        cold: if link.is_some() {
+            history.as_ref().and_then(|plan| plan.cold_baseline())
+        } else {
+            None
+        },
+        #[cfg(all(
+            skyforge_shared,
+            target_os = "linux",
+            target_env = "gnu",
+            target_arch = "x86_64"
+        ))]
+        gnu: None,
+        #[cfg(skyforge_shared)]
         remap_cwd,
         inputs: trace.then(Arc::default),
         checkpoint: None,
@@ -632,6 +796,8 @@ fn compile(
     let code = rustc_driver::catch_with_exit_code(|| rustc_driver::run_compiler(args, &mut driver));
     if trace {
         cpu::report("end");
+        #[cfg(skyforge_shared)]
+        green::report();
         eprintln!(
             "skyforge: compiler request_us={} worker={}",
             driver.start.elapsed().as_micros(),

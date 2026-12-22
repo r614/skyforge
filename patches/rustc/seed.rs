@@ -50,6 +50,19 @@ struct Source {
     thin: bool,
 }
 
+// A dedicated family name has a different width from rustc's ordinary
+// base-36 CGUs. Accept only the canonical spelling emitted by families.rs.
+// An uppercase variant would alias the lowercase path on NTFS.
+pub(crate) fn cgu_name(name: &str) -> bool {
+    base36(name, 25)
+        || name.strip_prefix("sff1").is_some_and(|digits| {
+            digits.len() == 32
+                && digits
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+}
+
 fn tag(path: &Path, prefix: &str) -> Option<()> {
     let hash = path.file_name()?.to_str()?.strip_prefix(prefix)?;
     (hash.len() == 16
@@ -271,7 +284,7 @@ fn inventory(dir: &Path, pins: &mut Vec<File>) -> Option<BTreeSet<String>> {
             | "skyforge-candidate-v1.bin" => Kind::Index,
             _ => {
                 let (cgu, ext) = name.split_once('.')?;
-                if !base36(cgu, 25) || !matches!(ext, "o" | "asm.o" | "pre-lto.bc") {
+                if !cgu_name(cgu) || !matches!(ext, "o" | "asm.o" | "pre-lto.bc") {
                     return None;
                 }
                 Kind::Linkable
@@ -370,7 +383,7 @@ pub(crate) fn product(id: WorkProductId, wp: &WorkProduct) -> bool {
         return false;
     };
     let cgu = &wp.cgu_name;
-    base36(cgu, 25)
+    cgu_name(cgu)
         && id == WorkProductId::from_cgu_name(cgu)
         && wp.saved_files.get("o").is_some()
         && wp.saved_files.items().all(|(ext, name)| {
