@@ -1,0 +1,10 @@
+{"kind": "prime", "slots": {"0": "east", "1": "west"}, "share": true, "diagnostic_ms": 1052, "decision": "unknown", "resume": true, "warm_receipts": 0, "verified_images": 2}
+{"kind": "edit", "slots": {"0": "east", "1": "west"}, "share": true, "diagnostic_ms": 220, "decision": "incremental", "resume": true, "warm_receipts": 2, "verified_images": 2}
+{"kind": "revert", "slots": {"0": "east", "1": "west"}, "share": true, "diagnostic_ms": 190, "decision": "incremental", "resume": true, "warm_receipts": 2, "verified_images": 2}
+{"kind": "retire", "slots": {"0": "east", "1": "west"}, "share": true, "diagnostic_ms": 308, "decision": "incremental", "resume": true, "warm_receipts": 2, "verified_images": 2}
+{"kind": "after_retire", "slots": {"0": "east", "1": "west"}, "share": true, "diagnostic_ms": 227, "decision": "incremental", "resume": true, "warm_receipts": 2, "verified_images": 2}
+{"kind": "shutdown", "before": "restart", "diagnostic_ms": 48}
+{"kind": "restart", "slots": {"0": "west", "1": "east"}, "share": true, "diagnostic_ms": 470, "decision": "incremental", "resume": true, "warm_receipts": 2, "verified_images": 2}
+{"kind": "shutdown", "before": "reset", "diagnostic_ms": 41}
+{"kind": "reset", "slots": {"0": "west", "1": "east"}, "share": true, "diagnostic_ms": 550, "decision": "full", "resume": true, "warm_receipts": 0, "verified_images": 2}
+{"kind": "after_reset", "slots": {"0": "west", "1": "east"}, "share": true, "diagnostic_ms": 225, "decision": "incremental", "resume": true, "warm_receipts": 2, "verified_images": 2}

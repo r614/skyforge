@@ -767,8 +767,11 @@ target. Larger images keep the in-session behavior.
 The [saved records](results/rc2/restart.md) use up to 128 files named
 `links-XX.sfl` in `%LOCALAPPDATA%/.skyforge/sessions-v2`, about 33 MiB
 in total at maximum size. Disabling the switch takes them out of use.
-To reset only the link history, wait for the hosts to exit and remove
-only those records. The next link can be full. Keep the session store,
+To reset only the link history, stop builds and run
+[`skyforge session shutdown`](usage.md#close-idle-sessions).
+Check that no sessions were busy before removing only those records.
+Shutdown alone preserves the records. The next link after removal
+can be full. Keep the session store,
 build directories and toolchain trusted. The seal detects accidental
 mismatches and does not authenticate a hostile local writer.
 

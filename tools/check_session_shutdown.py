@@ -1,4 +1,4 @@
-"""Check idle and in-flight host death with a disposable package and one Cargo job."""
+"""Check graceful shutdown and abrupt exits in a private profile with one Cargo job."""
 import argparse
 import json
 import os
@@ -22,7 +22,7 @@ fn main() {
     let phase = fs::read_to_string("phase").unwrap();
     let mut file = fs::OpenOptions::new().create(true).append(true).open("runs").unwrap();
     writeln!(file, "{phase}").unwrap();
-    if phase == "accepted" {
+    if phase == "accepted" || phase == "busy" {
         fs::write("started", "").unwrap();
         for _ in 0..1000 {
             if Path::new("release").exists() { return; }
@@ -67,6 +67,7 @@ def probe(tree, launcher, case):
     # Start our own host directly so the test has a process handle. Never
     # search for or terminate any other session on the machine.
     with subprocess.Popen([launcher, "--skyforge-host", nonce, *args], **options) as host:
+        closer = None
         try:
             wait_until(lambda: any(state.glob(f"*-{nonce}/result")), host)
             old, = state.glob(f"*-{nonce}")
@@ -85,18 +86,30 @@ def probe(tree, launcher, case):
                     # marker in this now dispatcher-free directory and drop
                     # it just after the client claims the actual idle ticket.
                     (old / "alive").touch(exist_ok=False)
-            elif case == "unclaimed":
+            elif case in ("unclaimed", "racing"):
                 host.send_signal(signal.SIGSTOP)
                 # Wait for the signal, not just delivery to the kernel.
                 _, status = os.waitpid(host.pid, os.WUNTRACED)
                 assert os.WIFSTOPPED(status)
+                if case == "racing":
+                    # The host cannot yet withdraw its idle ticket. Let a
+                    # real client claim it after a real shutdown signal.
+                    closer = subprocess.Popen([launcher, "session", "shutdown"], **options)
+                    wait_until((old / "shutdown").exists, closer)
             start = time.monotonic()
             with subprocess.Popen(command, **options, stderr=subprocess.PIPE, text=True) as client:
                 try:
                     if case != "idle":
-                        event = old / "request" if case == "unclaimed" else tree / "started"
+                        event = old / "request" if case in ("unclaimed", "racing") else tree / "started"
                         wait_until(event.exists, client)
-                        if case == "unclaimed" and os.name == "nt":
+                        if case == "racing":
+                            host.send_signal(signal.SIGCONT)
+                        elif case == "busy":
+                            run([launcher, "session", "shutdown"], tree, env,
+                                required_stdout="closed 0 idle sessions, skipped 1")
+                            assert not (old / "shutdown").exists()
+                            (tree / "release").touch()
+                        elif case == "unclaimed" and os.name == "nt":
                             (old / "alive").unlink()
                         else:
                             host.kill()
@@ -108,18 +121,31 @@ def probe(tree, launcher, case):
                     if client.poll() is None:
                         client.kill()
             elapsed = round(1000 * (time.monotonic() - start))
+            if case in ("busy", "racing"):
+                assert client.returncode == 0 and "cycle=2" in log, log[-700:]
+                if closer is None:
+                    run([launcher, "session", "shutdown"], tree, env,
+                        required_stdout="closed 1 idle sessions, skipped 0")
+                else:
+                    assert closer.wait(timeout=5) == 0
+                assert host.wait(timeout=5) == 0 and not old.exists()
         finally:
             (tree / "release").touch()
             if host.poll() is None:
                 host.kill()
+            if closer is not None and closer.poll() is None:
+                closer.kill()
+                closer.wait(timeout=5)
     assert ("resumed prepared session" in log) == (case != "idle"), log[-700:]
     calls = (tree / "runs").read_text().splitlines()
     assert calls == ["prime", case], calls
     if case == "accepted":
         assert client.returncode != 0 and "lost session host" in log, log[-700:]
     else:
-        assert client.returncode == 0 and "cycle=1" in log, log[-700:]
-        assert any(p.parent != old for p in state.glob(f"{old.name[:16]}-*/alive")), "session key changed"
+        assert client.returncode == 0, log[-700:]
+        if case not in ("busy", "racing"):
+            assert "cycle=1" in log, log[-700:]
+            assert any(p.parent != old for p in state.glob(f"{old.name[:16]}-*/alive")), "session key changed"
         assert not (old / "request").exists()
         exe, = [p for p in (tree / "target").rglob("sf_exit-*" + SUFFIX)
                 if p.is_file() and p.parent.name in ("deps", "out") and os.access(p, os.X_OK)]
@@ -141,7 +167,10 @@ if __name__ == "__main__":
     limit_cpus(args.cpus)
     with tempfile.TemporaryDirectory() as tmp:
         try:
-            for case in ("idle", "unclaimed", "accepted"):
+            cases = ["busy", "idle", "unclaimed", "accepted"]
+            if os.name != "nt":
+                cases.append("racing")
+            for case in cases:
                 probe(Path(tmp) / case, args.launcher.resolve(strict=True), case)
         except Exception:
             time.sleep(11)  # allow a surviving private host to exit before cleanup

@@ -17,7 +17,9 @@ The [Linux memory report](linux-memory.md) separates page cache, live
 compilers and idle retention. The [restart check](restart.md) covers
 preserving and resetting incremental links on Windows. The
 [session checks](sessions.md) measure the cost of restarting Cargo
-in a third checkout and of retaining additional processes.
+in a third checkout and of retaining additional processes. The
+[explicit shutdown checks](sessions.md#closing-idle-sessions) cover
+a busy host, a racing client and a fresh start with two linker histories.
 
 ## Combining shared history with persistent tests on Windows
 

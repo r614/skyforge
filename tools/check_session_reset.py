@@ -16,6 +16,7 @@ def check(root, launcher, slots):
     home = root / "home"
     home.mkdir()
     state = home / ".skyforge/sessions-v2"
+    shutdown = [launcher, "session", "shutdown"]
     trees = (root / "one", root / "two")
     settings = dict(environment(), CARGO_HOME=str(root / "cargo"), CARGO_INCREMENTAL="1",
                     SKYFORGE_SESSION_TRACE="1", SKYFORGE_PORT=str(port()),
@@ -61,7 +62,7 @@ def check(root, launcher, slots):
         if slots and not any((tree / "target/skyforge/skyforge-dev").glob("**/sf_clean-*.ilk")):
             raise RuntimeError("MSVC development link did not create a database")
         invalidated = "graph invalidated" in log
-        if (resumed != (kind not in ("prime", "peer"))
+        if (resumed != (kind not in ("prime", "peer", "restart"))
                 or hit != (kind in ("unchanged", "recheck", "edit"))
                 or invalidated != (kind in ("clean", "foreign")) or len(owners) != 1):
             raise RuntimeError(f"unexpected graph transition on {kind}: {log[-1600:]}")
@@ -94,6 +95,16 @@ def check(root, launcher, slots):
         (a / "value").write_text("2")
         build(a, "edit")
         assert owner_a.read_bytes() == owner_b.read_bytes()
+        # Affect only this probe's disposable profile. Both copies are
+        # idle. The optional link histories must survive this shutdown.
+        ms, _ = run(shutdown, a, settings, required_stdout="closed 2 idle sessions, skipped 0")
+        assert not any(state.glob("*/alive"))
+        assert owner_a.read_bytes() == owner_b.read_bytes()
+        print(json.dumps(dict(kind="shutdown", closed=2, slots=slots, diagnostic_ms=ms)), flush=True)
+        (a / "value").write_text("3")
+        build(a, "restart")
+        run(shutdown, a, settings, required_stdout="closed 1 idle sessions, skipped 0")
+        run(shutdown, a, settings, required_stdout="closed 0 idle sessions, skipped 0")
     finally:
         deadline = time.monotonic() + 16
         while any(state.glob("*/alive")) and time.monotonic() < deadline:

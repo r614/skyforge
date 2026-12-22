@@ -3,9 +3,11 @@
 //! arguments, environment, source data or executable paths to that command.
 mod budget;
 mod heartbeat;
+mod shutdown;
 mod terminal;
 mod watch;
 use crate::{fingerprint, runtime, variable};
+pub use shutdown::shutdown;
 use std::{
     env,
     ffi::{OsStr, OsString},
@@ -46,6 +48,18 @@ fn enabled(args: &[OsString]) -> bool {
         && variable("SKYFORGE_PERSIST").is_none_or(|v| v == "1")
 }
 
+fn plain_dir(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // Also reject junctions, which may not present as symlinks.
+        if metadata.file_attributes() & 0x400 != 0 {
+            return false;
+        }
+    }
+    metadata.is_dir() && !metadata.is_symlink()
+}
+
 fn root() -> io::Result<PathBuf> {
     let home = variable(if cfg!(windows) {
         "LOCALAPPDATA"
@@ -65,7 +79,7 @@ fn root() -> io::Result<PathBuf> {
     builder.recursive(true).create(&dir)?;
     // Only the owner may read a foreground ticket or plant a session.
     let metadata = fs::symlink_metadata(&dir)?;
-    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+    if !plain_dir(&metadata) {
         return Err(io::Error::other("invalid private session directory"));
     }
     #[cfg(unix)]
@@ -348,6 +362,7 @@ fn serve<T>(dir: &Path, cmd: &mut Command, owner: T) -> io::Result<()> {
     let result = dir.join("result");
     let request = dir.join("request");
     let idle = dir.join("idle");
+    let shutdown = dir.join("shutdown");
     let mut cargo = cmd
         .env("SKYFORGE_INTERNAL_READY", dir)
         .env("SKYFORGE_SESSION_IDLE", "15")
@@ -400,7 +415,10 @@ fn serve<T>(dir: &Path, cmd: &mut Command, owner: T) -> io::Result<()> {
         }
         File::create_new(&idle)?;
         while !request.exists() {
-            if start.elapsed() >= Duration::from_secs(10) || !budget.keep(dir) {
+            // Only this host may retire a ticket. If a client claimed it
+            // first, process its command before considering shutdown again.
+            if start.elapsed() >= Duration::from_secs(10) || !budget.keep(dir) || shutdown.is_file()
+            {
                 if let Err(error) = fs::remove_file(&idle) {
                     if request.exists() {
                         break;

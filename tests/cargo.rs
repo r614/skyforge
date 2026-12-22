@@ -52,6 +52,51 @@ impl Drop for Sandbox {
 }
 
 #[test]
+fn session_shutdown_only_signals_live_private_sessions() {
+    let port = port();
+    let sandbox =
+        Sandbox(env::temp_dir().join(format!("skyforge-shutdown-{}-{port}", std::process::id())));
+    fs::create_dir(&sandbox.0).unwrap();
+    let invoke = |extra: &[&str]| {
+        sky(&port)
+            .env("HOME", &sandbox.0)
+            .env("LOCALAPPDATA", &sandbox.0)
+            .args(["skyforge", "session", "shutdown"])
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    assert!(!invoke(&["unexpected"]).status.success());
+    let empty = invoke(&[]);
+    assert!(empty.status.success(), "{:?}", empty.stderr);
+    let state = sandbox.0.join(".skyforge/sessions-v2");
+    let dead = state.join("1111111111111111-2222222222222222");
+    let foreign = state.join("other");
+    for dir in [&dead, &foreign] {
+        fs::create_dir(dir).unwrap();
+        fs::write(dir.join("idle"), b"untouched").unwrap();
+    }
+    fs::write(foreign.join("alive"), b"12").unwrap();
+    fs::write(state.join("links-00.sfl"), b"link history").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&foreign, state.join("aaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb")).unwrap();
+    let again = invoke(&[]);
+    assert_eq!(again.status.code(), Some(0));
+    assert_eq!(again.stdout, empty.stdout);
+    assert!(String::from_utf8(again.stdout)
+        .unwrap()
+        .contains("closed 0 idle sessions, skipped 0"));
+    for dir in [dead, foreign] {
+        assert!(!dir.join("shutdown").exists());
+        assert_eq!(fs::read(dir.join("idle")).unwrap(), b"untouched");
+    }
+    assert_eq!(
+        fs::read(state.join("links-00.sfl")).unwrap(),
+        b"link history"
+    );
+}
+
+#[test]
 fn project_job_limit_and_custom_wrapper_match_cargo() {
     let port = port();
     let sandbox =

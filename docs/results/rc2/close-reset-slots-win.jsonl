@@ -1,0 +1,9 @@
+{"kind": "prime", "slots": true, "resumed": false, "graph_hit": false, "invalidated": false, "verified": true, "diagnostic_ms": 655}
+{"kind": "peer", "slots": true, "resumed": false, "graph_hit": false, "invalidated": false, "verified": true, "diagnostic_ms": 328}
+{"kind": "unchanged", "slots": true, "resumed": true, "graph_hit": true, "invalidated": false, "verified": true, "diagnostic_ms": 41}
+{"kind": "clean", "slots": true, "resumed": true, "graph_hit": false, "invalidated": true, "verified": true, "diagnostic_ms": 246}
+{"kind": "recheck", "slots": true, "resumed": true, "graph_hit": true, "invalidated": false, "verified": true, "diagnostic_ms": 41}
+{"kind": "foreign", "slots": true, "resumed": true, "graph_hit": false, "invalidated": true, "verified": true, "diagnostic_ms": 323}
+{"kind": "edit", "slots": true, "resumed": true, "graph_hit": true, "invalidated": false, "verified": true, "diagnostic_ms": 179}
+{"kind": "shutdown", "closed": 2, "slots": true, "diagnostic_ms": 32}
+{"kind": "restart", "slots": true, "resumed": false, "graph_hit": false, "invalidated": false, "verified": true, "diagnostic_ms": 466}

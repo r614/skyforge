@@ -99,7 +99,12 @@ def probe(root, args):
             retire_workers(root, args.launcher.resolve(), env)
         new_host = kind in ("restart", "reset")
         if new_host:
-            time.sleep(11)
+            if args.shutdown:
+                ms, _ = run([command[0], "session", "shutdown"], tree, env, required_stdout="skipped 0 busy")
+                assert not any((root / "local/.skyforge/sessions-v2").glob("*/alive"))
+                print(json.dumps(dict(kind="shutdown", before=kind, diagnostic_ms=ms)), flush=True)
+            else:
+                time.sleep(11)
             assert not list(spool.glob("skyforge-objects-*"))
             records = list((root / "local/.skyforge/sessions-v2").glob("links-*.sfl"))
             assert len(records) == len(NAMES)
@@ -162,6 +167,7 @@ if __name__ == "__main__":
     parser.add_argument("--launcher", type=Path, default=ROOT / "target/experiment/release/skyforge.exe")
     parser.add_argument("--share", action="store_true")
     parser.add_argument("--resume", action="store_true", help="also check idle expiry and a receipt reset")
+    parser.add_argument("--shutdown", action="store_true", help="close idle sessions explicitly")
     parser.add_argument("--cpus", type=int, nargs="+")
     parser.add_argument("--retire", action="store_true", help="also check early compiler retirement")
     args = parser.parse_args()
@@ -173,8 +179,15 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         try:
             probe(Path(tmp), args)
-        finally:
-            time.sleep(11)  # wait for the detached host outside diagnostics
+            if args.shutdown:
+                env = dict(environment(), LOCALAPPDATA=str(Path(tmp) / "local"))
+                run([args.launcher.resolve(), "session", "shutdown"], Path(tmp), env,
+                    required_stdout="closed 1 idle sessions, skipped 0")
+            else:
+                time.sleep(11)
+        except Exception:
+            time.sleep(11)  # let any remaining private host release its files
+            raise
         if list((Path(tmp) / "spool").glob("skyforge-objects-*")) or list(
                 (Path(tmp) / "spool").glob("skyforge-link-*.tmp")):
             raise RuntimeError("host left private link inputs behind")

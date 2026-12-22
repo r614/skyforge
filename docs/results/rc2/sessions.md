@@ -112,6 +112,43 @@ They check correctness and do not measure a speedup.
 To include the MSVC check, use the [prepared bitcode driver](restart.md#scoped-check)
 and run `python tools/check_session_reset.py --slots --launcher target/experiment/release/skyforge.exe --cpus 6 12`.
 
+## Closing idle sessions
+
+[`skyforge session shutdown`](../../usage.md#close-idle-sessions)
+sends an idle host a file notification in the current user's private
+session directory. It never sends a PID or a compiler command. The host
+has to withdraw its own idle ticket to shut down, exactly as on idle
+expiry. A concurrent client can win the ticket first. The shutdown
+command waits up to 15 seconds for the selected directories to disappear.
+It reports a timeout if cleanup is still pending. It cannot prevent
+another caller from starting a new host.
+
+| Two idle copies after cleaning and replacing a target | Close both, ms | First edited test after restart, ms |
+| --- | ---: | ---: |
+| [Windows](close-reset-win.jsonl) | 28 | 434 |
+| [Windows with MSVC slots](close-reset-slots-win.jsonl) | 32 | 466 |
+| [WSL2](close-reset-linux.jsonl) | 26 | 93 |
+
+Each cell is one observation, including command startup. The first
+post-shutdown edit ran the new test in a fresh session. A second
+shutdown closed that host, then an immediate third found none.
+These are restart checks, separate from warm edit measurements.
+
+Both [Windows](close-shutdown-win.jsonl) and [WSL2](close-shutdown-linux.jsonl)
+skipped a busy host while its build script waited for the client.
+The script ran once, the client got the correct result and the next
+shutdown closed the now-idle host. The WSL2 probe also suspended the
+idle host, sent shutdown, let another client claim the ticket and
+resumed the host. The client completed in 84 ms. The script executed
+once and the host then exited. Each profile was disposable.
+
+A [two-target MSVC run](close-pair-slots-win.jsonl) also exercised
+early compiler retirement. Explicit shutdown took 48 ms before a
+restart and 41 ms before resetting only the saved records. Both
+targets linked incrementally on restart, both required a full link
+after record removal and both updated incrementally again on the next
+edit. All 16 executions matched their independent expected values.
+
 ## Reproduce
 
 Use a 0.0.2 [prepared component](../../driver.md#isolated-compiler-experiments)
@@ -124,6 +161,8 @@ Their limits apply only to the disposable scopes they create.
 ```sh
 python tools/check_session_shutdown.py --cpus 6 12
 python tools/check_session_reset.py --cpus 6 12
+# Windows, using the prepared MSVC bitcode driver
+python tools/check_link_targets.py --share --resume --retire --shutdown --cpus 6 12
 python tools/profile_edit.py --itoa target/rc2-itoa --cpus 6 12 --modes auto
 python tools/check_session_budget.py --itoa target/rc2-itoa --cpus 6 12 --first auto
 python3 tools/check_linux_retention.py --cpus 6 12

@@ -110,6 +110,21 @@ Use `SKYFORGE_TRACE=1` to inspect checkpoint restores, query provider
 executions and session selection. `SKYFORGE_SESSION_TRACE=1` reports graph
 and worker reuse. Use the project's regular Cargo release build for final validation.
 
+### Close idle sessions
+
+```sh
+skyforge session shutdown
+```
+
+This closes idle prepared sessions across **all projects in your user
+profile** and waits for their compiler workers to exit. It reports how
+many sessions were busy. A build that wins the race for an idle session
+gets to finish. Close other builds first if you need all hosts gone.
+
+The next test starts a fresh Cargo session. Incremental files, saved
+link histories and project outputs stay on disk. The scheduling
+coordinator still expires on its own. See the [shutdown checks](results/rc2/sessions.md#closing-idle-sessions).
+
 ## Try Cranelift for development
 
 With a compatible nightly toolchain and its `rustc-codegen-cranelift`
