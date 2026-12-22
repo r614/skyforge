@@ -21,6 +21,45 @@ BASE = Path(__file__).resolve().parents[1] / "docs/results/windows"
 
 
 class FixtureIsolation(unittest.TestCase):
+    def test_paired_ripgrep_copies_use_separate_sources_and_stores(self):
+        from profile_processes import project_copies
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            origin = root / "a0"
+            project = scaling.oss.PROJECTS["ripgrep"]
+            source = origin / project.source
+            source.parent.mkdir(parents=True)
+            original = project.needle + "\n"
+            source.write_bytes(original.encode())
+            (origin / "Cargo.lock").write_bytes(b"lock")
+            # A directory stands in for HomebrewFormula on hosts without
+            # permission to create symlinks. Neither form should be copied.
+            (origin / "HomebrewFormula").mkdir()
+            for part in ("cache", "index"):
+                (root / "home/registry" / part).mkdir(parents=True)
+            args = SimpleNamespace(fixture=root, share=True)
+            info = {"project": "ripgrep"}
+            files = "\0".join((project.source, "HomebrewFormula"))
+            with (patch("scaling.load", return_value=(info, project, original, [origin])),
+                  patch("scaling.environment", return_value={}),
+                  patch("oss.command", return_value=files)):
+                for n, arm in enumerate(("control", "candidate")):
+                    if n:
+                        scaling.edit(origin, project, original, "000000")
+                    prior = source.read_bytes()
+                    trial = root / arm
+                    tree = trial / "copy"
+                    settings = {}
+                    _, _, [edit] = project_copies(trial, args, settings, [tree])
+                    self.assertEqual(Path(settings["CARGO_HOME"]), trial / "home")
+                    self.assertFalse((tree / "HomebrewFormula").exists())
+                    self.assertFalse((tree / "skyforge.expected").exists())
+                    self.assertEqual((tree / project.source).read_text(), original)
+                    edit(n)
+                    self.assertEqual(source.read_bytes(), prior)
+            self.assertEqual((root / "control/copy/skyforge.expected").read_text(), "0003e8")
+            self.assertEqual((root / "candidate/copy/skyforge.expected").read_text(), "0003e9")
+
     def test_private_itoa_copy_starts_from_the_pinned_source(self):
         from check_persistent import itoa
         with tempfile.TemporaryDirectory() as tmp:

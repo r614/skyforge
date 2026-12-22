@@ -3,7 +3,7 @@
 //! notifications we fall back to bounded polling.
 use std::{path::Path, thread, time::Duration};
 
-pub(super) struct Watch(Option<native::Changes>);
+pub struct Watch(Option<native::Changes>);
 
 impl Watch {
     pub fn new(dir: &Path) -> Self {

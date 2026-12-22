@@ -12,6 +12,8 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock, mpsc};
 use std::thread;
 
+#[path = "capture.rs"]
+mod capture;
 #[path = "../../../driver/src/eligibility.rs"]
 mod eligibility;
 
@@ -43,6 +45,7 @@ pub(super) struct Pool {
 
 struct Slot {
     unit: (PackageId, Target, CompileMode),
+    captured: bool,
     idle: Mutex<Option<(Identity, Worker)>>,
 }
 
@@ -227,19 +230,44 @@ impl Pool {
                 (
                     !(u.target.is_lib() && u.mode == CompileMode::Build),
                     !u.mode.is_rustc_test(),
-                    u,
+                    u.pkg.package_id(),
+                    &u.target,
+                    u.mode,
                 )
             });
-            for u in candidates {
+            // A dev-dependency may be present on every test command,
+            // even when this particular test never loads it. Only the
+            // final executable can defer diagnostics until completion.
+            let capture = bcx.gctx.get_env_os("SKYFORGE_CAPTURE_TESTS") == Some("1".as_ref())
+                && bcx.gctx.get_env_os("SKYFORGE_SESSION_DRIVER") == Some("1".as_ref())
+                && std::env::var_os("SKYFORGE_INTERNAL_READY").is_some();
+            // Every variant of the same executor key must agree to
+            // the protocol. A feature change can introduce a macro.
+            for variants in candidates.chunk_by(|a, b| {
+                a.pkg.package_id() == b.pkg.package_id() && a.target == b.target && a.mode == b.mode
+            }) {
+                let u = variants[0];
                 let unit = (u.pkg.package_id(), u.target.clone(), u.mode);
-                if !slots.iter().any(|s: &Slot| s.unit == unit) && !uses_macro(bcx, u) {
-                    slots.push(Slot {
-                        unit,
-                        idle: Mutex::new(None),
-                    });
-                    if slots.len() == limit {
-                        break;
-                    }
+                let captured = variants.iter().any(|v| uses_macro(bcx, v));
+                if captured
+                    && !(capture
+                        && u.mode.is_rustc_test()
+                        && variants.iter().all(|&v| {
+                            capture::supported_flags(&v.rustflags)
+                                && v.profile.rustflags.is_empty()
+                                && bcx.extra_args_for(v).is_none()
+                                && v.profile.codegen_backend.is_none()
+                        }))
+                {
+                    continue;
+                }
+                slots.push(Slot {
+                    unit,
+                    captured,
+                    idle: Mutex::new(None),
+                });
+                if slots.len() == limit {
+                    break;
                 }
             }
         }
@@ -283,6 +311,7 @@ impl Pool {
                 let idle = slot.idle.lock().ok()?.take()?;
                 Some(Slot {
                     unit: slot.unit.clone(),
+                    captured: slot.captured,
                     idle: Mutex::new(Some(idle)),
                 })
             })
@@ -299,7 +328,11 @@ impl Pool {
             return None;
         }
         for slot in parked.slots {
-            if let Some(fresh) = self.slots.iter_mut().find(|s| s.unit == slot.unit) {
+            if let Some(fresh) = self
+                .slots
+                .iter_mut()
+                .find(|s| s.unit == slot.unit && s.captured == slot.captured)
+            {
                 // exec still checks the entire effective compiler command
                 // and the worker's liveness before sending a request.
                 *fresh = slot;
@@ -416,12 +449,19 @@ impl Pool {
         if cmd.get_arg0().is_some()
             || cmd.get_program() != self.driver.as_os_str()
             || cmd.get_env("CARGO_PRIMARY_PACKAGE").as_deref() != Some(OsStr::new("1"))
-            || !eligibility::eligible(
-                &cmd.get_args()
-                    .map(|s| s.to_str())
-                    .collect::<Option<Vec<_>>>()?,
-            )
         {
+            return None;
+        }
+        let allowed = if slot.captured {
+            eligibility::captured_test
+        } else {
+            eligibility::eligible
+        };
+        if !allowed(
+            &cmd.get_args()
+                .map(|s| s.to_str())
+                .collect::<Option<Vec<_>>>()?,
+        ) {
             return None;
         }
         let command = cmd.build_command();
@@ -503,7 +543,12 @@ impl Executor for Pool {
                 self.reused.fetch_add(1, Relaxed);
                 Some(worker)
             } else {
-                match Worker::spawn(cmd) {
+                let spawn = if slot.captured {
+                    capture::spawn
+                } else {
+                    Worker::spawn
+                };
+                match spawn(cmd) {
                     Ok(worker) => {
                         self.spawned.fetch_add(1, Relaxed);
                         Some(worker)
@@ -589,9 +634,14 @@ enum Event {
     Closed(usize),
 }
 
+enum Channel {
+    Pipes(mpsc::Receiver<Event>),
+    Capture(capture::Capture),
+}
+
 struct Worker {
     child: Child,
-    events: mpsc::Receiver<Event>,
+    channel: Channel,
     busy: bool,
 }
 
@@ -601,6 +651,8 @@ impl Drop for Worker {
         if self.busy {
             // A partial frame must not leave a producer blocked on a full pipe.
             let _ = self.child.kill();
+        } else if let Channel::Capture(channel) = &self.channel {
+            channel.stop();
         }
         let _ = self.child.wait();
     }
@@ -624,7 +676,7 @@ impl Worker {
         let err = child.stderr.take().unwrap();
         let worker = Self {
             child,
-            events,
+            channel: Channel::Pipes(events),
             busy: false,
         };
         for (which, stream) in [Box::new(out) as Box<dyn Read + Send>, Box::new(err)]
@@ -648,12 +700,19 @@ impl Worker {
         stderr: &mut dyn FnMut(&str) -> Result<()>,
     ) -> Result<u8> {
         self.busy = true;
+        let events = match &mut self.channel {
+            Channel::Pipes(events) => events,
+            Channel::Capture(channel) => {
+                let status = channel.run(&mut self.child, stdout, stderr)?;
+                self.busy = false;
+                return Ok(status);
+            }
+        };
         self.child.stdin.as_mut().unwrap().write_all(b"R")?;
         let mut status = [None; 2];
         let mut result = Ok(());
         while status.contains(&None) {
-            match self
-                .events
+            match events
                 .recv()
                 .context("rustc worker exited before returning a result")?
             {

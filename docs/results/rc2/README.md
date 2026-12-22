@@ -20,6 +20,8 @@ preserving and resetting incremental links on Windows. The
 in a third checkout and of retaining additional processes. The
 [explicit shutdown checks](sessions.md#closing-idle-sessions) cover
 a busy host, a racing client and a fresh start with two linker histories.
+[Tests with procedural macro dependencies](macro-workers.md) measure the
+cost of retaining a compiler that doesn't load the macro on ordinary edits.
 
 ## Combining shared history with persistent tests on Windows
 

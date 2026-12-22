@@ -17,6 +17,7 @@ use std::{
     process::{self, Command, ExitCode, Stdio},
     time::{Duration, Instant, SystemTime},
 };
+pub use watch::Watch as SessionWatch;
 use watch::Watch;
 
 fn enabled(args: &[OsString]) -> bool {

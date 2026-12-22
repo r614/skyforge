@@ -84,8 +84,8 @@ diff --git a/driver/src/main.rs b/driver/src/main.rs
      rustc_driver::install_ice_hook(rustc_driver::DEFAULT_BUG_REPORT_URL, |_| ());
      rustc_driver::install_ctrlc_handler();
      if worker {
--        return worker::serve(&args, native).unwrap_or(ExitCode::FAILURE);
-+        let code = worker::serve(&args, native).unwrap_or(ExitCode::FAILURE);
+-        return worker::serve(&args, native, captured.as_deref()).unwrap_or(ExitCode::FAILURE);
++        let code = worker::serve(&args, native, captured.as_deref()).unwrap_or(ExitCode::FAILURE);
 +        if code == ExitCode::SUCCESS {
 +            rustc_interface::stage::retire_linker();
 +        }

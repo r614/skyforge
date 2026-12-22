@@ -244,9 +244,37 @@ The [Cargo executor](../patches/cargo/stable/executor.rs) dispatches a request o
 
 Each request calls `rustc_driver::run_compiler` again. Rustc creates [fresh scoped compiler threads and session globals](https://github.com/rust-lang/rust/blob/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/compiler/rustc_interface/src/util.rs) and reopens the crate's incremental graph and work products. This matters for thread-local stable-hash caches keyed by pointers into one type context. The driver never passes arena pointers, MIR or type contexts between requests. Reuse of semantic results remains subject to rustc's incremental validation on disk.
 
-The pool targets incremental Cargo JSON invocations. Build scripts, known consumers of procedural macros and unsupported commands use the ordinary execution path. Rustc [keeps loaded procedural macro libraries mapped](https://github.com/rust-lang/rust/blob/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/compiler/rustc_metadata/src/host_dylib.rs). If the driver sees a macro-only dependency after analysis, including a transitive one, it finishes that request and retires. Recheck these assumptions before supporting a new compiler revision.
+The pool targets incremental Cargo JSON invocations. By default, build scripts, known consumers of procedural macros and unsupported commands use the ordinary execution path. Rustc [keeps loaded procedural macro libraries mapped](https://github.com/rust-lang/rust/blob/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/compiler/rustc_metadata/src/host_dylib.rs). If the driver sees a macro-only dependency after analysis, including a transitive one, it finishes that request and retires. Recheck these assumptions before supporting a new compiler revision.
 
-Eligible commands get stable slots for the lifetime of a validated graph. The pool prioritizes a primary library consumed by tests, then test binaries. Other units use ordinary compiler invocations. A busy slot does not block another compilation. Each worker handles up to 32 requests. Ending the session closes the workers' input pipes.
+Eligible commands get stable slots for the lifetime of a validated graph. The pool prioritizes a primary library consumed by tests, then test binaries. Other units use ordinary compiler invocations. A busy slot does not block another compilation. Each worker handles up to 32 requests. Ending the session stops the workers.
+
+### Tests with procedural macro dependencies
+
+A dev-dependency can put a macro library on a test's command line even
+when rustc never loads it. In trusted prepared projects, set
+`SKYFORGE_CAPTURE_TESTS=1` to try retaining the compiler for these final
+`--test` executables. Cargo must select an incremental JSON invocation
+with link output, a supported target and a matching compiler. Only the
+usual Cargo flags and optional `-C target-cpu` or `-C target-feature`
+settings qualify. Project flags stay on the command line.
+
+Macro code can read stdin and write arbitrary bytes to either output
+stream. The [executor](../patches/cargo/stable/capture.rs) supplies
+EOF on stdin and collects output in two files in a private temporary
+directory. It delivers diagnostics after compilation, so errors may
+appear later than usual. The worker and Cargo exchange a request by
+renaming a file in that directory. A compiler that exits without a
+completion marker fails the build even if its exit code is zero. Only
+a failure *before* dispatch permits an ordinary retry.
+
+The compiler retires after loading a macro, on error or at the usual
+worker limits. Cargo still runs every dirty invocation. This protocol
+keeps arbitrary output separate from control messages. It does not
+sandbox a macro, which runs with your account's permissions.
+
+Run `python tools/check_macro_workers.py` after session setup for the
+direct and re-exported macro checks. See [the ripgrep measurements](results/rc2/macro-workers.md)
+for the cost of retaining the compiler.
 
 ### Worker memory
 

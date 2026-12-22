@@ -695,7 +695,14 @@ fn main() -> ExitCode {
     }
     let dcx = EarlyDiagCtxt::new(Default::default());
     let mut args = rustc_driver::args::raw_args(&dcx);
-    let worker = args.get(1).is_some_and(|s| s == "--skyforge-worker-v1");
+    #[cfg(skyforge_shared)]
+    let captured = args
+        .get(1)
+        .and_then(|s| s.strip_prefix("--skyforge-test-worker-v1="))
+        .map(str::to_owned);
+    #[cfg(not(skyforge_shared))]
+    let captured: Option<String> = None;
+    let worker = captured.is_some() || args.get(1).is_some_and(|s| s == "--skyforge-worker-v1");
     if worker {
         #[cfg(any(windows, all(target_os = "linux", target_env = "gnu")))]
         worker::configure();
@@ -714,7 +721,7 @@ fn main() -> ExitCode {
     rustc_driver::install_ice_hook(rustc_driver::DEFAULT_BUG_REPORT_URL, |_| ());
     rustc_driver::install_ctrlc_handler();
     if worker {
-        return worker::serve(&args, native).unwrap_or(ExitCode::FAILURE);
+        return worker::serve(&args, native, captured.as_deref()).unwrap_or(ExitCode::FAILURE);
     }
     let link = args
         .get(1)

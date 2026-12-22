@@ -130,16 +130,26 @@ def project_copies(root, args, env, trees):
     info, project, original, source = scaling.load(fixture, scaling.environment(fixture))
     if info["project"] not in ("regex", "ripgrep"):
         raise ValueError("use a prepared regex or ripgrep fixture")
-    # Only the verified source and oracle go into each disposable directory.
-    # Exclude previous targets, untracked files and the original Git metadata.
+    # Copy the verified harness and tracked files. Regenerate the edit
+    # and its expected answer from the pinned source, including on a
+    # fresh checkout that has never had a skyforge.expected file.
     files = scaling.oss.command(source[0], env, "git", "ls-files", "-z").strip("\0").split("\0")
+    inputs = set(files) | {"Cargo.lock"}
+    # Ripgrep tracks a Homebrew packaging alias to pkg/brew. Git can
+    # materialize it as a symlink or a text file. Exclude just the alias
+    # on every OS, keep its tracked contents and never follow links.
+    if info["project"] == "ripgrep":
+        inputs.discard("HomebrewFormula")
     for tree in trees:
-        for name in set(files) | {"Cargo.lock", "skyforge.expected"}:
+        for name in inputs:
             path = source[0] / name
             if path.resolve() != path or not path.is_relative_to(source[0]) or not path.is_file():
                 raise ValueError(f"unexpected fixture input {name}")
             (tree / name).parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(path, tree / name)
+            if name == project.source:
+                (tree / name).write_bytes(original.encode())
+            else:
+                shutil.copyfile(path, tree / name)
     env["GIT_CEILING_DIRECTORIES"] = str(root)
     env["CARGO_HOME"] = str(fixture / "home")
     if args.share:
@@ -196,19 +206,27 @@ def profile(root, args):
             tree.mkdir()
             edits.append(itoa(tree, args.itoa.resolve(), body=args.body, logic=args.logic, mask=args.mask))
     env.update(SKYFORGE_JOBS=str(args.copies), RUST_TEST_THREADS="1")
-    first = args.prime_first or ("cargo" if args.fixture else "skyforge")
+    first = args.prime_first or ("cargo" if args.fixture and not args.compare_skyforge else "skyforge")
     # Comparing prepared modes needs different source and target roots to
     # avoid swapping an existing host's environment or Cargo fingerprints.
     control = "control" if args.compare_skyforge else "cargo"
     copies = {control: (trees, home), "skyforge": (trees, home)}
     if args.compare_skyforge:
-        controls = [root / f"base-{i}" for i in range(args.copies)]
-        other_home = root / "base-home"
-        shutil.copytree(home / "registry/index", other_home / "registry/index")
-        for tree in controls:
-            tree.mkdir()
-            edits.append(itoa(tree, args.itoa.resolve(), body=args.body, logic=args.logic, mask=args.mask))
+        if args.fixture:
+            base = root / "control"
+            controls = [base / f"copy-{i}" for i in range(args.copies)]
+            other_home = base / "home"
+            _, _, paired_edits = project_copies(base, args, dict(env), controls)
+            edits.extend(paired_edits)
+        else:
+            controls = [root / f"base-{i}" for i in range(args.copies)]
+            other_home = root / "base-home"
+            shutil.copytree(home / "registry/index", other_home / "registry/index")
+            for tree in controls:
+                tree.mkdir()
+                edits.append(itoa(tree, args.itoa.resolve(), body=args.body, logic=args.logic, mask=args.mask))
         copies[control] = (controls, other_home)
+    environments = {}
     observers = {}
     scopes = ExitStack()
     samples = {}
@@ -216,11 +234,16 @@ def profile(root, args):
         for name, (trees, home) in copies.items():
             settings = dict(env)
             if name != "cargo":
+                # The pinned ripgrep config needs explicit prepared sessions
+                # in both arms. Keep the link preset identical in that pair.
+                if args.fixture:
+                    settings["SKYFORGE_PERSIST"] = "1"
+                if args.development and (args.fixture or name == "skyforge"):
+                    settings["SKYFORGE_DEVELOPMENT"] = args.development
                 settings["SKYFORGE_PORT"] = str(compare.port())
                 if args.share:
                     settings["SKYFORGE_COPIES"] = os.pathsep.join(map(str, trees))
-                    if args.itoa:
-                        settings["CARGO_HOME"] = str(home)
+                    settings["CARGO_HOME"] = str(home)
                     if args.compare_skyforge:
                         # Keep each two-copy experiment inside its own user
                         # session budget. Neither arm may evict the other.
@@ -257,16 +280,15 @@ def profile(root, args):
                     settings["SKYFORGE_GREEN"] = "1"
                 if args.imports:
                     settings["SKYFORGE_CGU_GROUPS"] = "imports"
-                if args.fixture:
-                    settings["SKYFORGE_PERSIST"] = "1"
                 if args.frontend:
                     settings["SKYFORGE_FRONTEND_DIR"] = str(root / "queries")
             if name == "skyforge" and args.checkpoint:
                 settings.update(SKYFORGE_GRAPH_WRITES="checkpoint", SKYFORGE_CHECKPOINT_INTERVAL="3")
             if name == "skyforge" and args.hash_driver:
                 settings["SKYFORGE_PIN_DRIVER"] = "0"
-            if name == "skyforge" and args.development:
-                settings["SKYFORGE_DEVELOPMENT"] = args.development
+            if name == "skyforge" and args.capture_tests:
+                settings["SKYFORGE_CAPTURE_TESTS"] = "1"
+            environments[name] = settings
             exe = cargo(settings) if name == "cargo" else args.launcher.resolve()
             command = [exe, "test", "--release", "--frozen", *selection]
             if args.share and name != "cargo":
@@ -284,13 +306,18 @@ def profile(root, args):
                 proc.start()
                 child.close()
             observers[name] = (caller, proc)
-        for n in range(args.rounds + 1):
+        for n in range(args.rounds + 1 + args.prime_edit):
+            # A long serial setup can expire the other arm's first host.
+            # Keep both first edits in the log, outside the warm medians.
+            prime = args.prime_edit and n == 1
+            wave = n - args.prime_edit if n else 0
             for i, edit in enumerate(edits):
                 edit(n + 100 * (i % args.copies))
-            control_first = bool(n % 2) if n else first == control
+            control_first = bool(wave % 2) if wave else first == control
             for name in list(observers) if control_first else reversed(observers):
                 trees, home = copies[name]
                 prepared = name != "cargo"
+                development = environments[name].get("SKYFORGE_DEVELOPMENT")
                 for kind in ("edit", "unchanged"):
                     caller, _ = observers[name]
                     if not n:
@@ -322,8 +349,10 @@ def profile(root, args):
                     if os.name == "nt" and args.lld_jobs and name == "skyforge" and kind == "edit":
                         if not (procs.get("rust-lld") or procs.get("lld-link")) or procs.get("link"):
                             raise RuntimeError(f"expected the bundled LLD linker in this wave: {procs}")
-                    samples.setdefault((name, kind), []).append(row)
-                    print(json.dumps(dict(mode=name, project=project, kind=kind, round=n, processes=procs,
+                    if not prime:
+                        samples.setdefault((name, kind), []).append(row)
+                    stage = f"prime_{kind}" if prime else kind
+                    print(json.dumps(dict(mode=name, project=project, kind=stage, round=wave, processes=procs,
                                           copies=len(trees), run_tests=args.run_tests, calls_ms=latencies,
                                           prime_first=first, inherited_arenas=env.get("MALLOC_ARENA_MAX"),
                                           share=args.share and prepared, objects=sharing,
@@ -347,11 +376,11 @@ def profile(root, args):
                                           typed_queries=args.typed_queries and name == "skyforge",
                                           imports=args.imports and name == "skyforge",
                                           checkpoint=args.checkpoint and name == "skyforge",
-                                          development=args.development if name == "skyforge" else None,
+                                          development=development, capture_tests=args.capture_tests and name == "skyforge",
                                           **{k: round(v, 3) for k, v in row.items()})), flush=True)
                 if not args.run_tests:
                     for tree in trees:
-                        verify_project(tree, env, project, prepared, name == "skyforge" and args.development,
+                        verify_project(tree, environments[name], project, prepared, development,
                                        name == "skyforge" and args.split_runtime)
         for (name, kind), rows in samples.items():
             result = {k: round(median(r[k] for r in rows), 3) for k in rows[0]}
@@ -400,6 +429,10 @@ if __name__ == "__main__":
     parser.add_argument("--proxy", action="store_true")
     parser.add_argument("--compare-skyforge", action="store_true",
                         help="alternate the selected Skyforge options against a separate default Skyforge session")
+    parser.add_argument("--capture-tests", action="store_true",
+                        help="isolate test output when the dependency graph includes procedural macros")
+    parser.add_argument("--prime-edit", action="store_true",
+                        help="log an extra pair of edits after setup, excluded from medians")
     parser.add_argument("--prime-first", choices=("cargo", "skyforge", "control"),
                         help="choose the first arm to populate the OS page cache during setup")
     workers = parser.add_mutually_exclusive_group()
@@ -448,8 +481,8 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if (args.body or args.logic or args.mask) and not args.itoa:
         parser.error("--body, --logic and --mask require --itoa")
-    if args.compare_skyforge and (not args.itoa or not args.share or args.run_tests):
-        parser.error("--compare-skyforge requires --itoa --share with separate correctness checks")
+    if args.compare_skyforge and (not args.share or args.run_tests):
+        parser.error("--compare-skyforge requires --share with separate correctness checks")
     if (args.prime_first == "cargo" and args.compare_skyforge) or (
             args.prime_first == "control" and not args.compare_skyforge):
         parser.error("--prime-first must name a measured arm")

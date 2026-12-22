@@ -2,6 +2,17 @@
 // response files, compiler probes, explicit dynamic dependencies, and inputs
 // that could read our control pipe. The caller can dispatch them as usual.
 pub fn eligible(args: &[&str]) -> bool {
+    check(args, false)
+}
+
+// A captured compiler has no request or status bytes on standard I/O.
+// Only final tests can buffer output until completion. Libraries may
+// need to signal metadata availability before codegen finishes.
+pub fn captured_test(args: &[&str]) -> bool {
+    args.contains(&"--test") && check(args, true)
+}
+
+fn check(args: &[&str], capture: bool) -> bool {
     // rustc expands response files even in the value position of an option.
     if !args.contains(&"--crate-name")
         || !args.contains(&"--out-dir")
@@ -27,7 +38,8 @@ pub fn eligible(args: &[&str]) -> bool {
                 let Some(kinds) = read() else { return false };
                 for kind in kinds.split(',') {
                     match kind {
-                        "link" | "metadata" => emit = true,
+                        "link" => emit = true,
+                        "metadata" if !capture => emit = true,
                         "dep-info" => {}
                         _ => return false,
                     }
@@ -42,7 +54,10 @@ pub fn eligible(args: &[&str]) -> bool {
             "--test" => unit = true,
             "--extern" => {
                 if !read().is_some_and(|s| {
-                    s.contains('=') && (s.ends_with(".rlib") || s.ends_with(".rmeta"))
+                    s.contains('=')
+                        && (s.ends_with(".rlib")
+                            || s.ends_with(".rmeta")
+                            || capture && s.ends_with(std::env::consts::DLL_SUFFIX))
                 }) {
                     return false;
                 }

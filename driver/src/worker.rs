@@ -229,10 +229,46 @@ fn retention_limit() -> usize {
     MAX_RETAINED
 }
 
+fn compile(args: &[String], native: bool, request: usize) -> u8 {
+    let (code, reusable) = super::compile(args, None, native, true);
+    let keep = reusable && request < REQUESTS && code == ExitCode::SUCCESS;
+    let limit = if keep { retention_limit() } else { 0 };
+    let bytes = idle_usage(limit > 0);
+    if env::var_os("SKYFORGE_TRACE").is_some() {
+        let metric = if cfg!(windows) {
+            "private_bytes"
+        } else if cfg!(target_os = "linux") {
+            "anon_swap_bytes"
+        } else {
+            "rss_bytes"
+        };
+        eprintln!(
+            "skyforge: worker request={request} {metric}={} worker_limit_bytes={limit}",
+            bytes.unwrap_or_default()
+        );
+    }
+    if code != ExitCode::SUCCESS {
+        1
+    } else if limit == 0 || bytes.is_none_or(|n| n > limit) {
+        3
+    } else {
+        0
+    }
+}
+
 // Each 'R' reruns the original invocation. Cargo drains both pipes until the
 // NUL delimiter and matching status byte. JSON strings escape embedded NULs.
 // A missing marker (e.g. ICE) must fail the request. Only 2 permits fallback.
-pub fn serve(args: &[String], native: bool) -> io::Result<ExitCode> {
+pub fn serve(args: &[String], native: bool, capture: Option<&str>) -> io::Result<ExitCode> {
+    if let Some(leaf) = capture {
+        if !eligibility::captured_test(&args[1..].iter().map(String::as_str).collect::<Vec<_>>()) {
+            return Ok(ExitCode::FAILURE);
+        }
+        #[cfg(skyforge_shared)]
+        return captured(args, native, leaf);
+        #[cfg(not(skyforge_shared))]
+        return Err(io::Error::other(format!("unsupported worker {leaf}")));
+    }
     let allowed = eligibility::eligible(&args[1..].iter().map(String::as_str).collect::<Vec<_>>());
     for request in 1..=REQUESTS {
         let mut byte = [0];
@@ -242,38 +278,67 @@ pub fn serve(args: &[String], native: bool) -> io::Result<ExitCode> {
         if byte != *b"R" {
             return Ok(ExitCode::FAILURE);
         }
-        let status = if !allowed {
-            2
+        let status = if allowed {
+            compile(args, native, request)
         } else {
-            let (code, reusable) = super::compile(args, None, native, true);
-            let keep = reusable && request < REQUESTS && code == ExitCode::SUCCESS;
-            let limit = if keep { retention_limit() } else { 0 };
-            let bytes = idle_usage(limit > 0);
-            if env::var_os("SKYFORGE_TRACE").is_some() {
-                let metric = if cfg!(windows) {
-                    "private_bytes"
-                } else if cfg!(target_os = "linux") {
-                    "anon_swap_bytes"
-                } else {
-                    "rss_bytes"
-                };
-                eprintln!(
-                    "skyforge: worker request={request} {metric}={} worker_limit_bytes={limit}",
-                    bytes.unwrap_or_default()
-                );
-            }
-            if code != ExitCode::SUCCESS {
-                1
-            } else if limit == 0 || bytes.is_none_or(|n| n > limit) {
-                3
-            } else {
-                0
-            }
+            2
         };
         io::stderr().write_all(&[0, status])?;
         io::stderr().flush()?;
         io::stdout().write_all(&[0, status])?;
         io::stdout().flush()?;
+        if status != 0 {
+            break;
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+// A final test can have procedural macros in its dependency graph even
+// when rustc never loads one. Keep all control traffic off standard I/O.
+// The parent supplied stdin from the null device and captures both output
+// streams. The compiler retires after an actual macro-only dependency.
+#[cfg(skyforge_shared)]
+fn captured(args: &[String], native: bool, leaf: &str) -> io::Result<ExitCode> {
+    use std::{
+        fs,
+        path::PathBuf,
+        time::{Duration, Instant},
+    };
+    let Some(root) = env::var_os("SKYFORGE_INTERNAL_READY") else {
+        return Ok(ExitCode::FAILURE);
+    };
+    if !leaf.starts_with("test-") || !leaf.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return Ok(ExitCode::FAILURE);
+    }
+    let dir = PathBuf::from(root).join(leaf);
+    let idle = dir.join("idle");
+    let request = dir.join("request");
+    let stop = dir.join("stop");
+    let mut changes = cargo_skyforge::SessionWatch::new(&dir);
+    fs::File::create_new(&idle)?;
+    for cycle in 1..=REQUESTS {
+        let start = Instant::now();
+        while !request.try_exists()? {
+            if stop.try_exists()? || start.elapsed() >= Duration::from_secs(20) {
+                match fs::remove_file(&idle) {
+                    Ok(()) => return Ok(ExitCode::SUCCESS),
+                    Err(_) if request.try_exists()? => break,
+                    Err(e) => return Err(e),
+                }
+            }
+            changes.wait(Duration::from_millis(500));
+        }
+        let status = compile(args, native, cycle);
+        io::stderr().flush()?;
+        io::stdout().flush()?;
+        let next = match status {
+            0 => &idle,
+            1 => &dir.join("failed"),
+            3 => &dir.join("retire"),
+            _ => unreachable!(),
+        };
+        fs::rename(&request, next)?;
         if status != 0 {
             break;
         }

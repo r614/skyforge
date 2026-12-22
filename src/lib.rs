@@ -20,6 +20,8 @@ mod share;
 #[doc(hidden)]
 pub use share::{validate_pinned_frame, ColdBaseline, SessionHistory};
 mod storage;
+#[doc(hidden)]
+pub use persistent::SessionWatch;
 use std::{
     env,
     ffi::{OsStr, OsString},
