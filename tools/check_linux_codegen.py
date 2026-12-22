@@ -69,8 +69,13 @@ def check_selection(root):
     shim.write_text('#!/bin/sh\necho called >> shim.log\nexec rustc "$@"\n')
     shim.chmod(0o700)
     launcher = ROOT / "target/partition/release/skyforge.exe" if SUFFIX else DEST / "skyforge"
-    for mode in (("auto", "off") if SUFFIX else ("auto", "off", "override")):
-        settings = env.copy()
+    modes = ["auto", "off", "nonincremental"]
+    if not SUFFIX:
+        modes.append("override")
+    for mode in modes:
+        # Cargo 1.100.1 defaults to non-incremental builds under CI=true.
+        # Exercise both paths independently of the runner's environment.
+        settings = dict(env, CARGO_INCREMENTAL="0" if mode == "nonincremental" else "1")
         if mode == "off":
             settings["SKYFORGE_CGU_GROUPS"] = "off"
         if mode == "override":
