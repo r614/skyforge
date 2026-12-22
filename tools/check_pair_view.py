@@ -90,8 +90,12 @@ class PairedReport(unittest.TestCase):
         with path.open(encoding="utf-8-sig") as stream:
             row = next(r for r in map(json.loads, stream)
                        if r.get("mode") == "session" and r["scenario"] == "edit")
-        row["input_costs"] = [dict(copied_objects=1, copied_bytes=17, object_links=1, alias_links=2)] * 3
-        self.assertEqual(view.compiler_detail(row), dict(first, copies=3, copy_bytes=51, links=9))
+        row["input_costs"] = [
+            dict(hashed_objects=2, hashed_bytes=size, copied_objects=1, copied_bytes=17,
+                 object_links=1, alias_links=2)
+            for size in (31, 37, 41)
+        ]
+        self.assertEqual(view.compiler_detail(row), dict(first, copies=3, copy_bytes=51, hash_bytes=109, links=9))
 
 
 if __name__ == "__main__":
