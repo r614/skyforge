@@ -85,6 +85,28 @@ fn uses_macro(bcx: &BuildContext<'_, '_>, unit: &Unit) -> bool {
     false
 }
 
+// A separate metadata identity keeps opt-in development objects and
+// every consumer in their own Cargo fingerprint and rustc history.
+pub(crate) fn literal_data(bcx: &BuildContext<'_, '_>, unit: &Unit) -> bool {
+    bcx.gctx.get_env_os("SKYFORGE_LITERAL_DATA") == Some("1".as_ref())
+        && bcx.gctx.get_env_os("SKYFORGE_SESSION_DRIVER") == Some("1".as_ref())
+        && unit.mode == CompileMode::Build
+        && unit.kind.is_host()
+        && unit.profile.incremental
+        && unit.profile.opt_level.as_str() != "0"
+        && unit.profile.codegen_backend.is_none()
+        && unit.profile.rustflags.is_empty()
+        && bcx.ws.is_member(&unit.pkg)
+        && unit.target.is_lib()
+        && matches!(
+            unit.target.rustc_crate_types().as_slice(),
+            [CrateType::Lib | CrateType::Rlib]
+        )
+        && unit.rustflags.is_empty()
+        && bcx.extra_args_for(unit).is_none()
+        && !uses_macro(bcx, unit)
+}
+
 // Cargo can retry with an argument file. sccache 0.18 expands that file
 // again when launching its dep-info probe, which can fail with Win32 206.
 // Keep long commands on Cargo's own response-file path.

@@ -1,0 +1,26 @@
+diff --git a/src/compiler/build_runner/compilation_files.rs b/src/compiler/build_runner/compilation_files.rs
+--- a/src/compiler/build_runner/compilation_files.rs
++++ b/src/compiler/build_runner/compilation_files.rs
+@@ -757,6 +757,9 @@
+     let mut shared_hasher = StableHasher::new();
+ 
+     METADATA_VERSION.hash(&mut shared_hasher);
++    if crate::skyforge::literal_data(bcx, unit) {
++        "skyforge_literal_data_v1".hash(&mut shared_hasher);
++    }
+ 
+     let ws_root = if unit.is_std {
+         // SourceId for stdlib crates is an absolute path inside the sysroot.
+diff --git a/src/compiler/mod.rs b/src/compiler/mod.rs
+--- a/src/compiler/mod.rs
++++ b/src/compiler/mod.rs
+@@ -1508,6 +1508,9 @@
+     cmd.args(&check_cfg_args(unit));
+ 
+     let meta = build_runner.files().metadata(unit);
++    if crate::skyforge::literal_data(bcx, unit) {
++        cmd.arg("-C").arg("metadata=skyforge_literal_data_v1");
++    }
+     cmd.arg("-C")
+         .arg(&format!("metadata={}", meta.c_metadata()));
+     if let Some(c_extra_filename) = meta.c_extra_filename() {

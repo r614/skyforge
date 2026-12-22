@@ -14,6 +14,7 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 mod executor;
+pub(crate) use executor::literal_data;
 pub(crate) mod foreground;
 mod registry;
 pub mod validation;
@@ -71,7 +72,9 @@ pub(crate) fn shared_output(ws: &Workspace<'_>, name: &str, development: bool) -
         // the runtime and registry profile distinction in the leaf.
         hash.update(name.as_bytes()).update(&[0]);
     }
-    let hash = hash.update(relative.as_os_str().as_encoded_bytes()).finalize();
+    let hash = hash
+        .update(relative.as_os_str().as_encoded_bytes())
+        .finalize();
     let suffix = format!("s-{}", &hash.to_hex()[..32]);
     let parent = target.join(if development { "skyforge-dev" } else { name });
     let dir = parent.as_path_unlocked().join(&suffix);
