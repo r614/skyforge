@@ -1,6 +1,8 @@
 # Skyforge 0.0.2 measurements
 
 The [compiler experiments](compiler.md) cover Windows and Linux on WSL2.
+The [range and operator checks](compiler.md#changing-the-range-without-recompiling-its-callers)
+measure which edits kept every downstream native object.
 The [Linux memory report](linux-memory.md) separates page cache, live
 compilers and idle retention. The [restart check](restart.md) covers
 preserving and resetting incremental links on Windows.

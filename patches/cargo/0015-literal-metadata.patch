@@ -1,0 +1,24 @@
+diff --git a/src/compiler/build_runner/compilation_files.rs b/src/compiler/build_runner/compilation_files.rs
+--- a/src/compiler/build_runner/compilation_files.rs
++++ b/src/compiler/build_runner/compilation_files.rs
+@@ -758,7 +758,7 @@
+ 
+     METADATA_VERSION.hash(&mut shared_hasher);
+     if crate::skyforge::literal_data(bcx, unit) {
+-        "skyforge_literal_data_v1".hash(&mut shared_hasher);
++        crate::skyforge::LITERAL_METADATA.hash(&mut shared_hasher);
+     }
+ 
+     let ws_root = if unit.is_std {
+diff --git a/src/compiler/mod.rs b/src/compiler/mod.rs
+--- a/src/compiler/mod.rs
++++ b/src/compiler/mod.rs
+@@ -1509,7 +1509,7 @@
+ 
+     let meta = build_runner.files().metadata(unit);
+     if crate::skyforge::literal_data(bcx, unit) {
+-        cmd.arg("-C").arg("metadata=skyforge_literal_data_v1");
++        cmd.arg("-C").arg(crate::skyforge::LITERAL_METADATA);
+     }
+     cmd.arg("-C")
+         .arg(&format!("metadata={}", meta.c_metadata()));

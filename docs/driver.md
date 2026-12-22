@@ -474,14 +474,25 @@ against the new data. Rustc still checks the initializer, the caller and
 all incremental dependencies. The source files stay untouched.
 
 The [Cargo overlay](../patches/cargo/0014-literal-data.patch) gives
-eligible units a different metadata hash and a tracked compiler marker.
-Changing the option separates both library and consumer histories.
+eligible units a different metadata hash and a [versioned compiler
+marker](../patches/cargo/0015-literal-metadata.patch). Changing the option
+or its version separates both library and consumer histories.
 Only optimized incremental native workspace library units are eligible.
 Custom compiler flags, extra arguments and procedural macro dependencies
 are excluded. The hook looks at ordinary generic free functions and
 inherent methods in the crate root, with explicit `&str` or `&[u8]`
 results. It follows direct returns and tail branches. It leaves macros,
-closures, unsafe blocks, const functions and fixed-size arrays alone.
+closures, unsafe blocks, const functions and fixed-size array results alone.
+
+Version 2 also handles `&input[2..8]` returned as `&str` or `&[T]`. The
+[range hook](../driver/src/literal/bounds.rs) stores the two bounds in
+one immutable pair. Both must be small decimal integer literals (0 to
+65535), unsuffixed or explicitly `usize`. Inclusive and computed bounds
+stay in the original code. The compiler infers the original index type
+before the hook can use the pair. A custom `Index<Range<i32>>` keeps its
+`i32` endpoints. In a trace, `typed_ranges` counts substitutions in
+newly lowered bodies. Cached bodies can bypass this step entirely.
+See [range and operator edits](results/rc2/compiler.md#changing-the-range-without-recompiling-its-callers).
 
 The extra indirection can affect inlining, data layout, address equality,
 debugging and execution speed. Keep this off for release validation.

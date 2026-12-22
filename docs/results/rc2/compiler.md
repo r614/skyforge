@@ -482,6 +482,10 @@ The ripgrep row predates the new automatic grouping of imported generics.
 
 ## Returning constant data from generic code
 
+The literal-only results in this section and the next use the
+version 1 hook at `fab09ee`. The [version 2 comparison](#changing-the-range-without-recompiling-its-callers)
+uses the same fixture and adds an arithmetic control.
+
 The pinned itoa fixture adds a branch to `Buffer::format<I>`. On one
 input the method returns six hexadecimal characters. The benchmark
 changes those characters on every edit. Upstream itoa does not contain
@@ -600,6 +604,82 @@ control. Values are Cargo → Skyforge.
 
 ```sh
 python3 tools/check_linux_memory.py --itoa target/rc2-itoa --cpus 6 12 --cases body body-data body-split
+```
+
+## Changing the range without recompiling its callers
+
+Version 2 of `SKYFORGE_LITERAL_DATA=1` also separates a pair of literal
+bounds from a generic function that returns a borrowed slice. The
+[driver](../../../driver/src/literal/bounds.rs) keeps the original range
+for type inference. Only a matching typed expression can use the two
+`usize` values from the library. This is a development option. It can
+cost a load in the generated program. It does not predict which
+branches or instructions are equivalent.
+
+[Windows](bounds-win.jsonl) and [WSL2](bounds-linux.jsonl) used a
+separate consumer built by unmodified rustc. Each of three changes to
+text, byte and generic slice windows, including a reversion, kept all
+18 consumer objects. Editing an `Index<Range<i32>>` implementation's
+input instead retained 16. The programs checked the actual selected
+elements, a short input, a panic location and a custom indexing
+operation. The ordinary and modified compilers both rejected a bad
+index type.
+
+Four alternating edits per arm with tracing and one Cargo job.
+The times include the library, consumer build and link. Both arms
+use the static test runtime. Each row compares the prepared default
+to the data option.
+
+| Single copy | Wall ms | Test frontend ms | Submit ms | Join ms | Test compiler CPU ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [Windows, range](bounds-win-body.jsonl) | 283 → 210 | 33.1 → 32.4 | 51.8 → 9.3 | 37.3 → 7.6 | 148.4 → 70.3 |
+| [WSL2, range](bounds-body.jsonl) | 111 → 66.5 | 14.8 → 14.7 | 29.9 → 3.8 | 18.8 → 0.1 | 67.9 → 25.0 |
+| [WSL2, arithmetic](logic-body.jsonl) | 109.5 → 114 | 15.2 → 15.7 | 30.3 → 30.9 | 18.1 → 18.5 | 69.7 → 69.7 |
+
+The range edit went from nine of ten consumer objects retained to
+eleven of eleven on both systems. The arithmetic control changes
+addition to XOR to OR on bytes of the formatted string. It calculates
+the bounds at runtime. Both arms kept nine of ten, and the data option
+slowed down the single-copy build. Submission and join measure wall
+time in the calling thread.
+
+### Two copies with Cargo's default job count
+
+[Range waves](bounds-scopes.jsonl) and [arithmetic waves](logic-scopes.jsonl)
+on WSL2. Each row is the median of four warm `test --release --no-run`
+waves per arm on the same two logical CPUs. Cargo chooses its own
+parallelism within the CPU allocation. Both arms use independent
+outputs and run the resulting executables outside the timer. See the
+[cgroup method](linux-memory.md#reproduce). Each row has its own
+Cargo control and reports Cargo → Skyforge.
+
+| Edit and option | Wall ms | Tree CPU ms | Cgroup peak MiB | Sampled peak anonymous MiB |
+| --- | ---: | ---: | ---: | ---: |
+| Range, automatic | 151.5 → 119.9 | 277.8 → 215.7 | 88.1 → 83.6 | 68.1 → 56.9 |
+| Range, data | 146.4 → 77.6 | 273.2 → 130.1 | 91.3 → 81.2 | 64.4 → 51.1 |
+| Range, data and prelinked runtime | 148.9 → 66.2 | 274.7 → 118.6 | 91.7 → 82.3 | 66.0 → 51.2 |
+| Range, data repeat | 144.7 → 73.3 | 271.9 → 128.1 | 90.6 → 86.2 | 62.2 → 51.3 |
+| Arithmetic, automatic | 149.8 → 122.3 | 281.2 → 220.2 | 90.0 → 83.9 | 65.0 → 57.2 |
+| Arithmetic, data | 148.2 → 118.2 | 279.7 → 218.0 | 90.8 → 83.7 | 65.1 → 57.2 |
+| Arithmetic, data and prelinked runtime | 152.9 → 124.4 | 288.3 → 225.7 | 89.9 → 87.7 | 61.6 → 57.2 |
+
+The best range result was **2.25×**. In that row summed peak RSS rose
+from 333 to 407 MiB, including shared mappings. Retained anonymous
+memory rose from zero to 20.5 MiB until idle shutdown. The arithmetic
+control stayed near **1.22–1.25×** and the prelinked runtime did not
+help in that run. Both edits are controlled changes to the pinned itoa
+fixture. Neither measures all edits in a project.
+
+Run the first two commands on either platform. For the paired Linux
+commands prepare the [runtime](#linux-link-cost) and use the Linux-only
+PATH from the [memory check](linux-memory.md#reproduce).
+
+```sh
+python3 tools/check_literal_data.py --cpus 6 12
+python3 tools/profile_edit.py --itoa target/rc2-itoa --cpus 6 12 --body --modes auto data
+python3 tools/profile_edit.py --itoa target/rc2-itoa --cpus 6 12 --logic --modes auto data
+python3 tools/check_linux_memory.py --itoa target/rc2-itoa --cpus 6 12 --cases jobs-body jobs-bounds jobs-bounds-split jobs-bounds
+python3 tools/check_linux_memory.py --itoa target/rc2-itoa --cpus 6 12 --cases jobs-logic jobs-logic-data jobs-logic-split
 ```
 
 ## Earlier controls

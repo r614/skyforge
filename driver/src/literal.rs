@@ -1,12 +1,24 @@
-//! Development experiment for generic functions returning borrowed literals.
+//! Opt-in development data for generic functions returning borrowed values.
 //! Put each directly returned literal in a private static in the defining
 //! library. A downstream monomorphization can then refer to the symbol
 //! even when its value changes. Rustc compiles both the initializer and
 //! the uses and owns every decision to reuse a query or an object.
+//! Index ranges require an additional check after Rust type inference.
 use rustc_ast::{ast::*, token};
 use rustc_session::{config::OptLevel, Session};
-use rustc_span::{sym, Ident, Symbol};
+use rustc_span::{sym, Ident, Span, Symbol};
 use rustc_structures::CrateType;
+mod bounds;
+pub(super) use bounds::install;
+
+pub fn marked(opts: &rustc_session::config::Options) -> bool {
+    let [marker, hash] = opts.cg.metadata.as_slice() else {
+        return false;
+    };
+    marker == "skyforge_literal_data_v2"
+        && hash.len() == 16
+        && hash.bytes().all(|b| b.is_ascii_hexdigit())
+}
 
 pub fn prepare(sess: &Session, krate: &mut Crate, trace: bool) {
     let opts = &sess.opts;
@@ -14,12 +26,7 @@ pub fn prepare(sess: &Session, krate: &mut Crate, trace: bool) {
     // for local library builds with no macro dependencies. A build script
     // can change the compiler's environment after Cargo has selected the
     // unit. Use only the tracked marker paired with Cargo's normal hash.
-    let [marker, hash] = opts.cg.metadata.as_slice() else {
-        return;
-    };
-    if marker != "skyforge_literal_data_v1"
-        || hash.len() != 16
-        || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+    if !marked(opts)
         || opts.test
         || opts.incremental.is_none()
         || opts.optimize == OptLevel::No
@@ -87,6 +94,7 @@ fn function(f: &mut Fn) -> usize {
         TyKind::Slice(element) if matches!(&element.kind, TyKind::Path(None, path) if *path == sym::u8) => {
             Borrowed::Bytes
         }
+        TyKind::Slice(_) => Borrowed::Slice,
         _ => return 0,
     };
     f.body.as_deref_mut().map_or(0, |b| result.block(b, true))
@@ -96,6 +104,7 @@ fn function(f: &mut Fn) -> usize {
 enum Borrowed {
     Text,
     Bytes,
+    Slice,
 }
 
 impl Borrowed {
@@ -133,6 +142,10 @@ impl Borrowed {
                 .filter_map(|arm| arm.body.as_deref_mut())
                 .map(|e| self.branch(e, tail))
                 .sum(),
+            ExprKind::AddrOf(BorrowKind::Ref, Mutability::Not, inner) if tail => {
+                bounds::prepare(inner);
+                0
+            }
             ExprKind::Lit(lit)
                 if tail
                     && lit.suffix.is_none()
@@ -157,85 +170,120 @@ impl Borrowed {
     // <original>; VALUE } or its byte slice equivalent. Keep the span,
     // spelling and escapes. No generated files or source-map inputs.
     fn materialize(self, expr: &mut Expr, lit: token::Lit) {
-        let id = DUMMY_NODE_ID;
         let span = expr.span;
         let ident = Ident::new(Symbol::intern("__SKYFORGE_TEXT"), span);
-        let literal = Expr {
-            id,
-            kind: ExprKind::Lit(lit),
+        let mut value = expression(span, ExprKind::Lit(lit));
+        value.tokens = expr.tokens.take();
+        let inner = match self {
+            Self::Text => primitive(span, sym::str),
+            Self::Bytes => ty(span, TyKind::Slice(primitive(span, sym::u8))),
+            Self::Slice => return,
+        };
+        let read = expression(span, ExprKind::Path(None, Path::from_ident(ident)));
+        bind(expr, ident, inner, value, read, None);
+    }
+}
+
+fn ty(span: Span, kind: TyKind) -> Box<Ty> {
+    Box::new(Ty {
+        id: DUMMY_NODE_ID,
+        kind,
+        span,
+    })
+}
+
+fn primitive(span: Span, name: Symbol) -> Box<Ty> {
+    let path = Path {
+        span,
+        segments: std::iter::once(PathSegment::path_root(span))
+            .chain(
+                [sym::core, sym::primitive, name]
+                    .map(|part| PathSegment::from_ident(Ident::new(part, span))),
+            )
+            .collect(),
+    };
+    ty(span, TyKind::Path(None, path))
+}
+
+fn expression(span: Span, kind: ExprKind) -> Box<Expr> {
+    Box::new(Expr {
+        id: DUMMY_NODE_ID,
+        kind,
+        span,
+        attrs: Default::default(),
+        tokens: None,
+    })
+}
+
+fn bind(
+    expr: &mut Expr,
+    ident: Ident,
+    inner: Box<Ty>,
+    value: Box<Expr>,
+    read: Box<Expr>,
+    alternative: Option<(Ident, Box<Expr>)>,
+) {
+    let id = DUMMY_NODE_ID;
+    let span = expr.span;
+    let item = Item {
+        attrs: Default::default(),
+        id,
+        span,
+        vis: Visibility {
+            kind: VisibilityKind::Inherited,
             span,
-            attrs: Default::default(),
-            tokens: expr.tokens.take(),
-        };
-        let primitive = match self {
-            Self::Text => sym::str,
-            Self::Bytes => sym::u8,
-        };
-        let path = Path {
-            span,
-            segments: std::iter::once(PathSegment::path_root(span))
-                .chain(
-                    [sym::core, sym::primitive, primitive]
-                        .map(|name| PathSegment::from_ident(Ident::new(name, span))),
-                )
-                .collect(),
-        };
-        let ty = |kind| Box::new(Ty { id, kind, span });
-        let primitive = ty(TyKind::Path(None, path));
-        let borrowed = match self {
-            Self::Text => primitive,
-            Self::Bytes => ty(TyKind::Slice(primitive)),
-        };
-        let item = Item {
-            attrs: Default::default(),
-            id,
-            span,
-            vis: Visibility {
-                kind: VisibilityKind::Inherited,
+        },
+        kind: ItemKind::Static(Box::new(StaticItem {
+            ident,
+            ty: ty(
                 span,
-            },
-            kind: ItemKind::Static(Box::new(StaticItem {
-                ident,
-                ty: ty(TyKind::Ref(
+                TyKind::Ref(
                     None,
                     MutTy {
-                        ty: borrowed,
+                        ty: inner,
                         mutbl: Mutability::Not,
                     },
-                )),
-                safety: Safety::Default,
-                mutability: Mutability::Not,
-                expr: Some(Box::new(literal)),
-                define_opaque: None,
-                eii_impl: None,
-            })),
-            tokens: None,
-        };
-        let value = Expr {
+                ),
+            ),
+            safety: Safety::Default,
+            mutability: Mutability::Not,
+            expr: Some(value),
+            define_opaque: None,
+            eii_impl: None,
+        })),
+        tokens: None,
+    };
+    let mut block = Block {
+        stmts: Default::default(),
+        id,
+        rules: BlockCheckMode::Default,
+        span,
+    };
+    let stmt = |kind| Stmt { id, kind, span };
+    block.stmts.push(stmt(StmtKind::Item(Box::new(item))));
+    let tail = if let Some((name, original)) = alternative {
+        // Keep the proposed range in a separate local initializer.
+        // The original tail still supplies all inference constraints.
+        let local = Local {
             id,
-            kind: ExprKind::Path(None, Path::from_ident(ident)),
+            super_: None,
+            pat: Box::new(Pat {
+                id,
+                kind: PatKind::Ident(BindingMode::NONE, name, None),
+                span,
+            }),
+            ty: None,
+            kind: LocalKind::Init(read),
             span,
+            colon_sp: None,
             attrs: Default::default(),
             tokens: None,
         };
-        let stmts = [
-            Stmt {
-                id,
-                kind: StmtKind::Item(Box::new(item)),
-                span,
-            },
-            Stmt {
-                id,
-                kind: StmtKind::Expr(Box::new(value)),
-                span,
-            },
-        ];
-        let block = Block {
-            stmts: stmts.into_iter().collect(),
-            id,
-            rules: BlockCheckMode::Default,
-            span,
-        };
-        expr.kind = ExprKind::Block(Box::new(block), None);
-    }
+        block.stmts.push(stmt(StmtKind::Let(Box::new(local))));
+        original
+    } else {
+        read
+    };
+    block.stmts.push(stmt(StmtKind::Expr(tail)));
+    expr.kind = ExprKind::Block(Box::new(block), None);
 }

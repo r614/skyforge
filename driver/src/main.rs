@@ -351,6 +351,8 @@ impl Callbacks for Driver {
                 &sess.target,
             );
             Box::new(Backend {
+                #[cfg(skyforge_shared)]
+                literal_data: literal::marked(&sess.opts),
                 inputs,
                 inner,
                 trace,
@@ -427,6 +429,8 @@ impl Callbacks for Driver {
 }
 
 struct Backend {
+    #[cfg(skyforge_shared)]
+    literal_data: bool,
     inputs: Option<Arc<inputs::Stats>>,
     incremental_link: bool,
     link: Option<String>,
@@ -521,6 +525,10 @@ impl CodegenBackend for Backend {
         green::install(&mut providers.queries);
         #[cfg(skyforge_shared)]
         instances::install(providers);
+        #[cfg(skyforge_shared)]
+        if self.literal_data {
+            literal::install(&mut providers.queries);
+        }
         if self.trace {
             queries::install(&mut providers.queries);
         }

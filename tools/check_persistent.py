@@ -487,7 +487,7 @@ def toolchain(exe, root, env):
     time.sleep(11)
 
 
-def itoa(tree, fixture, *, body=False):
+def itoa(tree, fixture, *, body=False, logic=False):
     import scaling
     _, project, original, trees = scaling.load(fixture, scaling.environment(fixture))
     assert project == scaling.oss.PROJECTS["itoa"]
@@ -495,17 +495,27 @@ def itoa(tree, fixture, *, body=False):
         shutil.copyfile(trees[0] / name, tree / name)
     for name in ("src", "tests"):
         shutil.copytree(trees[0] / name, tree / name)
-    if body:
-        # Same library and test harness. Keep one returned literal fixed,
-        # but edit executable instructions in the generic method instead.
+    if body or logic:
+        # Same library and test harness. Hold the returned literal fixed.
+        # Change either two range bounds or an operator on the runtime bytes.
         with (tree / project.tests).open("a", encoding="utf-8") as tests:
             tests.write('\n#[test] fn fixed_branch() { '
                         'assert_eq!(itoa::Buffer::new().format(63085124u64), "fixed"); }\n')
 
         def change(n):
             start = n % 3
+            if logic:
+                # For '5' and '4' the sum, xor and or are 105, 1 and 53.
+                # Their residues are 0, 1 and 2. No literal endpoints change.
+                op = ("+", "^", "|")[start]
+                selection = ("let a = string.as_bytes()[0] as usize; "
+                             "let b = string.as_bytes()[1] as usize; "
+                             f"let offset = (a {op} b) % 3; "
+                             "return &string[offset..offset + 6];")
+            else:
+                selection = f"return &string[{start}..{start + 6}];"
             fragment = ('if string == "63085124" { return "fixed"; }\n'
-                        f'        if string == "54123789" {{ return &string[{start}..{start + 6}]; }}\n'
+                        f'        if string == "54123789" {{ {selection} }}\n'
                         '        ' + project.needle)
             (tree / project.source).write_bytes(original.replace(project.needle, fragment).encode())
             (tree / "skyforge.expected").write_bytes((b"541237", b"412378", b"123789")[start])

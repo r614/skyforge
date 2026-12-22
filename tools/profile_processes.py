@@ -173,7 +173,7 @@ def profile(root, args):
         project, selection, edits = "itoa", ("--test", "test"), []
         for tree in trees:
             tree.mkdir()
-            edits.append(itoa(tree, args.itoa.resolve(), body=args.body))
+            edits.append(itoa(tree, args.itoa.resolve(), body=args.body, logic=args.logic))
     env.update(SKYFORGE_JOBS=str(args.copies), RUST_TEST_THREADS="1")
     first = args.prime_first or ("cargo" if args.fixture else "skyforge")
     observers = {}
@@ -276,7 +276,7 @@ def profile(root, args):
                                           prime_first=first, inherited_arenas=env.get("MALLOC_ARENA_MAX"),
                                           share=args.share and name == "skyforge", objects=sharing,
                                           workers=(args.workers or "auto") if name == "skyforge" else None,
-                                          body=args.body,
+                                          body=args.body, logic=args.logic,
                                           cargo_default_jobs=args.cargo_default_jobs,
                                           literal_data=args.literal_data and name == "skyforge",
                                           trim_mode=args.trim_mode if name == "skyforge" else None,
@@ -327,7 +327,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     fixtures = parser.add_mutually_exclusive_group(required=True)
     fixtures.add_argument("--itoa", type=Path)
-    parser.add_argument("--body", action="store_true", help="edit slice bounds in the itoa probe")
+    edit = parser.add_mutually_exclusive_group()
+    edit.add_argument("--logic", action="store_true", help="change arithmetic on runtime bytes in the itoa probe")
+    edit.add_argument("--body", action="store_true", help="edit slice bounds in the itoa probe")
     parser.add_argument("--cargo-default-jobs", action="store_true",
                         help="leave Cargo's own job count unset in both arms")
     fixtures.add_argument("--fixture", type=Path, help="a pinned regex or ripgrep scaling fixture")
@@ -370,11 +372,11 @@ if __name__ == "__main__":
     parser.add_argument("--split-runtime", action="store_true", help="enable the prepared Linux test runtime")
     parser.add_argument("--typed-queries", action="store_true", help="reuse typed rustc instance selections")
     parser.add_argument("--green", action="store_true", help="recover checked trait predicates")
-    parser.add_argument("--literal-data", action="store_true", help="try separate storage for returned text")
+    parser.add_argument("--literal-data", action="store_true", help="store returned text and eligible slice bounds in the defining library")
     parser.add_argument("--imports", action="store_true", help="co-locate a generic definition with its sole importer")
     args = parser.parse_args()
-    if args.body and not args.itoa:
-        parser.error("--body requires --itoa")
+    if (args.body or args.logic) and not args.itoa:
+        parser.error("--body and --logic require --itoa")
     if args.cargo_default_jobs and (not args.itoa or not args.cpus or len(args.cpus) > 2):
         parser.error("--cargo-default-jobs requires --itoa and one or two explicit CPUs")
     if args.linux_cgroup:

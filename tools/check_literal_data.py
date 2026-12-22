@@ -80,7 +80,7 @@ def direct(root, driver, env):
                     SKYFORGE_SESSION_DRIVER="1")
     base = [driver, "api.rs", "--edition=2021", "--crate-type=rlib",
             "-Copt-level=3", "-Cincremental=library", "-Cmetadata=api"]
-    marked = [*base[:-1], "-Cmetadata=skyforge_literal_data_v1", "-Cmetadata=0123456789abcdef"]
+    marked = [*base[:-1], "-Cmetadata=skyforge_literal_data_v2", "-Cmetadata=0123456789abcdef"]
     source = root / "api.rs"
     (root / "input").write_text("included", encoding="utf-8")
     (root / "consumer.rs").write_text(CONSUMER, encoding="utf-8")
@@ -90,7 +90,8 @@ def direct(root, driver, env):
     # An environment setting without Cargo's tracked marker is insufficient.
     _, plain = run(base, root, settings)
     assert not numbers(plain, "returned_literals"), plain
-    for args in [marked[:-1], [*marked[:-1], "-Cmetadata=api"], [*marked, "-Cmetadata=extra"]]:
+    for args in [marked[:-1], [*marked[:-1], "-Cmetadata=api"], [*marked, "-Cmetadata=extra"],
+                 [*marked[:-2], "-Cmetadata=skyforge_literal_data_v1", marked[-1]]]:
         _, plain = run(args, root, settings)
         assert not numbers(plain, "returned_literals"), plain
     _, fixed = run(marked, root, dict(settings, SKYFORGE_LITERAL_DATA="0"))
@@ -128,6 +129,94 @@ def direct(root, driver, env):
             _, err = run(cmd, root, settings, success=False)
             assert code in err, err
     print(json.dumps(dict(case="diagnostics", type_error=True, missing_name=True)))
+
+
+
+RANGES = """
+#![no_std]
+#![deny(warnings, unsafe_code, unused_qualifications)]
+pub fn window<T>(_: T, input: &str) -> &str { &input[LO..HI] }
+pub fn bytes<T>(_: T, b: &[u8]) -> &[u8] {
+    if b.len() > 7 { return &b[LO..HI]; }
+    b
+}
+pub fn array<T>(a: &[T]) -> &[T] { &a[LO..HI] }
+pub fn inclusive<T>(_: T, b: &str) -> &str { &b[0..=5] }
+pub fn computed<T>(_: T, b: &str, n: usize) -> &str { &b[n..n+4] }
+pub struct Custom(pub &'static str);
+impl core::ops::Index<core::ops::Range<i32>> for Custom {
+    type Output = str;
+    fn index(&self, r: core::ops::Range<i32>) -> &str {
+        &self.0[r.start as usize+1..r.end as usize+1]
+    }
+}
+pub fn unusual<T>(_: T, v: &Custom) -> &str { &v[CUSTOM..6] }
+"""
+
+RANGE_CONSUMER = """
+fn main() {
+    let input = "0123456789";
+    let start: usize = std::env::args().nth(1).unwrap().parse().unwrap();
+    let custom: usize = std::env::args().nth(2).unwrap().parse().unwrap();
+    let end = start + 6;
+    let expected = &input[start..end];
+    assert_eq!(api::window('a', input), expected);
+    assert_eq!(api::window(42u16, input), expected);
+    assert_eq!(api::bytes((), input.as_bytes()), expected.as_bytes());
+    assert_eq!(api::bytes((), b"short"), b"short");
+    let words = [10u16, 90, 60, 50, 1, 0, 8, 9, 10];
+    assert_eq!(api::array(&words), &words[start..end]);
+    assert_eq!(api::unusual(0, &api::Custom(input)), &input[custom+1..7]);
+    assert_eq!(api::inclusive((), input), "012345");
+    assert_eq!(api::computed((), input, start), &input[start..start+4]);
+    // An invalid range still panics at the actual indexing expression.
+    std::panic::set_hook(Box::new(|info| {
+        let location = info.location().unwrap();
+        let source = std::fs::read_to_string(location.file()).unwrap();
+        let line = source.lines().nth(location.line() as usize - 1).unwrap();
+        assert!(line.contains("pub fn window"));
+    }));
+    assert!(std::panic::catch_unwind(|| api::window(false, "a")).is_err());
+}
+"""
+
+
+def ranges(tree, driver, env):
+    tree.mkdir()
+    rustc = cargo(env).with_name("rustc" + SUFFIX)
+    flags = ["api.rs", "--edition=2021", "--crate-type=rlib", "-Copt-level=3"]
+    cmd = [driver, *flags, "-Cincremental=library",
+           "-Cmetadata=skyforge_literal_data_v2", "-Cmetadata=0123456789abcdef"]
+    settings = dict(env, SKYFORGE_BACKEND_JOBS="1", SKYFORGE_SESSION_DRIVER="1")
+    source = tree / "api.rs"
+    (tree / "consumer.rs").write_text(RANGE_CONSUMER)
+    history = {}
+    for step, (start, custom) in enumerate(((0, 0), (1, 0), (2, 0), (0, 0), (0, 1))):
+        body = RANGES.replace("LO", str(start)).replace("HI", str(start + 6)).replace("CUSTOM", str(custom))
+        source.write_text(body)
+        _, log = run(cmd, tree, settings)
+        lifted = sum(numbers(log, "typed_ranges"))
+        if step == 0:
+            # Only window, bytes and array. The custom i32 indexer still
+            # infers i32 at the original unsuffixed endpoints.
+            assert lifted == 3, log
+        run([rustc, "consumer.rs", "--edition=2021", "-Cincremental=consumer-inc",
+             "-Copt-level=3", "--extern", "api=libapi.rlib"], tree, env)
+        run([tree / ("consumer" + SUFFIX), str(start), str(custom)], tree, env)
+        crate, = (tree / "consumer-inc").glob("consumer-*")
+        current = {k: v for k, v in products(crate).items() if k.endswith(".o")}
+        retained = sum(v == history.get(k) for k, v in current.items())
+        assert current
+        if step in (1, 2, 3):
+            assert retained == len(current), (step, retained, len(current))
+        print(json.dumps(dict(case="typed_range", step=step, typed_ranges=lifted,
+                              objects=len(current), retained=retained, custom_start=custom)))
+        history = current
+    source.write_text(body.replace("v[1..6]", "v[1usize..6usize]"))
+    for compiler in (cmd, [rustc, *flags]):
+        _, log = run(compiler, tree, settings, success=False)
+        assert "E0308" in log or "E0277" in log, log
+    print(json.dumps(dict(case="index_type_error", checked=True)))
 
 
 def session(root, launcher, env):
@@ -252,4 +341,5 @@ if __name__ == "__main__":
         tree = Path(directory)
         settings = environment()
         direct(tree, path.with_name("skyforge-rustc" + SUFFIX), settings)
+        ranges(tree / "ranges", path.with_name("skyforge-rustc" + SUFFIX), settings)
         session(tree / "session", path, settings)
