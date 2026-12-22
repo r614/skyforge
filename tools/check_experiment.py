@@ -990,6 +990,13 @@ def object_test(root, *, bitcode=False):
     inc = root / "objects"
     exe = root / f"objects{extra}.exe"
 
+    def directory_at(units):
+        padding = units - len(str(root).encode("utf-16-le")) // 2 - 1
+        if padding < 3:
+            raise RuntimeError("run the path-boundary check from a shorter checkout")
+        # This character occupies two UTF-16 code units.
+        return root / ("\U0001f332" + "x" * (padding - 2))
+
     def compile(number, mode, *, reserve=None, functions=72, opt="-O", step=None, busy=False,
                 require_fresh=False, missing_lib=False, history=None, output=root, keep_all=False):
         # The expected answer comes from the test environment, so a stale
@@ -1038,13 +1045,15 @@ def object_test(root, *, bitcode=False):
             return
         if result.returncode:
             raise RuntimeError(result.stderr)
-        if step is not None and measurement(result.stderr, "checkpoint_step") != dict(checkpoint_step=step):
-            raise RuntimeError(f"missed expected batch checkpoint step {step} at {number}")
+        checkpoint = measurement(result.stderr, "checkpoint_step")
+        if step is not None and checkpoint != dict(checkpoint_step=step):
+            raise RuntimeError(f"expected batch checkpoint step {step} at {number}, got {checkpoint}")
         digest = measurement(result.stderr, "digested", "generated")
         journal = input_history(result.stderr)
         if history is not None:
             if not journal or journal["compared"] < 32:
-                raise RuntimeError("missing link input comparison")
+                raise RuntimeError(f"missing link input comparison at edit {number} in {output}: "
+                                   f"{result.stderr[-1000:]}")
             if ((journal["matching"] > 0) != (history != "new")
                     or (journal["renamed"] > 0) != (history == "revert")
                     or (history == "replay" and not journal["refreshed"])):
@@ -1363,15 +1372,20 @@ def object_test(root, *, bitcode=False):
         coarse_timestamp()
         tracked(50, 1, "revert")
         tracked(50, 2, "revert")
-        # The long journal suffix plus an unabbreviated digest used to
-        # exceed MAX_PATH here, although ordinary CGU names still fit.
-        deep = root / ("d" * max(1, 150 - len(str(root))))
+        # The longest journal path adds a separator, a 24-unit stem and
+        # an 84-unit assembly suffix. Leave one UTF-16 unit for the NUL.
+        deep = directory_at(150)
         deep.mkdir()
         compile(50, "overlap", reserve="journal", step=0, history="new", output=deep)
         coarse_timestamp()
         compile(50, "overlap", reserve="journal", step=1, history="revert", output=deep)
         if list(deep.glob("*.--*")) or (deep / ".sf-temporaries").exists():
             raise RuntimeError("abandoned a long journal path after reversion")
+        oversized = directory_at(151)
+        oversized.mkdir()
+        _, staged = compile(50, "overlap", reserve="journal", step=0, output=oversized)
+        if staged or list(oversized.glob("*.--*")) or (oversized / ".sf-temporaries").exists():
+            raise RuntimeError("used a journal name beyond the Windows path limit")
         compile(51, "overlap", reserve="tag", step=0)
         # Do not carry a deliberately coarse timestamp into the all-hit
         # case. Give only the disposable name a new file and precise time.
@@ -1429,9 +1443,14 @@ def object_test(root, *, bitcode=False):
         for path in images:
             shutil.copy2(root / ("saved" + path.suffix), path)
         prior = snapshot()
-        slotted(52, 1, "replay")
+        # Slot receipts bind both LINK outputs. Replacing the image and its
+        # database must start a fresh namespace, even with restored mtimes.
+        restarted = slotted(52, 0, "new")
+        if restarted["new_aliases"] != restarted["retained_objects"]:
+            raise RuntimeError("restored LINK outputs reused stale slot names")
         if snapshot() != prior:
             raise RuntimeError("restoring an old image changed a compiler input")
+        slotted(52, 1, "repeat")
         compile(53, "slots", reserve="journal", step=2, missing_lib=True)
         if receipt("size") != 40:
             raise RuntimeError("failed link left the slot namespace valid")
@@ -1460,13 +1479,6 @@ def object_test(root, *, bitcode=False):
     print("Verified session slot identity, reuse, reversion, restored EXE/ILK, failed links and cleanup")
     if list(root.glob("*.--*")) or marker.exists():
         raise RuntimeError("a digest input or reservation survived linking")
-    def directory_at(units):
-        padding = units - len(str(root).encode("utf-16-le")) // 2 - 1
-        if padding < 3:
-            raise RuntimeError("run the path-boundary check from a shorter checkout")
-        # This character occupies two UTF-16 code units.
-        return root / ("\U0001f332" + "x" * (padding - 2))
-
     # Cover both object preparation paths at the 259-character limit.
     # Start each run from the same source shape and execute every image.
     edge = directory_at(175)
