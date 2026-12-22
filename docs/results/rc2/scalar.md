@@ -1,5 +1,9 @@
 # Isolating a changing integer operation in generic code
 
+> **Benchmark correction.** Some early WSL2 runs disabled Cargo's compiler
+> probe cache. See the [cache check](probes.md) and [updated comparisons](probes.md#two-warm-itoa-builds)
+> before using the historical Cargo timings below.
+
 An edit to one arithmetic operator in a generic library method used
 to invalidate the test object's machine code as well. Keeping that
 operation in a small private function let rustc retain **11 of 11**

@@ -87,7 +87,52 @@ class ElfPartialLinks(unittest.TestCase):
                 self.assertEqual(compare_images(left, right), "different")
 
 
+class ToolchainSelection(unittest.TestCase):
+    def test_ambient_profile_and_test_overrides_are_ignored(self):
+        from benchmark import clean_environment
+
+        overrides = ("CARGO_TARGET_DIR", "CARGO_BUILD_TARGET", "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER",
+                     "CARGO_PROFILE_TEST_DEBUG", "CARGO_LOG", "RUSTFLAGS", "RUSTC_WRAPPER",
+                     "RUST_TEST_THREADS", "RUST_TEST_NOCAPTURE", "MAKEFLAGS", "SKYFORGE_TRACE")
+        with patch.dict(os.environ, {key: "ignored" for key in overrides}):
+            self.assertTrue(set(clean_environment()).isdisjoint(overrides))
+
+    def test_output_classification_ignores_temp_directory_name(self):
+        from check_persistent import prepared_output
+
+        tree = Path("skyforge-dev-machine/skyforge-session-temp/copy")
+        self.assertFalse(prepared_output(tree, tree / "target/debug/deps/test-123"))
+        self.assertTrue(prepared_output(tree, tree / "target/skyforge-session/id/debug/deps/test-123"))
+        self.assertTrue(prepared_output(tree, tree / "target/skyforge/skyforge-dev/id/release/deps/test-123"))
+
+    def test_selects_the_installed_channel_for_direct_cargo(self):
+        from benchmark import select_installed_toolchain
+
+        home = Path.cwd() / "fixture with spaces"
+        selected = "1.100.1-x86_64-unknown-linux-gnu"
+        env = dict(RUSTUP_TOOLCHAIN="1.100.1", RUSTUP_HOME="wrong", CARGO_CACHE_RUSTC_INFO="0")
+        select_installed_toolchain(env, home / "toolchains" / selected / "bin/rustc")
+        self.assertEqual(env, dict(RUSTUP_HOME=str(home), RUSTUP_TOOLCHAIN=selected))
+        with self.assertRaisesRegex(RuntimeError, "expected a toolchain"):
+            select_installed_toolchain({}, Path("relative/bin/rustc"))
+
+
 class FixtureIsolation(unittest.TestCase):
+    def test_fixture_can_publish_another_version_without_replacing_the_first(self):
+        from check_graph import sparse_fixture
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            index, _ = sparse_fixture(root)
+            first, = root.rglob("*.crate")
+            original, listed = first.read_bytes(), index.read_bytes()
+            sparse_fixture(root, b"pub const NEXT: u32 = 1;", version="1.0.1")
+            self.assertTrue(index.read_bytes().startswith(listed))
+            self.assertEqual(len(list(root.rglob("*.crate"))), 2)
+            with self.assertRaisesRegex(ValueError, "duplicate version"):
+                sparse_fixture(root, b"unexpected replacement")
+            self.assertEqual(original, first.read_bytes())
+
     def test_refork_only_moves_private_peer_and_keeps_old_snapshots(self):
         from profile_processes import PeerHistory
 

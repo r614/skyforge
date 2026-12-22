@@ -24,11 +24,29 @@ def output(env, *args):
     return result.stdout.strip()
 
 
+def select_installed_toolchain(env, rustc):
+    # The benchmarks invoke binaries directly. Rustup would normally
+    # expand the short channel before starting Cargo, which fingerprints
+    # $RUSTUP_HOME/toolchains/$RUSTUP_TOOLCHAIN/bin/rustc. An unresolved
+    # channel silently disables Cargo's on-disk compiler probe cache.
+    root = rustc.parent.parent
+    if not root.is_absolute() or rustc.parent.name != "bin" or root.parent.name != "toolchains":
+        raise RuntimeError(f"expected a toolchain returned by rustup which, got {rustc}")
+    env.update(RUSTUP_HOME=str(root.parent.parent), RUSTUP_TOOLCHAIN=root.name)
+    env.pop("CARGO_CACHE_RUSTC_INFO", None)
+
+
+def clean_environment():
+    # Keep PATH and installed toolchains, but never inherit a project
+    # profile, wrapper, alternate output directory or test filter.
+    return {k: v for k, v in os.environ.items()
+            if not k.startswith(("SKYFORGE_", "CARGO_", "RUSTC_", "RUSTDOC_", "RUST_TEST_", "GIT_"))
+            and k not in {"CARGO", "RUSTC", "RUSTDOC", "RUSTFLAGS", "RUSTDOCFLAGS", "RUST_LOG",
+                          "MAKEFLAGS", "MFLAGS", "RIPGREP_CONFIG_PATH"}}
+
+
 def environment(toolchain):
-    env = {k: v for k, v in os.environ.items()
-           if not k.startswith(("SKYFORGE_", "CARGO_", "RUSTC_", "RUSTDOC_", "GIT_"))
-           and k not in {"CARGO", "RUSTC", "RUSTFLAGS", "RUSTDOCFLAGS", "RUST_TEST_THREADS",
-                         "MAKEFLAGS", "MFLAGS", "RIPGREP_CONFIG_PATH"}}
+    env = clean_environment()
     # Ignore user Cargo config, including target-dir, profile and wrapper overrides.
     # Keep the registry cache across trials. Each measured target is still private.
     home = ROOT / "target" / "benchmark-cargo"
@@ -50,10 +68,8 @@ def environment(toolchain):
     if bins[0].parent != bins[1].parent:
         raise RuntimeError("expected rustc and cargo in the same toolchain")
     env["PATH"] = os.pathsep.join([str(bins[0].parent), env["PATH"]])
+    select_installed_toolchain(env, bins[0])
     if sys.platform == "linux":
-        # Cargo fingerprints $RUSTUP_HOME/toolchains/$RUSTUP_TOOLCHAIN/bin/rustc.
-        # A short channel here silently disables its warm probe cache.
-        env["RUSTUP_TOOLCHAIN"] = bins[0].parent.parent.name
         env["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, [
             str(bins[0].parent.parent / "lib"), env.get("LD_LIBRARY_PATH")]))
     # Verify the tools selected by name, as used in the actual workloads.

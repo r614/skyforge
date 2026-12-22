@@ -33,15 +33,15 @@ def replace(path, old, new):
 
 
 def sparse_fixture(home, source=b'pub const VALUE: &str = "reg";\n', *, package="sfgraph", dep=None,
-                   proc_macro=False):
+                   proc_macro=False, version="1.0.0"):
     # Cargo 1.100.1 sparse cache v3. No network request or user cache access.
     assert len(package) >= 4
     registry = "index.crates.io-1949cf8c6b5b557f"
     index = home / "registry/index" / registry
     write(index / "config.json", '{"dl":"https://invalid.invalid/"}')
-    archive = home / "registry/cache" / registry / f"{package}-1.0.0.crate"
+    archive = home / "registry/cache" / registry / f"{package}-{version}.crate"
     archive.parent.mkdir(parents=True, exist_ok=True)
-    manifest = f'[package]\nname="{package}"\nversion="1.0.0"\nedition="2021"\n# a\n'
+    manifest = f'[package]\nname="{package}"\nversion="{version}"\nedition="2021"\n# a\n'
     if proc_macro:
         manifest += '[lib]\nproc-macro=true\n'
     deps = []
@@ -56,16 +56,21 @@ def sparse_fixture(home, source=b'pub const VALUE: &str = "reg";\n', *, package=
     raw = io.BytesIO()
     with tarfile.open(fileobj=raw, mode="w", format=tarfile.USTAR_FORMAT) as tar:
         for name, data in files.items():
-            entry = tarfile.TarInfo(f"{package}-1.0.0/" + name)
+            entry = tarfile.TarInfo(f"{package}-{version}/" + name)
             entry.size = len(data)
             tar.addfile(entry, io.BytesIO(data))
     blob = gzip.compress(raw.getvalue(), mtime=0)
-    archive.write_bytes(blob)
-    record = dict(name=package, vers="1.0.0", deps=deps, features={}, yanked=False,
+    record = dict(name=package, vers=version, deps=deps, features={}, yanked=False,
                   cksum=hashlib.sha256(blob).hexdigest())
-    cache = write(index / ".cache" / package[:2] / package[2:4] / package,
-                  '\x03\x02\0\0\0etag: "a"\0' + '1.0.0\0' + json.dumps(record) + '\0')
-    return cache, home / "registry/src" / registry / f"{package}-1.0.0/Cargo.toml"
+    cache = index / ".cache" / package[:2] / package[2:4] / package
+    prefix = '\x03\x02\0\0\0etag: "a"\0'
+    if cache.is_file():
+        prefix = cache.read_bytes().decode("ascii")
+        if '\0' + version + '\0' in prefix:
+            raise ValueError("duplicate version in disposable sparse index")
+    archive.write_bytes(blob)
+    write(cache, prefix + version + '\0' + json.dumps(record) + '\0')
+    return cache, home / "registry/src" / registry / f"{package}-{version}/Cargo.toml"
 
 
 def check(cargo, root):

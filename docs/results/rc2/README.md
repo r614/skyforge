@@ -1,5 +1,9 @@
 # Skyforge 0.0.2 measurements
 
+Start with the [Cargo baseline correction](probes.md) and the
+[paired ripgrep results](dependencies.md). Some older Linux comparisons
+charged Cargo for three avoidable compiler probes per command.
+
 The [compiler experiments](compiler.md) cover Windows and Linux on WSL2.
 The [range and operator checks](compiler.md#changing-the-range-without-recompiling-its-callers)
 measure which edits kept every downstream native object.

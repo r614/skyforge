@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import time
 
+from benchmark import clean_environment, select_installed_toolchain
 from rustc import ROOT, STABLE, SUFFIX
 
 FOLDER = ROOT / "target" / ("partition" if SUFFIX else "experiment") / "release"
@@ -18,12 +19,13 @@ FOLDER = ROOT / "target" / ("partition" if SUFFIX else "experiment") / "release"
 def environment():
     rustc = Path(subprocess.check_output(
         ["rustup", "which", "--toolchain", STABLE, "rustc"], text=True).strip())
-    env = {k: v for k, v in os.environ.items() if not k.startswith("SKYFORGE_")}
-    env.update(RUSTUP_TOOLCHAIN=STABLE, SKYFORGE_TRACE="1",
+    env = clean_environment()
+    for key in ("CARGO_HOME", "CARGO_NET_OFFLINE"):
+        if key in os.environ:
+            env[key] = os.environ[key]
+    select_installed_toolchain(env, rustc)
+    env.update(SKYFORGE_TRACE="1", RUST_TEST_THREADS="1", RUSTUP_AUTO_INSTALL="0",
                CARGO_BUILD_JOBS="1", SKYFORGE_JOBS="1", SKYFORGE_RUSTC_WORKERS="1")
-    for key in ("RUSTC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "CARGO_TARGET_DIR",
-                "RUSTC_BOOTSTRAP", "CARGO", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS"):
-        env.pop(key, None)
     env["PATH"] = str(rustc.parent) + os.pathsep + env["PATH"]
     env["LD_LIBRARY_PATH"] = str(rustc.parent.parent / "lib") + os.pathsep + env.get("LD_LIBRARY_PATH", "")
     return env
@@ -533,17 +535,53 @@ def itoa(tree, fixture, *, body=False, logic=False, mask=False):
     return lambda n: scaling.edit(tree, project, original, f"{n + 1000:06x}")
 
 
+def prepared_output(tree, binary):
+    parts = binary.relative_to(tree / "target").parts
+    return any(part.startswith(("skyforge-session", "skyforge-dev")) for part in parts[:-1])
+
+
 def verify_itoa(tree, settings, prepared, development=False, split=False):
     binaries = [p for p in (tree / "target").rglob("test-*" + SUFFIX)
                 if p.is_file() and os.access(p, os.X_OK)
                 and p.parent.name in ("deps", "out")
-                and any(part.startswith(("skyforge-session", "skyforge-dev")) for part in p.parts) == prepared]
+                and prepared_output(tree, p) == prepared]
     assert len(binaries) == 1, binaries
     if development and not binaries[0].with_suffix(".ilk").is_file():
         raise RuntimeError("expected a development link database")
     if split and b"$ORIGIN/libsf_test_v2_" not in binaries[0].read_bytes():
         raise RuntimeError("expected a prepared test runtime dependency")
-    run([binaries[0], "--test-threads=1"], tree, settings)
+    run([binaries[0], "--test-threads=1"], tree, settings, required_stdout="test skyforge_oracle ... ok")
+
+
+def compiler_probes(root, env):
+    """Verify the direct Cargo baseline has a working compiler probe cache."""
+    import json
+
+    settings = dict(env, CARGO_HOME=str(root / "cargo"), CARGO_LOG="cargo::util::rustc=debug",
+                    CARGO_NET_OFFLINE="true")
+    for mode, selected in (("short", STABLE), ("qualified", env["RUSTUP_TOOLCHAIN"])):
+        tree = root / mode
+        tree.mkdir()
+        (tree / "Cargo.toml").write_text(
+            '[package]\nname="tiny"\nversion="0.1.0"\nedition="2021"\n[workspace]\n'
+            '[lib]\npath="lib.rs"\n')
+        (tree / "lib.rs").write_text("#[test] fn ok() {}")
+        trial = dict(settings, RUSTUP_TOOLCHAIN=selected)
+        run(["cargo", "generate-lockfile", "--offline"], tree, trial)
+        cmd = ["cargo", "test", "--release", "--lib", "--no-run", "--frozen"]
+        run(cmd, tree, trial)
+        observations = []
+        for _ in range(4):
+            ms, log = run(cmd, tree, trial)
+            observations.append(dict(ms=ms, hits=log.count("rustc info cache hit"),
+                                     misses=log.count("rustc info cache miss"),
+                                     disabled=log.count("rustc info cache disabled")))
+        cache = (tree / "target/.rustc_info.json").is_file()
+        print(json.dumps(dict(mode=mode, toolchain=selected, cache=cache, runs=observations,
+                              median_ms=median(r["ms"] for r in observations))), flush=True)
+        if mode == "qualified" and (not cache or any(
+                not r["hits"] or r["misses"] or r["disabled"] for r in observations)):
+            raise RuntimeError("direct Cargo did not retain its compiler probe results")
 
 
 def timing(exe, root, env, fixture=None, auto=False):
@@ -593,7 +631,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     group = parser.add_mutually_exclusive_group()
     for option in ("frontend-only", "foreground-only", "shared-only", "automatic-only", "session-only", "pin-only", "toolchain-only",
-                   "timing"):
+                   "probes-only", "timing"):
         group.add_argument("--" + option, action="store_true")
     parser.add_argument("--itoa", type=Path, help="local prepared itoa fixture for --timing")
     parser.add_argument("--auto", action="store_true", help="time automatic selection and default workers")
@@ -619,6 +657,8 @@ def main():
     exe = args.launcher.resolve() if args.launcher else FOLDER / ("skyforge" + SUFFIX)
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         root = Path(tmp)
+        if args.probes_only:
+            return compiler_probes(root, env)
         if args.foreground_only:
             return foreground(exe, root, env)
         if args.shared_only:

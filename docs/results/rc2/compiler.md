@@ -1,5 +1,9 @@
 # Compiler experiments in 0.0.2
 
+> **Benchmark correction.** Some early WSL2 runs disabled Cargo's compiler
+> probe cache. See the [cache check](probes.md) and [updated comparisons](probes.md#two-warm-itoa-builds)
+> before using the historical Cargo timings below.
+
 These are scoped checks on one i9-12900K workstation. They use the prepared
 Rust 1.100.1 driver on Windows x64 MSVC and x86-64 Linux under WSL2. The
 Windows native build uses `python tools/build_experiment.py --bitcode --host-units 1`.

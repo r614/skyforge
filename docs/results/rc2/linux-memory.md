@@ -1,5 +1,9 @@
 # Linux memory and warm edits in 0.0.2
 
+> **Benchmark correction.** Some early WSL2 runs disabled Cargo's compiler
+> probe cache. See the [cache check](probes.md) and [updated comparisons](probes.md#two-warm-itoa-builds)
+> before using the historical Cargo timings below.
+
 Two concurrent itoa builds on WSL2 took **113 ms with Skyforge and
 142 ms with Cargo**. The new one-job policy lowered Skyforge's median
 peak charge from **149 to 83 MiB**. That saved about 80 MiB of anonymous

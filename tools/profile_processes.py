@@ -12,7 +12,7 @@ import sys
 import tempfile
 import time
 
-from check_persistent import FOLDER, SUFFIX, cargo, environment, itoa, products, run, verify_itoa
+from check_persistent import FOLDER, SUFFIX, cargo, environment, itoa, prepared_output, products, run, verify_itoa
 from profile_edit import limit_cpus
 from session_bench import Meter
 
@@ -32,7 +32,7 @@ def measure(channel, command, trees, env, setup_timeout=60, linux=None):
                  and env.get("SKYFORGE_REGISTRY_DEBUG") in ("0", "1"))
 
     def invoke(tree, timeout=60, *, setup=False):
-        expected = None if "--no-run" in command else "test result: ok. 11 passed"
+        expected = None if "--no-run" in command else "test skyforge_oracle ... ok"
         elapsed, log = run(command, tree, env, required_stdout=expected, timeout=timeout)
         return (elapsed, log if recording else "") if setup else elapsed
 
@@ -218,7 +218,7 @@ def verify_project(tree, env, name, prepared, development, split=False):
     target = oss.PROJECTS[name].target[-1]
     executable, = [p for p in (tree / "target").rglob(target + "-*" + SUFFIX)
                    if p.parent.name in ("deps", "out") and p.is_file() and os.access(p, os.X_OK)
-                   and any(s.startswith(("skyforge-session", "skyforge-dev")) for s in p.parts) == prepared]
+                   and prepared_output(tree, p) == prepared]
     if development and not executable.with_suffix(".ilk").is_file():
         raise RuntimeError("missing development link database")
     if split and b"$ORIGIN/libsf_test_v2_" not in executable.read_bytes():
@@ -231,6 +231,10 @@ def profile(root, args):
     ctx = multiprocessing.get_context("spawn")
     env = dict(environment(), CARGO_INCREMENTAL="1")
     env.pop("SKYFORGE_TRACE")
+    if args.resolve:
+        # Exercise an ordinary, mutable Cargo.lock without any network
+        # access. The project inputs are always disposable copies.
+        env["CARGO_NET_OFFLINE"] = "true"
     if args.cargo_default_jobs:
         # Keep identical CPU affinity and let Cargo size both jobservers.
         for key in ("CARGO_BUILD_JOBS", "CARGO_MAKEFLAGS", "MFLAGS", "MAKEFLAGS", "RAYON_NUM_THREADS"):
@@ -346,7 +350,8 @@ def profile(root, args):
             environments[name] = settings
             exe = cargo(settings) if name == "cargo" else args.launcher.resolve()
             profile_args = ["--release"] if args.cargo_profile == "release" else []
-            command = [exe, "test", *profile_args, "--frozen", *selection]
+            resolution_args = [] if args.resolve else ["--frozen"]
+            command = [exe, "test", *profile_args, *resolution_args, *selection]
             if args.share and name != "cargo":
                 command.insert(1, "share")
             if not args.run_tests:
@@ -383,6 +388,10 @@ def profile(root, args):
                             if not caller.poll(375 if args.fixture else 75):
                                 raise TimeoutError(f"{name} setup did not report")
                             row, procs, latencies = caller.recv()
+                            if name == "cargo" and kind == "edit":
+                                cache = trees[index] / "target/.rustc_info.json"
+                                if not cache.is_file() or not json.loads(cache.read_bytes()).get("outputs"):
+                                    raise RuntimeError("Cargo compiler probe cache is missing or empty")
                             if kind == "edit" and not args.run_tests:
                                 verify_project(trees[index], environments[name], project, prepared, development,
                                                name == "skyforge" and args.split_runtime)
@@ -396,7 +405,8 @@ def profile(root, args):
                                 print(json.dumps(dict(mode=name, kind="serial_setup", copy=index,
                                                       processes=procs, share=prepared, prime_first=first,
                                                       objects=sharing, calls_ms=latencies, project=project,
-                                                      cargo_profile=args.cargo_profile,
+                                                      cargo_profile=args.cargo_profile, resolve=args.resolve,
+                                                      rustup_toolchain=env["RUSTUP_TOOLCHAIN"],
                                                       cpus=args.cpus, cargo_default_jobs=args.cargo_default_jobs,
                                                       scope_memory_mib=args.scope_memory_mib,
                                                       relative_archives=environments[name].get("SKYFORGE_RELATIVE_ARCHIVES"),
@@ -430,7 +440,8 @@ def profile(root, args):
                         samples.setdefault((name, stage), []).append(row)
                     print(json.dumps(dict(mode=name, project=project, kind=stage, round=wave, processes=procs,
                                           copies=len(trees), run_tests=args.run_tests, calls_ms=latencies,
-                                          cargo_profile=args.cargo_profile,
+                                          rustup_toolchain=env["RUSTUP_TOOLCHAIN"],
+                                          cargo_profile=args.cargo_profile, resolve=args.resolve,
                                           prime_first=first, inherited_arenas=env.get("MALLOC_ARENA_MAX"),
                                           share=args.share and prepared, objects=sharing,
                                           workers=(args.workers or "auto") if name == "skyforge" else (
@@ -464,7 +475,7 @@ def profile(root, args):
                                        name == "skyforge" and args.split_runtime)
         for (name, kind), rows in samples.items():
             result = {k: round(median(r[k] for r in rows), 3) for k in rows[0]}
-            print(json.dumps(dict(mode=name, kind=kind, cargo_profile=args.cargo_profile, median=result)), flush=True)
+            print(json.dumps(dict(mode=name, kind=kind, cargo_profile=args.cargo_profile, resolve=args.resolve, median=result)), flush=True)
         if args.linux_cgroup:
             # Keep both scopes alive past the idle deadline so that the
             # kernel can distinguish surviving file charges from workers.
@@ -505,6 +516,8 @@ if __name__ == "__main__":
     parser.add_argument("--cargo-default-jobs", action="store_true",
                         help="leave Cargo's own job count unset in both arms")
     fixtures.add_argument("--fixture", type=Path, help="a pinned regex or ripgrep scaling fixture")
+    parser.add_argument("--resolve", action="store_true",
+                        help="let Cargo resolve and update the lockfile offline on each fixture request")
     parser.add_argument("--cargo-profile", choices=("release", "test"), default="release",
                         help="run a fixture with --release or Cargo's ordinary test profile")
     parser.add_argument("--rounds", type=int, default=4, choices=range(1, 5))
@@ -597,6 +610,8 @@ if __name__ == "__main__":
         parser.error("one-shot workers cannot be tuned")
     if (args.arenas is not None or args.whole_driver) and not args.linux_cgroup:
         parser.error("GNU heap controls need --linux-cgroup")
+    if args.resolve and (not args.fixture or args.refork_peer):
+        parser.error("--resolve requires --fixture without --refork-peer")
     if args.cargo_profile == "test" and (not args.fixture or args.development or args.refork_peer):
         parser.error("the test profile requires --fixture without MSVC presets or --refork-peer")
     if args.fixture and args.run_tests:

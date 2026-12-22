@@ -23,6 +23,9 @@ def main(args):
     compiler = Path(subprocess.check_output(
         ["rustup", "which", "--toolchain", pin, "rustc"], text=True).strip())
     sysroot = compiler.parent.parent
+    if args[0] in ("benchmark", "oss", "session-bench", "startup"):
+        from benchmark import select_installed_toolchain
+        select_installed_toolchain(env, compiler)
     lib_path = {"win32": "PATH", "darwin": "DYLD_LIBRARY_PATH"}.get(sys.platform, "LD_LIBRARY_PATH")
     for key, path in [(lib_path, sysroot / "lib"), ("PATH", compiler.parent)]:
         env[key] = os.pathsep.join(filter(None, [str(path), env.get(key)]))
