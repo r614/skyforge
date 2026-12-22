@@ -5,14 +5,16 @@ import os
 from pathlib import Path
 import re
 import shutil
+import sys
 from statistics import median
 import tempfile
 import time
 
 from check_persistent import FOLDER, SUFFIX, environment, itoa, latest_session, products, run, verify_itoa
 
-SPLIT = ("data-split", "data-split-buffer")
-DATA = ("data", "data-two", *SPLIT)
+SPLIT = ("data-split", "data-split-buffer", "outline-split")
+DATA = ("data", "data-two", "data-split", "data-split-buffer", "outline-data")
+OUTLINE = ("outline", "outline-data", "outline-split", "outline-link")
 CLAUSES = "instantiate_and_check_impossible_clauses"
 
 
@@ -114,6 +116,8 @@ def profile(root, args):
         update = itoa(tree, args.itoa.resolve(), body=args.body, logic=args.logic)
         env = dict(environment(), SKYFORGE_SESSION_TRACE="1", CARGO_INCREMENTAL="1",
                    CARGO_HOME=str(home), SKYFORGE_PORT=port)
+        if args.self_profile:
+            env["SKYFORGE_SELF_PROFILE"] = str(tree / "rustc-events")
         if args.proxy:
             env["PATH"] = os.environ["PATH"]
         exe = args.launcher.resolve()
@@ -126,6 +130,10 @@ def profile(root, args):
             env["SKYFORGE_RUSTC_WORKERS"] = "2"
         if mode in DATA:
             env["SKYFORGE_LITERAL_DATA"] = "1"
+        if mode == "outline-link":
+            env["SKYFORGE_TRIM_WORKERS"] = "link"
+        if mode in OUTLINE:
+            env["SKYFORGE_OUTLINE"] = "1"
         if mode in SPLIT:
             env["SKYFORGE_TEST_RUNTIME"] = "1"
         if mode == "data-split-buffer":
@@ -169,7 +177,21 @@ def profile(root, args):
         for mode in (list(cases) if n % 2 else reversed(cases)):
             tree, update, env, cmd, trace_objects = cases[mode]
             update(n)
+            if args.self_profile:
+                events = tree / "rustc-events"
+                events.mkdir(exist_ok=True)
+                previous = {p: p.stat().st_mtime_ns for p in events.glob("*.mm_profdata")}
             ms, log = run(cmd, tree, env)
+            if args.self_profile:
+                # A retained compiler can write the same per-PID name again.
+                # Keep each completed trace separate. Profiles contain local paths.
+                trace, = (p for p in events.glob("*.mm_profdata")
+                          if previous.get(p) != p.stat().st_mtime_ns)
+                with trace.open("rb") as source, (args.self_profile / f"{mode}-{n}.mm_profdata").open("xb") as out:
+                    shutil.copyfileobj(source, out)
+            outlined = sum(numbers(log, "outlined"))
+            if n == 0:
+                assert bool(outlined) == (mode in OUTLINE), log[-3300:]
             if n == 0 and mode in ("arena", "link-trim"):
                 assert numbers(log, "arena_limit_applied") == [1, 1], (
                     "Expected two glibc workers with no inherited allocator overrides", log[-900:])
@@ -186,6 +208,12 @@ def profile(root, args):
                 if mode == "checkpoint":
                     assert row["borrowed_objects"] > 0, log
                 row["returned_literals"] = sum(numbers(log, "returned_literals"))
+                trim = re.findall(r"library trim_us=(\d+) before_bytes=(\d+) after_bytes=(\d+)", log)
+                row["library_trims"] = len(trim)
+                if mode == "outline" and "outline-link" in cases:
+                    assert len(trim) == 1, log[-2400:]
+                    row["trim_us"], row["before_bytes"], row["after_bytes"] = map(int, trim[0])
+                row["outlined"] = outlined
                 row["typed_ranges"] = sum(numbers(log, "typed_ranges"))
                 if mode in DATA:
                     assert row["returned_literals"] == 1, log[-2800:]
@@ -226,16 +254,22 @@ if __name__ == "__main__":
     parser.add_argument("--modes", nargs="+", default=["one", "auto"],
                         choices=["previous", "one", "auto", "lld", "resolve", "lto-off",
                                  "hash", "checkpoint", "green", "audit", "typed", "typed-audit", "observe", "isolate", "imports", "adaptive", "caller",
-                                 "trim", "arena", "link-trim", "untuned", "serial", *DATA, "two"])
+                                 "trim", "arena", "link-trim", "untuned", "serial", *sorted(set(DATA + OUTLINE)), "two"])
     parser.add_argument("--launcher", type=Path, default=FOLDER / ("skyforge" + SUFFIX))
     parser.add_argument("--proxy", action="store_true", help="keep the normal PATH for rustup")
     parser.add_argument("--cpus", type=int, nargs="+", help="limit only this probe (requires psutil)")
+    parser.add_argument("--self-profile", type=Path, help="save private rustc test profiles in a new directory")
     parser.add_argument("--previous", type=Path, help="prior prepared launcher with one worker")
     args = parser.parse_args()
+    if "outline-link" in args.modes and not sys.platform.startswith("linux"):
+        parser.error("outline-link needs glibc Linux")
     if len(args.modes) > 2 or len(set(args.modes)) != len(args.modes):
         parser.error("choose one mode or a distinct pair")
     if "previous" in args.modes and not args.previous:
         parser.error("--previous must identify a prepared executable")
     limit_cpus(args.cpus)
+    if args.self_profile:
+        args.self_profile = args.self_profile.resolve()
+        args.self_profile.mkdir()
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         profile(Path(tmp), args)

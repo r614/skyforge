@@ -87,9 +87,19 @@ fn uses_macro(bcx: &BuildContext<'_, '_>, unit: &Unit) -> bool {
 
 // A separate metadata identity keeps opt-in development objects and
 // every consumer in their own Cargo fingerprint and rustc history.
-pub(crate) fn literal_data(bcx: &BuildContext<'_, '_>, unit: &Unit) -> bool {
-    bcx.gctx.get_env_os("SKYFORGE_LITERAL_DATA") == Some("1".as_ref())
-        && bcx.gctx.get_env_os("SKYFORGE_SESSION_DRIVER") == Some("1".as_ref())
+pub(crate) fn library_metadata(bcx: &BuildContext<'_, '_>, unit: &Unit) -> Option<&'static str> {
+    use super::library_marker;
+    let enabled = |name| bcx.gctx.get_env_os(name) == Some("1".as_ref());
+    let marker = match (
+        enabled("SKYFORGE_LITERAL_DATA"),
+        enabled("SKYFORGE_OUTLINE"),
+    ) {
+        (false, false) => return None,
+        (true, false) => library_marker::DATA,
+        (false, true) => library_marker::OUTLINE,
+        (true, true) => library_marker::BOTH,
+    };
+    (enabled("SKYFORGE_SESSION_DRIVER")
         && unit.mode == CompileMode::Build
         && unit.kind.is_host()
         && unit.profile.incremental
@@ -104,7 +114,8 @@ pub(crate) fn literal_data(bcx: &BuildContext<'_, '_>, unit: &Unit) -> bool {
         )
         && unit.rustflags.is_empty()
         && bcx.extra_args_for(unit).is_none()
-        && !uses_macro(bcx, unit)
+        && !uses_macro(bcx, unit))
+    .then_some(marker)
 }
 
 // Cargo can retry with an argument file. sccache 0.18 expands that file

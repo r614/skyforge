@@ -260,12 +260,18 @@ On glibc Linux a retained worker asks [malloc_trim](https://man7.org/linux/man-p
 to return unused heap pages before an executable link and between
 requests above 6 MiB. It uses a single glibc arena when at most two
 logical CPUs are available. An allocator override or an already
-multithreaded process disables that arena change. These options affect
-only the prepared worker. Active compiler jobs can allocate more.
+multithreaded process disables that arena change. Active compiler jobs
+can allocate more.
+
+For a primary library built with reduced inlining, the single-job
+backend can also release free pages as its one-shot process exits.
+It does this after success, when its anonymous memory plus swap is
+above 6 MiB and at most 64 MiB. An explicit `SKYFORGE_TRIM_WORKERS`
+setting disables the extra exit call. See the [measured tradeoff](results/rc2/linux-memory.md#memory-between-the-library-and-the-test).
 
 | Setting | Effect |
 | --- | --- |
-| `SKYFORGE_TRIM_WORKERS=0` | Skip both reclamation calls |
+| `SKYFORGE_TRIM_WORKERS=0` | Skip worker and library reclamation |
 | `SKYFORGE_TRIM_WORKERS=1` | Release free pages only between requests on glibc Linux or Windows, using [HeapOptimizeResources](https://learn.microsoft.com/en-us/windows/win32/api/heapapi/nf-heapapi-heapsetinformation) on Windows |
 | `SKYFORGE_TRIM_WORKERS=link` | On glibc Linux, request both calls even for small workers |
 | `SKYFORGE_WORKER_ARENAS=0` or `1` | Leave the arena count alone or try a single arena on glibc Linux |
@@ -499,6 +505,28 @@ debugging and execution speed. Keep this off for release validation.
 `returned_literals` counts syntax changes before conditional compilation.
 It cannot tell you how many objects rustc reused. See the [object and CPU
 checks](results/rc2/compiler.md#returning-constant-data-from-generic-code).
+
+### Controlling cross-crate inlining
+
+In the prepared driver, `SKYFORGE_OUTLINE=1` asks rustc to keep larger
+functions separate in optimized, incremental workspace libraries.
+The [compiler policy](../driver/src/library.rs) applies after expansion.
+It considers ordinary Rust functions and methods with at least two
+statements in their outer block, plus either a type or const parameter
+or an inline hint. It can override `#[inline]`. It preserves
+`#[inline(always)]` and `#[inline(never)]` and skips unsafe, async,
+const, foreign, special-linkage and target-feature functions.
+
+The [tracked marker](../driver/src/library_marker.rs) separates these
+builds from ordinary builds and from either combination with
+`SKYFORGE_LITERAL_DATA`. The same Cargo eligibility restrictions apply.
+The `outlined` trace counts newly computed attribute decisions. Rustc
+can load other decisions directly from its incremental cache.
+
+This is a development option. It reduced time spent regenerating
+instructions on an [arithmetic edit](results/rc2/compiler.md#keeping-larger-functions-out-of-their-callers)
+and made the unedited formatting loop slower. Keep it off for
+production builds, release validation and runtime measurements.
 
 ### Isolating an edited function
 

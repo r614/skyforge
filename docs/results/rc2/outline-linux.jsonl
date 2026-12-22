@@ -1,0 +1,26 @@
+{"mode": "normal", "step": 0, "objects": 13, "retained": 0, "outlined": 0}
+{"mode": "normal", "step": 1, "objects": 13, "retained": 11, "outlined": 0}
+{"mode": "normal", "step": 2, "objects": 13, "retained": 11, "outlined": 0}
+{"mode": "normal", "step": 3, "objects": 13, "retained": 11, "outlined": 0}
+{"mode": "normal", "error": "E0425"}
+{"mode": "outline", "step": 0, "objects": 13, "retained": 0, "outlined": 3}
+{"mode": "outline", "step": 1, "objects": 13, "retained": 13, "outlined": 1}
+{"mode": "outline", "step": 2, "objects": 13, "retained": 12, "outlined": 1}
+{"mode": "outline", "step": 3, "objects": 13, "retained": 12, "outlined": 2}
+{"mode": "outline", "error": "E0425"}
+{"mode": "normal", "round": 1, "format_calls": 524288, "ns": 1784553, "bytes": 7701831, "image": 4505800}
+{"mode": "outline", "round": 1, "format_calls": 524288, "ns": 2009750, "bytes": 7701831, "image": 4505992}
+{"mode": "outline", "round": 2, "format_calls": 524288, "ns": 1986990, "bytes": 7701831, "image": 4505992}
+{"mode": "normal", "round": 2, "format_calls": 524288, "ns": 1782086, "bytes": 7701831, "image": 4505800}
+{"mode": "normal", "round": 3, "format_calls": 524288, "ns": 1826499, "bytes": 7701831, "image": 4505800}
+{"mode": "outline", "round": 3, "format_calls": 524288, "ns": 1951553, "bytes": 7701831, "image": 4505992}
+{"mode": "outline", "round": 4, "format_calls": 524288, "ns": 2031668, "bytes": 7701831, "image": 4505992}
+{"mode": "normal", "round": 4, "format_calls": 524288, "ns": 1761167, "bytes": 7701831, "image": 4505800}
+{"mode": "normal", "round": 5, "format_calls": 524288, "ns": 1770333, "bytes": 7701831, "image": 4505800}
+{"mode": "outline", "round": 5, "format_calls": 524288, "ns": 1962121, "bytes": 7701831, "image": 4505992}
+{"mode": "outline", "round": 6, "format_calls": 524288, "ns": 1987258, "bytes": 7701831, "image": 4505992}
+{"mode": "normal", "round": 6, "format_calls": 524288, "ns": 1822646, "bytes": 7701831, "image": 4505800}
+{"mode": "normal", "round": 7, "format_calls": 524288, "ns": 1986447, "bytes": 7701831, "image": 4505800}
+{"mode": "outline", "round": 7, "format_calls": 524288, "ns": 1984595, "bytes": 7701831, "image": 4505992}
+{"mode": "outline", "round": 8, "format_calls": 524288, "ns": 2004750, "bytes": 7701831, "image": 4505992}
+{"mode": "normal", "round": 8, "format_calls": 524288, "ns": 1905783, "bytes": 7701831, "image": 4505800}

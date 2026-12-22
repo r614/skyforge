@@ -186,6 +186,8 @@ def profile(root, args):
                 settings["SKYFORGE_PORT"] = str(compare.port())
                 if args.workers is not None:
                     settings["SKYFORGE_RUSTC_WORKERS"] = args.workers
+                if args.outline:
+                    settings["SKYFORGE_OUTLINE"] = "1"
                 if args.literal_data:
                     settings["SKYFORGE_LITERAL_DATA"] = "1"
                 if args.whole_driver:
@@ -229,7 +231,7 @@ def profile(root, args):
             timeout = 360 if args.fixture else 60
             if args.linux_cgroup:
                 from profile_scope import Observer
-                caller = Observer(scopes, name, settings, command, trees, timeout)
+                caller = Observer(scopes, name, settings, command, trees, timeout, args.map_peaks)
                 proc = None
             else:
                 caller, child = ctx.Pipe()
@@ -278,6 +280,7 @@ def profile(root, args):
                                           workers=(args.workers or "auto") if name == "skyforge" else None,
                                           body=args.body, logic=args.logic,
                                           cargo_default_jobs=args.cargo_default_jobs,
+                                          outline=args.outline and name == "skyforge",
                                           literal_data=args.literal_data and name == "skyforge",
                                           trim_mode=args.trim_mode if name == "skyforge" else None,
                                           arenas=args.arenas if name == "skyforge" else None,
@@ -372,6 +375,9 @@ if __name__ == "__main__":
     parser.add_argument("--split-runtime", action="store_true", help="enable the prepared Linux test runtime")
     parser.add_argument("--typed-queries", action="store_true", help="reuse typed rustc instance selections")
     parser.add_argument("--green", action="store_true", help="recover checked trait predicates")
+    parser.add_argument("--map-peaks", action="store_true",
+                        help="diagnose anonymous mappings at sampled cgroup highs (perturbs timings)")
+    parser.add_argument("--outline", action="store_true", help="reduce cross-crate inlining in local libraries")
     parser.add_argument("--literal-data", action="store_true", help="store returned text and eligible slice bounds in the defining library")
     parser.add_argument("--imports", action="store_true", help="co-locate a generic definition with its sole importer")
     args = parser.parse_args()
@@ -382,7 +388,7 @@ if __name__ == "__main__":
     if args.linux_cgroup:
         if sys.platform != "linux" or not shutil.which("systemd-run"):
             parser.error("--linux-cgroup needs systemd-run on Linux")
-    elif os.name != "nt" or args.gnu_tools or args.split_runtime:
+    elif os.name != "nt" or args.gnu_tools or args.split_runtime or args.map_peaks:
         parser.error("use --linux-cgroup on Linux, or Windows Jobs on Windows")
     if args.split_runtime and args.run_tests:
         parser.error("use --no-run with a separate test runtime dependency check")

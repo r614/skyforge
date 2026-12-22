@@ -5,33 +5,14 @@
 //! the uses and owns every decision to reuse a query or an object.
 //! Index ranges require an additional check after Rust type inference.
 use rustc_ast::{ast::*, token};
-use rustc_session::{config::OptLevel, Session};
+use rustc_session::Session;
 use rustc_span::{sym, Ident, Span, Symbol};
-use rustc_structures::CrateType;
 mod bounds;
 pub(super) use bounds::install;
 
-pub fn marked(opts: &rustc_session::config::Options) -> bool {
-    let [marker, hash] = opts.cg.metadata.as_slice() else {
-        return false;
-    };
-    marker == "skyforge_literal_data_v2"
-        && hash.len() == 16
-        && hash.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
 pub fn prepare(sess: &Session, krate: &mut Crate, trace: bool) {
     let opts = &sess.opts;
-    // The matching Cargo patch changes both unit identity and -Cmetadata
-    // for local library builds with no macro dependencies. A build script
-    // can change the compiler's environment after Cargo has selected the
-    // unit. Use only the tracked marker paired with Cargo's normal hash.
-    if !marked(opts)
-        || opts.test
-        || opts.incremental.is_none()
-        || opts.optimize == OptLevel::No
-        || !matches!(opts.crate_types.as_slice(), [CrateType::Rlib])
-        || opts.unstable_opts.codegen_backend.is_some()
+    if !super::library::Policy::from_options(opts).data
         || !opts.edition.at_least_rust_2018()
         || opts.externs.get("core").is_some()
         || krate.attrs.iter().any(|a| {

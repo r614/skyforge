@@ -682,6 +682,81 @@ python3 tools/check_linux_memory.py --itoa target/rc2-itoa --cpus 6 12 --cases j
 python3 tools/check_linux_memory.py --itoa target/rc2-itoa --cpus 6 12 --cases jobs-logic jobs-logic-data jobs-logic-split
 ```
 
+## Keeping larger functions out of their callers
+
+An arithmetic edit still needed about 48 ms of backend submission and
+join on WSL2. The edited generic function called several `#[inline]`
+integer formatters. With `SKYFORGE_OUTLINE=1`, the [pinned compiler](../../../driver/src/library.rs)
+can leave those definitions in the library. It can also keep the edited
+function's own instances separate from the test code. This affects all
+eligible functions in a selected workspace library. It needs no pattern
+match on the arithmetic expression or the project.
+
+Four alternating edits with one Cargo job. Both sides use the prepared
+driver and a static runtime. Compare the usual policy to reduced inlining.
+
+| One copy | CLI wall ms | Library wall ms | Test frontend ms | Submit ms | Join ms | Test link ms | Test compiler CPU ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [WSL2](outline-edit.jsonl) | 109.5 → 75.5 | 16.5 → 16.5 | 14.9 → 14.6 | 29.4 → 9.2 | 17.6 → 5.2 | 15.3 → 15.3 | 67.3 → 34.1 |
+| [Windows](outline-win-edit.jsonl) | 288.5 → 225.5 | 66.2 → 62.3 | 32.4 → 33.4 | 54.2 → 18.5 | 39.6 → 17.9 | 51.2 → 50.5 | 156.3 → 93.8 |
+
+The test compiler retained nine of ten objects under the usual policy
+and ten of eleven with reduced inlining. Both needed a new object and
+a link. The cost of generating the new object accounts for most of
+the wall difference. Windows CPU counters have coarse resolution.
+
+[Two-copy arithmetic edits on WSL2](outline-scopes.jsonl), with Cargo
+choosing the job count, on the same CPUs as the range trials. Four
+warm compile-only waves per arm. Values are Cargo → Skyforge. The
+last column counts anonymous pages of live build processes. The
+cgroup peak includes file cache, kernel and the measurement supervisor.
+
+| Prepared compiler | Wall ms | Tree CPU ms | Peak charge MiB | Sampled peak anonymous MiB |
+| --- | ---: | ---: | ---: | ---: |
+| Automatic | 155.1 → 125.3 | 287.2 → 226.8 | 92.3 → 83.6 | 66.5 → 57.0 |
+| Reduced inlining, Cargo set up first | 156.5 → 83.0 | 286.8 → 152.6 | 86.2 → 91.8 | 59.4 → 54.5 |
+| Reduced inlining, Skyforge set up first | 148.7 → 82.3 | 276.5 → 149.3 | 90.8 → 81.5 | 64.0 → 54.1 |
+| Reduced inlining and prelinked runtime | 145.2 → 79.5 | 274.8 → 141.5 | 91.3 → 88.8 | 64.4 → 54.5 |
+
+The two reduced-inlining rows achieved **1.81–1.89×** wall speedup.
+Each retained about 21 MiB of anonymous memory until idle shutdown.
+Summed RSS rose from 289–314 to 416–423 MiB. The first row with
+reduced inlining exceeded Cargo's peak charge. See the [memory
+follow-up](linux-memory.md#memory-between-the-library-and-the-test) for
+the diagnostics and control runs. These timings precede that follow-up.
+
+### Checking the tradeoff
+
+On [Windows](outline-win.jsonl) and [WSL2](outline-linux.jsonl) a
+synthetic library was linked to a separate consumer built with stock
+rustc. Changing an ordinary helper with an inline hint retained 11 of
+13 consumer objects normally and all 13 with reduced inlining.
+Changing generic logic retained 11 and 12 respectively. After each
+change, the program checked all 256 byte values. A reversion and an
+undefined name verified invalidation and diagnostics. On
+[Windows](outline-select-win.jsonl) and [WSL2](outline-select.jsonl),
+the Cargo checks switched between four separate sets of artifacts.
+Returning to an unchanged mode invoked no compiler.
+
+A second check timed 524,288 integer conversions per run, half `u64`
+and half `i32`, with the original upstream itoa source. Each binary
+checked 2,048 outputs against standard formatting outside the timer.
+Eight alternating runs per arm after a warm-up pair took a median
+**1.80 → 1.99 ms** on WSL2 and **1.80 → 2.09 ms** on Windows.
+The added calls can hurt execution speed. This is why the option
+requires explicit selection and is inappropriate for benchmarking
+the final program.
+
+Use the [pinned fixture and runtime](linux-memory.md#reproduce).
+The last command requires the Linux ELF runtime.
+
+```sh
+python3 tools/check_outline.py --itoa target/rc2-itoa --cpus 6
+python3 tools/check_literal_data.py --cpus 6 12
+python3 tools/profile_edit.py --itoa target/rc2-itoa --cpus 6 12 --logic --modes auto outline
+python3 tools/check_linux_memory.py --itoa target/rc2-itoa --cpus 6 12 --cases jobs-logic jobs-outline jobs-outline jobs-outline-split
+```
+
 ## Earlier controls
 
 An [early two-process run](cold-pair-early.txt) preceded the check for

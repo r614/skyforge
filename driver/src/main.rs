@@ -31,6 +31,10 @@ use rustc_structures::CrateType;
 mod cpu;
 mod functions;
 mod inputs;
+#[cfg(skyforge_shared)]
+mod library;
+#[cfg(skyforge_shared)]
+mod library_marker;
 mod link;
 #[cfg(skyforge_shared)]
 mod literal;
@@ -352,7 +356,7 @@ impl Callbacks for Driver {
             );
             Box::new(Backend {
                 #[cfg(skyforge_shared)]
-                literal_data: literal::marked(&sess.opts),
+                library: library::Policy::from_options(&sess.opts),
                 inputs,
                 inner,
                 trace,
@@ -430,7 +434,7 @@ impl Callbacks for Driver {
 
 struct Backend {
     #[cfg(skyforge_shared)]
-    literal_data: bool,
+    library: library::Policy,
     inputs: Option<Arc<inputs::Stats>>,
     incremental_link: bool,
     link: Option<String>,
@@ -526,9 +530,7 @@ impl CodegenBackend for Backend {
         #[cfg(skyforge_shared)]
         instances::install(providers);
         #[cfg(skyforge_shared)]
-        if self.literal_data {
-            literal::install(&mut providers.queries);
-        }
+        self.library.install(&mut providers.queries);
         if self.trace {
             queries::install(&mut providers.queries);
         }
@@ -708,7 +710,12 @@ fn main() -> ExitCode {
     if link.is_some() {
         args.remove(1);
     }
-    compile(&args, link, native, false).0
+    let status = compile(&args, link, native, false).0;
+    #[cfg(all(skyforge_shared, target_os = "linux", target_env = "gnu"))]
+    if status == ExitCode::SUCCESS {
+        worker::finish_library(&args);
+    }
+    status
 }
 
 fn compile(
@@ -822,6 +829,8 @@ fn compile(
         green::report();
         #[cfg(skyforge_shared)]
         instances::report();
+        #[cfg(skyforge_shared)]
+        library::report();
         eprintln!(
             "skyforge: compiler request_us={} worker={}",
             driver.start.elapsed().as_micros(),

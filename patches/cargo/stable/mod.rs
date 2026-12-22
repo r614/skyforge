@@ -14,11 +14,10 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 mod executor;
-pub(crate) use executor::literal_data;
-// Match the driver's transformation version. Both the unit hash and
-// rustc's tracked options change when the representation changes.
-pub(crate) const LITERAL_METADATA: &str = "metadata=skyforge_literal_data_v2";
+pub(crate) use executor::library_metadata;
 pub(crate) mod foreground;
+#[path = "../../../driver/src/library_marker.rs"]
+mod library_marker;
 mod registry;
 pub mod validation;
 

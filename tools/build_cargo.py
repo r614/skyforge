@@ -81,7 +81,7 @@ def main():
                     "0008-development-target.patch", "0009-fresh-units.patch",
                     "0010-frontend.patch", "0011-foreground.patch", "0012-shared-target.patch",
                     "0013-shared-development.patch", "0014-literal-data.patch",
-                    "0015-literal-metadata.patch")]
+                    "0015-literal-metadata.patch", "0016-library-metadata.patch")]
     env.update(RUSTUP_TOOLCHAIN=pin, CFG_RELEASE=release, CFG_RELEASE_CHANNEL=channel,
                CFG_VER_DESCRIPTION="Skyforge", CARGO_PROFILE_RELEASE_LTO="off")
     prepare(env, source, revision, patches)

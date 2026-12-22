@@ -28,6 +28,10 @@ CASES = {
     "body-data": ["--body", "--literal-data"],
     "body-split": ["--body", "--literal-data", "--split-runtime"],
     "jobs": ["--cargo-default-jobs"],
+    "jobs-link": ["--cargo-default-jobs", "--prelink-trim"],
+    "jobs-outline-link": ["--cargo-default-jobs", "--logic", "--outline", "--prelink-trim"],
+    "jobs-outline": ["--cargo-default-jobs", "--logic", "--outline"],
+    "jobs-outline-split": ["--cargo-default-jobs", "--logic", "--outline", "--split-runtime"],
     "jobs-logic": ["--cargo-default-jobs", "--logic"],
     "jobs-logic-data": ["--cargo-default-jobs", "--logic", "--literal-data"],
     "jobs-logic-split": ["--cargo-default-jobs", "--logic", "--literal-data", "--split-runtime"],
@@ -73,6 +77,7 @@ def main():
     parser.add_argument("--cpus", type=int, nargs=2, help="two permitted logical CPUs")
     parser.add_argument("--rounds", type=int, choices=(2, 4), default=4)
     parser.add_argument("--cases", nargs="+", choices=CASES, default=["control", "auto", "auto", "fresh"])
+    parser.add_argument("--map-peaks", action="store_true", help="diagnostics only, include smaps snapshots")
     parser.add_argument("--no-prime", action="store_true", help="observe natural first use of the tools")
     parser.add_argument("--prime-first", choices=("cargo", "skyforge"), default="skyforge")
     opts = parser.parse_args()
@@ -105,6 +110,8 @@ def main():
         cmd = [sys.executable, HERE / "profile_processes.py", "--linux-cgroup", "--share",
                "--rounds", str(opts.rounds), "--copies", "2", "--prime-first", first,
                *common, *CASES[case]]
+        if opts.map_peaks:
+            cmd.append("--map-peaks")
         result = subprocess.check_output(cmd, env=env, text=True, timeout=240)
         for row in check(result, opts.rounds):
             print(json.dumps(dict(pair=pair, case=case, primed=not opts.no_prime,

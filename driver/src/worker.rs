@@ -12,6 +12,8 @@ use std::{
 // Only retain the worker between requests, and recycle it conservatively.
 // The Cargo parent also drops idle processes by closing the control pipe.
 const REQUESTS: usize = 32;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+const TRIM_FLOOR: usize = 6 * 1024 * 1024;
 #[cfg(any(windows, target_os = "linux"))]
 const MAX_RETAINED: usize = 64 * 1024 * 1024;
 #[cfg(not(any(windows, target_os = "linux")))]
@@ -148,6 +150,38 @@ fn release_free_pages() {
     unsafe { libc::malloc_trim(0) };
 }
 
+// A test compiler can start before the kernel has stopped charging the
+// just-exited library's anonymous pages. Limit this extra heap walk to
+// the shorter outlined builds where the overlap showed up in the peak.
+// Large heaps and explicit worker policies stay on their previous path.
+#[cfg(all(skyforge_shared, target_os = "linux", target_env = "gnu"))]
+pub fn finish_library(args: &[String]) {
+    use super::library_marker::{BOTH, OUTLINE};
+    if env::var_os("SKYFORGE_BACKEND_JOBS").as_deref() != Some("1".as_ref())
+        || env::var_os("CARGO_PRIMARY_PACKAGE").as_deref() != Some("1".as_ref())
+        || env::var_os("SKYFORGE_SESSION_DRIVER").as_deref() != Some("1".as_ref())
+        || env::var_os("SKYFORGE_TRIM_WORKERS").is_some()
+        || !args
+            .windows(2)
+            .any(|pair| pair[0] == "-C" && matches!(pair[1].as_str(), OUTLINE | BOTH))
+    {
+        return;
+    }
+    let Some(before) = retained().filter(|&n| n > TRIM_FLOOR && n <= MAX_RETAINED) else {
+        return;
+    };
+    let start = env::var_os("SKYFORGE_TRACE").map(|_| std::time::Instant::now());
+    release_free_pages();
+    if let Some(start) = start {
+        eprintln!(
+            "skyforge: library trim_us={} before_bytes={} after_bytes={}",
+            start.elapsed().as_micros(),
+            before,
+            retained().unwrap_or_default()
+        );
+    }
+}
+
 fn idle_usage(keep: bool) -> Option<usize> {
     #[cfg(windows)]
     if keep && env::var_os("SKYFORGE_TRIM_WORKERS").as_deref() == Some("1".as_ref()) {
@@ -160,7 +194,7 @@ fn idle_usage(keep: bool) -> Option<usize> {
             None => {
                 // Check the small-worker floor before walking the heap.
                 let bytes = retained()?;
-                if bytes <= 6 * 1024 * 1024 {
+                if bytes <= TRIM_FLOOR {
                     return Some(bytes);
                 }
                 release_free_pages();

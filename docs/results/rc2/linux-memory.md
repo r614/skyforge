@@ -214,3 +214,61 @@ The earlier raw files include [baseline](linux-itoa-base.jsonl),
 and [normal](linux-itoa-normal.jsonl) trials. The controls range from
 143 to 220 ms. Some captures omit memory composition or the exact
 environment. Use the controlled comparisons above for performance claims.
+
+## Memory between the library and the test
+
+The [arithmetic edit](compiler.md#keeping-larger-functions-out-of-their-callers)
+sometimes exceeded Cargo's peak charge even when `RssAnon` samples
+were lower. On a [diagnostic rerun](outline-maps.jsonl), the largest
+edit reached 100.9 MiB. Near that peak the cgroup reported 85.1 MiB
+anonymous and 8.9 MiB file cache. The page-table scan ended at 89.6 MiB
+total. These counters describe different instants. In a faster local
+trace the gap opened when a short-lived library compiler exited. It
+closed later in the same wave. This was a different pattern from the
+cold file-cache charge described above.
+
+`--map-peaks` reads `smaps_rollup` for each process when the observer
+sees a new high. It includes the Python supervisor and reports the
+charge at the end of the scan. A process can exit mid-scan, and
+anonymous mappings can be counted in more than one process. Use
+these measurements for diagnosis only.
+
+In a [single-copy check](release-profile.jsonl), returning free pages
+just before the library compiler exited took a median 178 µs, excluding
+the diagnostic reads. The compiler's anonymous memory plus swap fell
+from 10.79 to 5.19 MiB. Both configurations took 74 ms. Changing
+the arena policy of the short-lived compiler or asking the test
+worker to trim while joining LLVM did not show a consistent advantage.
+Neither change is enabled.
+
+[Paired WSL2 waves](release-scopes.jsonl) on CPUs 6 and 12. Two fresh
+pairs per policy, opposite setup orders, four edited waves per pair.
+These are medians over eight observations except the maximum column.
+The control uses `SKYFORGE_TRIM_WORKERS=link`, which also requests
+idle trimming below the automatic 6 MiB floor. Both use reduced
+inlining, one retained test compiler per copy and a static runtime.
+
+| Compiler | Wall ms | Tree CPU ms | Peak charge MiB | Largest peak MiB | Sampled peak anonymous MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Cargo control for worker cleanup | 148.8 | 275.5 | 91.2 | 92.0 | 65.6 |
+| Skyforge worker cleanup | 82.8 | 149.1 | 86.5 | 105.0 | 54.4 |
+| Cargo control for added library cleanup | 145.4 | 274.7 | 91.8 | 94.6 | 66.2 |
+| Skyforge with library cleanup | 84.8 | 148.4 | 83.8 | 93.1 | 54.5 |
+
+The added call reduced the largest observed peak with a 2 ms higher
+median build time. Skyforge still retained 21.1 MiB of anonymous
+memory until shutdown. The peak of summed RSS samples was 423 MiB versus
+327 MiB for the paired Cargo runs. This includes shared mappings.
+
+For the [ordinary compiler policy](release-default.jsonl), the
+same prototype took 117.3 ms with a peak of 83.1 MiB versus 114.1 ms
+and 83.3 MiB for worker cleanup alone. The extra call therefore stays
+restricted to the short-lived compiler for an outlined primary library
+using a single backend job. The build also has to succeed and the
+process must report more than 6 and at most 64 MiB anonymous plus swap.
+
+```sh
+python3 tools/profile_edit.py --itoa target/rc2-itoa --cpus 6 12 --logic --modes outline-link outline
+python3 tools/check_linux_memory.py --itoa target/rc2-itoa --cpus 6 12 --cases jobs-outline-link jobs-outline jobs-outline jobs-outline-link
+python3 tools/check_linux_memory.py --itoa target/rc2-itoa --cpus 6 12 --map-peaks --cases jobs-outline-link jobs-outline-link --prime-first cargo
+```

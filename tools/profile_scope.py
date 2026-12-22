@@ -34,7 +34,8 @@ def worker(measure):
 
 
 class Observer:
-    def __init__(self, stack, mode, settings, command, trees, timeout):
+    def __init__(self, stack, mode, settings, command, trees, timeout, mappings=False):
+        self.mappings = mappings
         from compare import arm
         cfg = dict(mode=mode, linux_cgroup=True, command=list(map(str, command)),
                    trees=list(map(str, trees)), timeout=timeout)
@@ -107,6 +108,35 @@ class Observer:
         values["total"] = int((folder / "memory.current").read_text())
         return values
 
+    def mapping_detail(self):
+        # Diagnostic only. Reading page tables takes time and the processes
+        # may change between the memory.stat read and the last mapping.
+        groups = dict.fromkeys(("supervisor", "cargo", "library", "test", "link", "other"), 0)
+        missing = 0
+        for pid in self.members.read_text().split():
+            path = Path("/proc") / pid
+            try:
+                name = (path / "comm").read_text().strip()
+                if int(pid) == self.worker:
+                    group = "supervisor"
+                elif name in ("skyforge-rustc", "rustc"):
+                    argv = (path / "cmdline").read_bytes().split(b"\0")
+                    group = "test" if b"--test" in argv else "library"
+                elif name in ("cargo", "skyforge-cargo"):
+                    group = "cargo"
+                elif name in ("rust-lld", "ld.lld", "ld", "cc", "collect2", "gcc", "ld.bfd"):
+                    group = "link"
+                else:
+                    group = "other"
+                rollup = (path / "smaps_rollup").read_text()
+                anonymous = next(line for line in rollup.splitlines() if line.startswith("Anonymous:"))
+                groups[group] += int(anonymous.split()[1])
+            except (OSError, StopIteration):
+                missing += 1
+        end = int(self.members.with_name("memory.current").read_text())
+        return dict(maps_missing=missing, maps_end_mib=end / 2**20,
+                    **{f"maps_{key}_anon_mib": value / 1024 for key, value in groups.items()})
+
     def wait_for_shutdown(self):
         # Read PSS only after the last timed wave. Do not charge the
         # Python supervisor or double-count shared libraries as private.
@@ -139,6 +169,8 @@ class Observer:
     def send(self, request):
         self.resident = self.charged()
         self.high = self.resident
+        if self.mappings:
+            self.detail = self.mapping_detail()
         self.names, self.ticks = {}, {}
         self.peak = self.peak_anon = self.peak_compiler = self.peak_cargo = self.samples = 0
         self.sample()
@@ -159,6 +191,8 @@ class Observer:
                 values = self.charged()
                 if values["total"] > self.high["total"]:
                     self.high = values
+                    if self.mappings:
+                        self.detail = self.mapping_detail()
         return False
 
     def recv(self):
@@ -169,6 +203,8 @@ class Observer:
         row, latencies = json.loads(line)
         after = self.charged()
         high = max(self.high, after, key=lambda v: v["total"])
+        if self.mappings:
+            row.update(self.detail if high is self.high else self.mapping_detail())
         for when, values in (("before", self.resident), ("observed", high), ("after", after)):
             row.update({f"charged_{key}_{when}_mib": n / 2**20 for key, n in values.items()})
         # Short-lived processes can be missed. Keep sampled per-process

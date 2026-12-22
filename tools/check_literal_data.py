@@ -240,7 +240,8 @@ def session(root, launcher, env):
     source = root / "src/lib.rs"
 
     def edit(value):
-        source.write_text(f'pub fn text<T>(_: T) -> &\'static str {{ "{value}" }}')
+        source.write_text(f'pub fn text<T>(v: T) -> &\'static str {{ '
+                          f'let x = v; let _keep = x; "{value}" }}')
         (root / "expected").write_text(value)
 
     edit("first")
@@ -252,10 +253,12 @@ def session(root, launcher, env):
                 if p.is_file() and p.parent.name in ("out", "deps") and os.access(p, os.X_OK)}
 
     paths = {}
-    for step, enabled in enumerate((False, True, True, False, True, True)):
+    for step, (enabled, outline) in enumerate((
+            (False, False), (True, False), (True, False), (False, False), (True, False),
+            (True, False), (False, True), (True, True), (False, True), (True, True))):
         if step == 2:
             edit("newer")
-        settings = dict(env, SKYFORGE_LITERAL_DATA=str(int(enabled)))
+        settings = dict(env, SKYFORGE_LITERAL_DATA=str(int(enabled)), SKYFORGE_OUTLINE=str(int(outline)))
         _, log = run(cmd, root, settings)
         stats, = (line for line in log.splitlines() if line.startswith("skyforge: session cycle="))
         calls = 0
@@ -266,28 +269,33 @@ def session(root, launcher, env):
         # executor's own counts before interpreting compiler measurements.
         transformed = numbers(log, "returned_literals") if calls else []
         assert transformed == ([1] if enabled and calls else []), log
-        if step in (0, 1, 2, 3):
+        outlined = sum(numbers(log, "outlined")) if calls else 0
+        assert outlined == int(outline and calls > 0), log
+        if step in (0, 1, 2, 3, 6, 7):
             assert calls >= 2, log
+        if step in (4, 8, 9):
+            assert calls == 0, log
         if step == 5:
             assert "resumed prepared session" in log and calls == 0, log
         if step == 2 and sys.platform == "linux":
             assert numbers(stats, "reused") == [1], log
         binaries = images()
-        if enabled not in paths:
-            paths[enabled], = binaries.difference(paths.values())
+        key = enabled, outline
+        if key not in paths:
+            paths[key], = binaries.difference(paths.values())
         assert binaries == set(paths.values()), binaries
-        run([paths[enabled]], root, settings, required_stdout="test result: ok. 1 passed")
-        print(json.dumps(dict(case="mode_switch", enabled=enabled, step=step,
+        run([paths[key]], root, settings, required_stdout="test result: ok. 1 passed")
+        print(json.dumps(dict(case="mode_switch", enabled=enabled, outline=outline, step=step,
                               binaries=len(binaries), calls=calls, returned=sum(transformed))))
     # Make a successful rebuild impossible, then verify the error is
-    # reported even though both older test images are still present.
+    # reported even though all four older test images are still present.
     source.write_text("pub fn text<T>(_: T) -> &'static str { 7 }")
     _, log = run(cmd, root, settings, success=False)
     assert "E0308" in log, log
     edit("recovered")
     _, log = run(cmd, root, settings)
     assert numbers(log, "returned_literals") == [1], log
-    run([paths[True]], root, settings, required_stdout="test result: ok. 1 passed")
+    run([paths[True, True]], root, settings, required_stdout="test result: ok. 1 passed")
     print(json.dumps(dict(case="recovered", type_error=True)))
     # These profiles cannot use the transform. Toggling it must not
     # change the library or downstream Cargo metadata in either case.
@@ -295,10 +303,10 @@ def session(root, launcher, env):
         edit(variable)
         profile = dict(settings, **{variable: "0"})
         _, log = run(cmd, root, profile)
-        assert not numbers(log, "returned_literals"), log
+        assert not numbers(log, "returned_literals") and not numbers(log, "outlined"), log
         before = images()
-        _, log = run(cmd, root, dict(profile, SKYFORGE_LITERAL_DATA="0"))
-        assert before == images() and not numbers(log, "returned_literals"), log
+        _, log = run(cmd, root, dict(profile, SKYFORGE_LITERAL_DATA="0", SKYFORGE_OUTLINE="0"))
+        assert before == images() and not numbers(log, "returned_literals") and not numbers(log, "outlined"), log
         print(json.dumps(dict(case="ineligible", setting=variable, distinct_images=0)))
     # An attribute macro can observe the complete token stream. Exclude
     # its consumers, even when the function itself looks eligible.
@@ -319,11 +327,11 @@ def session(root, launcher, env):
     with (root / "Cargo.toml").open("a") as manifest:
         manifest.write('[dependencies]\ninspect={path="inspect"}\n')
     run(["cargo", "generate-lockfile", "--offline"], root, env)
-    source.write_text('#[inspect::original]\npub fn text<T>(_: T) -> &\'static str { "macro" }')
-    (root / "expected").write_text("macro")
+    edit("macro")
+    source.write_text("#[inspect::original]\n" + source.read_text())
     before = images()
     _, log = run(cmd, root, settings)
-    assert not numbers(log, "returned_literals"), log
+    assert not numbers(log, "returned_literals") and not numbers(log, "outlined"), log
     extra, = images() - before
     run([extra], root, settings, required_stdout="test result: ok. 1 passed")
     print(json.dumps(dict(case="macro", original_tokens=True)))
