@@ -92,12 +92,16 @@ pub(crate) fn library_metadata(bcx: &BuildContext<'_, '_>, unit: &Unit) -> Optio
     let enabled = |name| bcx.gctx.get_env_os(name) == Some("1".as_ref());
     let marker = match (
         enabled("SKYFORGE_LITERAL_DATA"),
-        enabled("SKYFORGE_OUTLINE"),
+        bcx.gctx
+            .get_env_os("SKYFORGE_OUTLINE")
+            .and_then(|v| v.to_str()),
     ) {
-        (false, false) => return None,
-        (true, false) => library_marker::DATA,
-        (false, true) => library_marker::OUTLINE,
-        (true, true) => library_marker::BOTH,
+        (false, Some("scalar")) => library_marker::SCALAR,
+        (true, Some("scalar")) => library_marker::DATA_SCALAR,
+        (false, Some("1")) => library_marker::OUTLINE,
+        (true, Some("1")) => library_marker::BOTH,
+        (true, _) => library_marker::DATA,
+        (false, _) => return None,
     };
     (enabled("SKYFORGE_SESSION_DRIVER")
         && unit.mode == CompileMode::Build

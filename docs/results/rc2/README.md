@@ -5,6 +5,8 @@ The [range and operator checks](compiler.md#changing-the-range-without-recompili
 measure which edits kept every downstream native object.
 [Reducing cross-crate inlining](compiler.md#keeping-larger-functions-out-of-their-callers)
 improved arithmetic edit time but made the formatting loop slower.
+[Isolating one integer operation](scalar.md) kept every test object
+through arithmetic edits and measured the runtime cost of the extra call.
 [Reusing diagnostic paths](compiler.md#reusing-public-paths-in-diagnostics)
 reduced frontend time and peak memory with mixed wall-time results.
 The [Linux memory report](linux-memory.md) separates page cache, live

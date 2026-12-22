@@ -82,6 +82,7 @@ jobs:
       - run: python tools/check_visible.py
       - run: python tools/check_literal_data.py
       - run: python tools/check_outline.py
+      - run: python tools/check_scalar.py
       - run: python tools/check_functions.py
       - run: python tools/check_functions.py --units 8
       - run: python tools/check_functions.py --units 8 --neighbors

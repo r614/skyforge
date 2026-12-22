@@ -208,8 +208,8 @@ def profile(root, args):
             if name == "skyforge":
                 if args.workers is not None:
                     settings["SKYFORGE_RUSTC_WORKERS"] = args.workers
-                if args.outline:
-                    settings["SKYFORGE_OUTLINE"] = "1"
+                if args.outline or args.scalar:
+                    settings["SKYFORGE_OUTLINE"] = "scalar" if args.scalar else "1"
                 if args.literal_data:
                     settings["SKYFORGE_LITERAL_DATA"] = "1"
                 if args.whole_driver:
@@ -306,6 +306,7 @@ def profile(root, args):
                                           body=args.body, logic=args.logic,
                                           cargo_default_jobs=args.cargo_default_jobs,
                                           outline=args.outline and name == "skyforge",
+                                          scalar=args.scalar and name == "skyforge",
                                           literal_data=args.literal_data and name == "skyforge",
                                           trim_mode=args.trim_mode if name == "skyforge" else None,
                                           arenas=args.arenas if name == "skyforge" else None,
@@ -412,7 +413,9 @@ if __name__ == "__main__":
     parser.add_argument("--map-peaks", action="store_true",
                         help="diagnose anonymous mappings at sampled cgroup highs (perturbs timings)")
     parser.add_argument("--no-visible-paths", action="store_true", help="disable diagnostic path reuse")
-    parser.add_argument("--outline", action="store_true", help="reduce cross-crate inlining in local libraries")
+    outline = parser.add_mutually_exclusive_group()
+    outline.add_argument("--outline", action="store_true", help="reduce cross-crate inlining in local libraries")
+    outline.add_argument("--scalar", action="store_true", help="outline verified integer operations")
     parser.add_argument("--literal-data", action="store_true", help="store returned text and eligible slice bounds in the defining library")
     parser.add_argument("--imports", action="store_true", help="co-locate a generic definition with its sole importer")
     args = parser.parse_args()

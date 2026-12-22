@@ -231,17 +231,19 @@ def session(root, launcher, env):
             let want = std::fs::read_to_string("expected").unwrap();
             assert_eq!(small::text(1u8), want);
             assert_eq!(small::text(1u16), want);
+            assert_eq!(small::scalar::<()>(0x77, 0x34), 0x43);
         }
     """)
     env = dict(env, CARGO_HOME=str(root / "home"), SKYFORGE_PORT=str(port()),
-               SKYFORGE_SESSION_TRACE="1", CARGO_INCREMENTAL="1")
+               SKYFORGE_SESSION_TRACE="1", SKYFORGE_SESSION_LIMIT="2", CARGO_INCREMENTAL="1")
     for name in ("SKYFORGE_RUSTC_WORKERS", "CARGO_BUILD_JOBS"):
         env.pop(name, None)
     source = root / "src/lib.rs"
 
     def edit(value):
         source.write_text(f'pub fn text<T>(v: T) -> &\'static str {{ '
-                          f'let x = v; let _keep = x; "{value}" }}')
+                          f'let x = v; let _keep = x; "{value}" }}\n'
+                          'pub fn scalar<T>(x: u32, y: u32) -> u32 { x ^ y }\n')
         (root / "expected").write_text(value)
 
     edit("first")
@@ -255,10 +257,13 @@ def session(root, launcher, env):
     paths = {}
     for step, (enabled, outline) in enumerate((
             (False, False), (True, False), (True, False), (False, False), (True, False),
-            (True, False), (False, True), (True, True), (False, True), (True, True))):
+            (True, False), (False, True), (True, True), (False, True), (True, True),
+            (False, "scalar"), (True, "scalar"), (False, "scalar"), (True, "scalar"))):
         if step == 2:
             edit("newer")
-        settings = dict(env, SKYFORGE_LITERAL_DATA=str(int(enabled)), SKYFORGE_OUTLINE=str(int(outline)))
+        scalar = outline == "scalar"
+        settings = dict(env, SKYFORGE_LITERAL_DATA=str(int(enabled)),
+                        SKYFORGE_OUTLINE="scalar" if scalar else str(int(outline)))
         _, log = run(cmd, root, settings)
         stats, = (line for line in log.splitlines() if line.startswith("skyforge: session cycle="))
         calls = 0
@@ -270,10 +275,12 @@ def session(root, launcher, env):
         transformed = numbers(log, "returned_literals") if calls else []
         assert transformed == ([1] if enabled and calls else []), log
         outlined = sum(numbers(log, "outlined")) if calls else 0
-        assert outlined == int(outline and calls > 0), log
-        if step in (0, 1, 2, 3, 6, 7):
+        assert outlined == int(outline is True and calls > 0), log
+        if calls:
+            assert sum(numbers(log, "factored")) == int(scalar), log
+        if step in (0, 1, 2, 3, 6, 7, 10, 11):
             assert calls >= 2, log
-        if step in (4, 8, 9):
+        if step in (4, 8, 9, 12, 13):
             assert calls == 0, log
         if step == 5:
             assert "resumed prepared session" in log and calls == 0, log
@@ -288,14 +295,14 @@ def session(root, launcher, env):
         print(json.dumps(dict(case="mode_switch", enabled=enabled, outline=outline, step=step,
                               binaries=len(binaries), calls=calls, returned=sum(transformed))))
     # Make a successful rebuild impossible, then verify the error is
-    # reported even though all four older test images are still present.
+    # reported even though all six older test images are still present.
     source.write_text("pub fn text<T>(_: T) -> &'static str { 7 }")
     _, log = run(cmd, root, settings, success=False)
     assert "E0308" in log, log
     edit("recovered")
     _, log = run(cmd, root, settings)
     assert numbers(log, "returned_literals") == [1], log
-    run([paths[True, True]], root, settings, required_stdout="test result: ok. 1 passed")
+    run([paths[True, "scalar"]], root, settings, required_stdout="test result: ok. 1 passed")
     print(json.dumps(dict(case="recovered", type_error=True)))
     # These profiles cannot use the transform. Toggling it must not
     # change the library or downstream Cargo metadata in either case.
@@ -320,7 +327,7 @@ def session(root, launcher, env):
         use proc_macro::TokenStream;
         #[proc_macro_attribute]
         pub fn original(_: TokenStream, item: TokenStream) -> TokenStream {
-            assert!(!item.to_string().contains("__SKYFORGE_"));
+            assert!(!item.to_string().to_uppercase().contains("__SKYFORGE"));
             item
         }
     """)
@@ -332,6 +339,7 @@ def session(root, launcher, env):
     before = images()
     _, log = run(cmd, root, settings)
     assert not numbers(log, "returned_literals") and not numbers(log, "outlined"), log
+    assert not numbers(log, "factored") and not numbers(log, "scalar_candidates"), log
     extra, = images() - before
     run([extra], root, settings, required_stdout="test result: ok. 1 passed")
     print(json.dumps(dict(case="macro", original_tokens=True)))

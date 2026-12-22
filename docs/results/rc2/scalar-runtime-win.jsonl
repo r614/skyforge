@@ -1,0 +1,33 @@
+{"operator": "+", "factored": 3, "objects": 8, "retained": 0, "verified_pairs": 49}
+{"operator": "^", "factored": 3, "objects": 8, "retained": 8, "verified_pairs": 49}
+{"operator": "|", "factored": 3, "objects": 8, "retained": 8, "verified_pairs": 49}
+{"operator": "-", "factored": 3, "objects": 8, "retained": 8, "verified_pairs": 49}
+{"operator": "&", "factored": 3, "objects": 8, "retained": 8, "verified_pairs": 49}
+{"operator": "*", "factored": 3, "objects": 8, "retained": 8, "verified_pairs": 49}
+{"operator": "+", "factored": 3, "objects": 8, "retained": 8, "verified_pairs": 49}
+{"control": "ordinary", "factored": 0}
+{"control": "extra_metadata", "factored": 0}
+{"control": "checked", "factored": 0}
+{"control": "debug", "factored": 0}
+{"control": "active_attribute", "factored": 2}
+{"control": "overload", "factored": 0}
+{"control": "multi", "factored": 2}
+{"diagnostic": "types", "checked": true}
+{"diagnostic": "overflow", "checked": true}
+{"diagnostic": "division", "checked": true}
+{"mode": "ordinary", "step": 1, "calls": 524288, "regular_ns": 2598500, "edited_ns": 3880200, "image": 138752}
+{"mode": "scalar", "step": 1, "calls": 524288, "regular_ns": 2605000, "edited_ns": 4331100, "image": 138752}
+{"mode": "scalar", "step": 2, "calls": 524288, "regular_ns": 2638800, "edited_ns": 4274500, "image": 138752}
+{"mode": "ordinary", "step": 2, "calls": 524288, "regular_ns": 2608100, "edited_ns": 4384500, "image": 138752}
+{"mode": "ordinary", "step": 3, "calls": 524288, "regular_ns": 2855500, "edited_ns": 3987500, "image": 138752}
+{"mode": "scalar", "step": 3, "calls": 524288, "regular_ns": 2614600, "edited_ns": 4590400, "image": 138752}
+{"mode": "scalar", "step": 4, "calls": 524288, "regular_ns": 2625600, "edited_ns": 4283100, "image": 138752}
+{"mode": "ordinary", "step": 4, "calls": 524288, "regular_ns": 2613000, "edited_ns": 4099800, "image": 138752}
+{"mode": "ordinary", "step": 5, "calls": 524288, "regular_ns": 2716000, "edited_ns": 4026300, "image": 138752}
+{"mode": "scalar", "step": 5, "calls": 524288, "regular_ns": 2976500, "edited_ns": 4597600, "image": 138752}
+{"mode": "scalar", "step": 6, "calls": 524288, "regular_ns": 2588900, "edited_ns": 4565200, "image": 138752}
+{"mode": "ordinary", "step": 6, "calls": 524288, "regular_ns": 2605600, "edited_ns": 4143400, "image": 138752}
+{"mode": "ordinary", "step": 7, "calls": 524288, "regular_ns": 2711800, "edited_ns": 4116400, "image": 138752}
+{"mode": "scalar", "step": 7, "calls": 524288, "regular_ns": 2742200, "edited_ns": 4461300, "image": 138752}
+{"mode": "scalar", "step": 8, "calls": 524288, "regular_ns": 2962100, "edited_ns": 4478100, "image": 138752}
+{"mode": "ordinary", "step": 8, "calls": 524288, "regular_ns": 2731600, "edited_ns": 3865500, "image": 138752}

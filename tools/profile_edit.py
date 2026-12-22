@@ -12,7 +12,8 @@ import time
 
 from check_persistent import FOLDER, SUFFIX, environment, itoa, latest_session, products, run, verify_itoa
 
-SPLIT = ("data-split", "data-split-buffer", "outline-split")
+SCALAR = ("scalar", "scalar-split")
+SPLIT = ("data-split", "data-split-buffer", "outline-split", "scalar-split")
 DATA = ("data", "data-two", "data-split", "data-split-buffer", "outline-data")
 OUTLINE = ("outline", "outline-data", "outline-split", "outline-link")
 CLAUSES = "instantiate_and_check_impossible_clauses"
@@ -134,6 +135,8 @@ def profile(root, args):
             env["SKYFORGE_TRIM_WORKERS"] = "link"
         if mode in OUTLINE:
             env["SKYFORGE_OUTLINE"] = "1"
+        if mode in SCALAR:
+            env["SKYFORGE_OUTLINE"] = "scalar"
         if mode in SPLIT:
             env["SKYFORGE_TEST_RUNTIME"] = "1"
         if mode == "data-split-buffer":
@@ -223,6 +226,11 @@ def profile(root, args):
                         row[field] = sum(numbers(log, field))
                     assert row["path_restored" if mode == "auto" else "path_audited"] == 1, log[-3000:]
                 row["outlined"] = outlined
+                if mode in SCALAR:
+                    row["scalar_candidates"] = sum(numbers(log, "scalar_candidates"))
+                    row["factored"] = sum(numbers(log, "factored"))
+                    if args.logic:
+                        assert row["factored"] == 1, log[-2800:]
                 row["typed_ranges"] = sum(numbers(log, "typed_ranges"))
                 if mode in DATA:
                     assert row["returned_literals"] == 1, log[-2800:]
@@ -264,7 +272,7 @@ if __name__ == "__main__":
                         choices=["previous", "one", "auto", "lld", "resolve", "lto-off",
                                  "hash", "checkpoint", "green", "audit", "typed", "typed-audit",
                                  "no-paths", "paths-audit", "observe", "isolate", "imports", "adaptive", "caller",
-                                 "trim", "arena", "link-trim", "untuned", "serial", *sorted(set(DATA + OUTLINE)), "two"])
+                                 "trim", "arena", "link-trim", "untuned", "serial", *sorted(set(DATA + OUTLINE + SCALAR)), "two"])
     parser.add_argument("--launcher", type=Path, default=FOLDER / ("skyforge" + SUFFIX))
     parser.add_argument("--proxy", action="store_true", help="keep the normal PATH for rustup")
     parser.add_argument("--cpus", type=int, nargs="+", help="limit only this probe (requires psutil)")

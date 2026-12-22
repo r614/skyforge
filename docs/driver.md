@@ -587,6 +587,37 @@ instructions on an [arithmetic edit](results/rc2/compiler.md#keeping-larger-func
 and made the unedited formatting loop slower. Keep it off for
 production builds, release validation and runtime measurements.
 
+### Isolating integer operations
+
+For a prepared development session set `SKYFORGE_OUTLINE=scalar`.
+This option selects a narrower policy than `SKYFORGE_OUTLINE=1`.
+It can also run with `SKYFORGE_LITERAL_DATA=1`. Each combination
+has its own tracked Cargo and rustc metadata. Unset both variables
+to restore ordinary compilation.
+
+The [preparation pass](../driver/src/library/scalar/prepare.rs) considers
+simple `+`, `-`, `*`, `^`, `|` and `&` expressions inside generic functions
+and inherent methods. It leaves the expression in place for normal
+name resolution, type checking, lints and optimization. Each suggested
+helper is local to a separate block. At most four sites per function
+and 32 per crate get candidates. The existing workspace library checks
+apply. Debug info, overflow checks, debug assertions, coverage and
+profile instrumentation disable this pass.
+
+The [MIR provider](../driver/src/library/scalar.rs) requires the
+helper to consist of one total integer instruction on its arguments
+and a return. Only an identical operation on locals of that concrete
+integer type in the original optimized MIR can become a call.
+If either check fails, rustc keeps the original instructions.
+Rustc owns the helper's symbol, incremental dependencies and code
+generation. `scalar_candidates` and `factored` in the trace count
+proposals and newly computed replacements separately.
+
+The [two-copy experiment](results/rc2/scalar.md) kept all the
+downstream native objects across arithmetic edits. A frequently
+executed helper can make the program slower. Leave this option
+off for production builds and performance validation.
+
 ### Isolating an edited function
 
 For a small ThinLocal test with an upstream generic function, moving each

@@ -3,10 +3,14 @@
 //! after Cargo has decided which artifact and incremental directory to use.
 extern crate rustc_abi;
 extern crate rustc_hir as hir;
-use super::library_marker::{BOTH, DATA, OUTLINE};
+use super::library_marker::{BOTH, DATA, DATA_SCALAR, OUTLINE, SCALAR};
+mod scalar;
+use rustc_ast::ast::{AssocItemKind, Attribute, Const, Crate, Fn, GenericParamKind, ItemKind};
 use rustc_attr_ir::{InlineAttr, OptimizeAttr};
 use rustc_middle::{middle::codegen_fn_attrs::CodegenFnAttrs, queries::Providers, ty::TyCtxt};
 use rustc_session::config::{OptLevel, Options};
+use rustc_session::Session;
+use rustc_span::sym;
 use rustc_structures::CrateType;
 use std::sync::{
     atomic::{AtomicUsize, Ordering::Relaxed},
@@ -15,7 +19,8 @@ use std::sync::{
 
 #[derive(Default, Clone, Copy)]
 pub struct Policy {
-    pub data: bool,
+    data: bool,
+    scalar: bool,
     outline: bool,
 }
 
@@ -36,7 +41,8 @@ impl Policy {
         }
         let is = |key: &str| key.strip_prefix("metadata=") == Some(marker.as_str());
         Self {
-            data: is(DATA) || is(BOTH),
+            data: is(DATA) || is(BOTH) || is(DATA_SCALAR),
+            scalar: is(SCALAR) || is(DATA_SCALAR),
             outline: is(OUTLINE) || is(BOTH),
         }
     }
@@ -45,12 +51,81 @@ impl Policy {
         if self.data {
             super::literal::install(providers);
         }
+        if self.scalar {
+            scalar::install(providers);
+        }
         if self.outline {
             let provider = providers.codegen_fn_attrs;
             if std::ptr::fn_addr_eq(*ATTRS.get_or_init(|| provider), provider) {
                 providers.codegen_fn_attrs = codegen_attrs;
             }
         }
+    }
+}
+
+// Only visit direct functions and inherent methods. Both experiments use
+// fully qualified core primitive types and separate Cargo metadata.
+pub fn prepare(sess: &Session, krate: &mut Crate, trace: bool) {
+    let opts = &sess.opts;
+    let policy = Policy::from_options(opts);
+    if !(policy.data || policy.scalar)
+        || !opts.edition.at_least_rust_2018()
+        || opts.externs.get("core").is_some()
+        || krate.attrs.iter().any(|a| {
+            a.has_name(sym::no_core)
+                || a.has_name(sym::no_implicit_prelude)
+                || a.has_name(sym::cfg_attr)
+        })
+        || krate
+            .items
+            .iter()
+            .any(|i| matches!(&i.kind, ItemKind::ExternCrate(_, id) if id.name == sym::core))
+    {
+        return;
+    }
+    let scalar = policy.scalar && scalar::enabled(sess, &krate.attrs);
+    let mut budget = scalar::LIMIT;
+    let mut count = 0;
+    let mut prepare = |f: &mut Fn, attrs: &[Attribute], allowed: bool| {
+        if f.sig.header.has_qualifiers()
+            || f.contract.is_some()
+            || !f
+                .generics
+                .params
+                .iter()
+                .any(|p| !matches!(p.kind, GenericParamKind::Lifetime))
+        {
+            return;
+        }
+        if allowed && budget > 0 && scalar::plain(sess, attrs) {
+            scalar::prepare(f, &mut budget);
+        }
+        if policy.data {
+            count += super::literal::function(f);
+        }
+    };
+    for item in &mut krate.items {
+        match &mut item.kind {
+            ItemKind::Fn(f) => prepare(f, &item.attrs, scalar),
+            ItemKind::Impl(imp) if imp.of_trait.is_none() && matches!(imp.constness, Const::No) => {
+                let allowed = scalar && scalar::plain(sess, &item.attrs);
+                for method in &mut imp.items {
+                    if let AssocItemKind::Fn(f) = &mut method.kind {
+                        prepare(f, &method.attrs, allowed);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if trace && policy.data {
+        eprintln!("skyforge: measurements returned_literals={count}");
+    }
+    if trace && policy.scalar {
+        eprintln!(
+            "skyforge: measurements scalar_candidates={}",
+            scalar::LIMIT - budget
+        );
     }
 }
 

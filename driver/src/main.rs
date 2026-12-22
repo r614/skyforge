@@ -424,7 +424,7 @@ impl Callbacks for Driver {
         _krate: &mut rustc_ast::Crate,
     ) -> Compilation {
         #[cfg(skyforge_shared)]
-        literal::prepare(&compiler.sess, _krate, self.trace);
+        library::prepare(&compiler.sess, _krate, self.trace);
         // The pinned compiler opens the incremental graph when it creates
         // the global context, after this callback. A nonwaiting compiler
         // can pick up an offer made while it was parsing the crate root.

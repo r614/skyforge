@@ -5,58 +5,11 @@
 //! the uses and owns every decision to reuse a query or an object.
 //! Index ranges require an additional check after Rust type inference.
 use rustc_ast::{ast::*, token};
-use rustc_session::Session;
 use rustc_span::{sym, Ident, Span, Symbol};
 mod bounds;
 pub(super) use bounds::install;
 
-pub fn prepare(sess: &Session, krate: &mut Crate, trace: bool) {
-    let opts = &sess.opts;
-    if !super::library::Policy::from_options(opts).data
-        || !opts.edition.at_least_rust_2018()
-        || opts.externs.get("core").is_some()
-        || krate.attrs.iter().any(|a| {
-            a.has_name(sym::no_core)
-                || a.has_name(sym::no_implicit_prelude)
-                || a.has_name(sym::cfg_attr)
-        })
-        || krate
-            .items
-            .iter()
-            .any(|i| matches!(&i.kind, ItemKind::ExternCrate(_, id) if id.name == sym::core))
-    {
-        return;
-    }
-    let mut count = 0;
-    for item in &mut krate.items {
-        match &mut item.kind {
-            ItemKind::Fn(f) => count += function(f),
-            ItemKind::Impl(imp) if imp.of_trait.is_none() && matches!(imp.constness, Const::No) => {
-                for method in &mut imp.items {
-                    if let AssocItemKind::Fn(f) = &mut method.kind {
-                        count += function(f);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    if trace {
-        eprintln!("skyforge: measurements returned_literals={count}");
-    }
-}
-
-fn function(f: &mut Fn) -> usize {
-    if f.sig.header.has_qualifiers()
-        || f.contract.is_some()
-        || !f
-            .generics
-            .params
-            .iter()
-            .any(|p| !matches!(p.kind, GenericParamKind::Lifetime))
-    {
-        return 0;
-    }
+pub(super) fn function(f: &mut Fn) -> usize {
     let FnRetTy::Ty(output) = &f.sig.decl.output else {
         return 0;
     };
@@ -173,7 +126,7 @@ fn ty(span: Span, kind: TyKind) -> Box<Ty> {
     })
 }
 
-fn primitive(span: Span, name: Symbol) -> Box<Ty> {
+pub(super) fn primitive(span: Span, name: Symbol) -> Box<Ty> {
     let path = Path {
         span,
         segments: std::iter::once(PathSegment::path_root(span))
@@ -186,7 +139,7 @@ fn primitive(span: Span, name: Symbol) -> Box<Ty> {
     ty(span, TyKind::Path(None, path))
 }
 
-fn expression(span: Span, kind: ExprKind) -> Box<Expr> {
+pub(super) fn expression(span: Span, kind: ExprKind) -> Box<Expr> {
     Box::new(Expr {
         id: DUMMY_NODE_ID,
         kind,
