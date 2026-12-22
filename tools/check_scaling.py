@@ -135,6 +135,25 @@ class FixtureIsolation(unittest.TestCase):
 
 
 class LinuxAccounting(unittest.TestCase):
+    def test_registry_counts_are_measured_only_for_serial_setup(self):
+        from unittest.mock import MagicMock
+        from profile_processes import measure
+        channel = MagicMock()
+        channel.recv.side_effect = [1, "wave", False]
+        meter = MagicMock()
+        meter.finish.return_value = dict(tree_cpu_us=12000, user_cpu_us=11000,
+                                         kernel_cpu_us=1000, cgroup_peak_bytes=8192)
+        log = ("skyforge: session cycle=1 registry_candidates=3 registry_hits=1 "
+               "registry_stores=2 registry_waits=0\n")
+        with patch("profile_processes.run", side_effect=[(19, log), (9, "")]):
+            measure(channel, ["skyforge", "--no-run"], [Path("a")],
+                    {"SKYFORGE_REGISTRY_DEBUG": "1", "SKYFORGE_SESSION_TRACE": "1"}, linux=meter)
+        setup, warm = [item.args[0][0] for item in channel.send.call_args_list]
+        self.assertEqual(setup["registry_candidates"], 3)
+        self.assertEqual(setup["registry_hits"], 1)
+        self.assertEqual(setup["registry_stores"], 2)
+        self.assertNotIn("registry_hits", warm)
+
     def test_linux_study_commands(self):
         with tempfile.TemporaryDirectory() as tmp:
             args = SimpleNamespace(study="local", project="cargo", root=Path(tmp), batch=2,

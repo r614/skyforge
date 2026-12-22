@@ -27,9 +27,14 @@ def measure(channel, command, trees, env, setup_timeout=60, linux=None):
         meter = Meter(CpuProfile(), attribute_commit=True)
     else:
         meter = linux
-    def invoke(tree, timeout=60):
+
+    recording = (linux is not None and env.get("SKYFORGE_SESSION_TRACE") == "1"
+                 and env.get("SKYFORGE_REGISTRY_DEBUG") in ("0", "1"))
+
+    def invoke(tree, timeout=60, *, setup=False):
         expected = None if "--no-run" in command else "test result: ok. 11 passed"
-        return run(command, tree, env, required_stdout=expected, timeout=timeout)[0]
+        elapsed, log = run(command, tree, env, required_stdout=expected, timeout=timeout)
+        return (elapsed, log if recording else "") if setup else elapsed
 
     with channel, ThreadPoolExecutor(max_workers=len(trees)) as pool:
         while request := channel.recv():
@@ -41,8 +46,8 @@ def measure(channel, command, trees, env, setup_timeout=60, linux=None):
             try:
                 if isinstance(request, int):
                     # Keep cold setup serial and out of warm distributions.
-                    latencies = [invoke(trees[request - 1], setup_timeout)]
-                    wall = latencies[0]
+                    wall, log = invoke(trees[request - 1], setup_timeout, setup=True)
+                    latencies = [wall]
                 elif len(trees) == 1:
                     latencies = [invoke(trees[0])]
                     wall = latencies[0]
@@ -56,6 +61,13 @@ def measure(channel, command, trees, env, setup_timeout=60, linux=None):
                 row = dict(wall_ms=wall, tree_cpu_ms=usage["tree_cpu_us"] / 1000,
                            user_cpu_ms=usage["user_cpu_us"] / 1000, system_cpu_ms=usage["kernel_cpu_us"] / 1000,
                            cgroup_peak_mib=usage["cgroup_peak_bytes"] / 2**20)
+                if isinstance(request, int) and recording:
+                    from oss import counters
+                    trace, = [counters(line) for line in log.splitlines()
+                              if line.startswith("skyforge: session cycle=")]
+                    del log
+                    for field in ("registry_candidates", "registry_hits", "registry_stores", "registry_waits"):
+                        row[field] = trace[field]
                 channel.send((row, latencies))
                 continue
             cpu = usage["observed_cpu_us"]
@@ -328,6 +340,9 @@ def profile(root, args):
                 settings["SKYFORGE_CAPTURE_TESTS"] = "1"
             if args.compare_archives:
                 settings["SKYFORGE_RELATIVE_ARCHIVES"] = "1" if name == "skyforge" else "0"
+            if args.compare_registry_debug:
+                settings["SKYFORGE_SESSION_TRACE"] = "1"
+                settings["SKYFORGE_REGISTRY_DEBUG"] = "1" if name == "skyforge" else "0"
             environments[name] = settings
             exe = cargo(settings) if name == "cargo" else args.launcher.resolve()
             command = [exe, "test", "--release", "--frozen", *selection]
@@ -380,6 +395,7 @@ def profile(root, args):
                                                       cpus=args.cpus, cargo_default_jobs=args.cargo_default_jobs,
                                                       scope_memory_mib=args.scope_memory_mib,
                                                       relative_archives=environments[name].get("SKYFORGE_RELATIVE_ARCHIVES"),
+                                                      registry_debug=environments[name].get("SKYFORGE_REGISTRY_DEBUG"),
                                                       **{k: round(v, 3) for k, v in row.items()})), flush=True)
                         continue
                     if args.refork_peer and not prime and kind == "edit":
@@ -434,6 +450,7 @@ def profile(root, args):
                                           checkpoint=args.checkpoint and name == "skyforge",
                                           development=development, capture_tests=args.capture_tests and name == "skyforge",
                                           relative_archives=environments[name].get("SKYFORGE_RELATIVE_ARCHIVES"),
+                                          registry_debug=environments[name].get("SKYFORGE_REGISTRY_DEBUG"),
                                           **{k: round(v, 3) for k, v in row.items()})), flush=True)
                 if not args.run_tests:
                     for tree in trees:
@@ -488,8 +505,11 @@ if __name__ == "__main__":
                         help="alternate the selected Skyforge options against a separate default Skyforge session")
     parser.add_argument("--refork-peer", action="store_true",
                         help="re-seed only the peer test history from the baseline before each measured edit")
-    parser.add_argument("--compare-archives", action="store_true",
-                        help="alternate absolute and relative static archive inputs in two Linux sessions")
+    comparison = parser.add_mutually_exclusive_group()
+    comparison.add_argument("--compare-archives", action="store_true",
+                            help="alternate absolute and relative static archive inputs in two Linux sessions")
+    comparison.add_argument("--compare-registry-debug", action="store_true",
+                            help="compare registry reuse for dependencies with limited DWARF on Linux")
     parser.add_argument("--capture-tests", action="store_true",
                         help="isolate test output when the dependency graph includes procedural macros")
     parser.add_argument("--prime-edit", action="store_true",
@@ -545,9 +565,9 @@ if __name__ == "__main__":
         parser.error("--body, --logic and --mask require --itoa")
     if args.refork_peer and not (args.compare_archives and args.copies == 2 and args.prime_edit):
         parser.error("--refork-peer requires --compare-archives --copies 2 --prime-edit")
-    if args.compare_archives:
+    if args.compare_archives or args.compare_registry_debug:
         if not args.linux_cgroup or not args.fixture:
-            parser.error("--compare-archives requires --linux-cgroup and --fixture")
+            parser.error("archive and registry comparisons require --linux-cgroup and --fixture")
         args.compare_skyforge = True
     if args.compare_skyforge and (not args.share or args.run_tests):
         parser.error("--compare-skyforge requires --share with separate correctness checks")

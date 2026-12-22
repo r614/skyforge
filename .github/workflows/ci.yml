@@ -74,6 +74,8 @@ jobs:
       - run: python tools/check_macro_workers.py
       - run: python tools/check_archives.py
         if: runner.os == 'Linux'
+      - run: python tools/check_reuse.py target/experiment/release/skyforge --debug-only
+        if: runner.os == 'Linux'
       - run: python tools/check_persistent.py
         if: runner.os == 'Windows'
       - run: python tools/check_persistent.py --foreground-only

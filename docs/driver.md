@@ -205,6 +205,14 @@ both optimizations below for comparison.
   archive still being written need not be hashed. No test executable
   or result enters this store.
 
+  On x86-64 GNU/Linux, a release profile with `debug = 1` can reuse
+  the embedded [DWARF in registry libraries](results/rc2/dependencies.md).
+  The key includes both Cargo's source directory and the resolved
+  compiler working directory, even if a symlink redirects that path.
+  Other debug levels, split debug files and explicit `--target` selections
+  fall back to compilation. `SKYFORGE_REGISTRY_DEBUG=0` disables only
+  reuse for those limited-debug libraries.
+
 The native store lives under `$CARGO_HOME/skyforge/registry-v1`. It assumes
 the same trusted local account, Cargo home and toolchain as the rest of the
 session. A checksum detects corruption. It does not authenticate a writer

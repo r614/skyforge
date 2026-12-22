@@ -2,6 +2,7 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+import hashlib
 import os
 from pathlib import Path
 import shutil
@@ -141,6 +142,79 @@ fn copy_values() {
             if sum(r["registry_stores"] for r in rows) != 1:
                 raise RuntimeError(f"expected one registry producer: {rows}")
     print(f"{'sccache' if cached else 'native'} {kind} passed")
+
+
+def check_limited_debug(launcher, root, base):
+    """Share DWARF across roots and compare final ELF bytes at the consumer path."""
+    home, tree = root / "home", root / "app"
+    env = dict(base, CARGO_HOME=str(home), SKYFORGE_PORT=str(port()), SKYFORGE_SESSION_TRACE="1",
+               SKYFORGE_SESSION_IDLE="30", SKYFORGE_IDLE_SECS="2", CARGO_PROFILE_RELEASE_DEBUG="1")
+    _, manifest = sparse_fixture(home, b'#[inline(never)] pub fn read() -> u64 { 100 }\n')
+    write(tree / "Cargo.toml", """[package]
+name="debug_test"
+version="0.1.0"
+edition="2021"
+[workspace]
+[dependencies]
+sfgraph="=1.0.0"
+""")
+    write(tree / "src/lib.rs", """
+#[test] fn copy_values() {
+    assert_eq!(sfgraph::read().to_string(), std::fs::read_to_string("expected").unwrap());
+}
+""")
+    write(tree / "expected", "100")
+    subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=tree, env=env, check=True)
+
+    peer = root / "peer"
+    shutil.copytree(tree, peer)
+
+    def build(label, hits=0, eligible=0, checkout=tree, **settings):
+        stats = run(launcher, checkout, dict(env, **settings), None, hits, eligible)
+        if stats["registry_candidates"] != eligible:
+            raise RuntimeError(f"unexpected DWARF candidate count for {label}: {stats}")
+        target = checkout / "target"
+        rlib, = target.rglob("libsfgraph-*.rlib")
+        rmeta, = target.rglob("libsfgraph-*.rmeta")
+        binary, = [f for f in target.rglob("debug_test-*")
+                   if f.is_file() and os.access(f, os.X_OK) and f.parent.name in ("out", "deps")]
+        result = tuple(hashlib.sha256(f.read_bytes()).hexdigest() for f in (rlib, rmeta, binary))
+        if label != "split":
+            archive = rlib.read_bytes()
+            if b".debug_info" not in archive or os.fsencode(manifest.parent.resolve()) not in archive:
+                raise RuntimeError(f"missing DWARF or current compilation directory for {label}")
+        assert not target.is_symlink() and target.resolve().parent == checkout
+        target.rename(root / label)
+        return result
+
+    reference = build("direct", SKYFORGE_REGISTRY_DEBUG="0")
+    producer = build("producer", eligible=1, checkout=peer)
+    consumer = build("consumer", hits=1, eligible=1)
+    if producer[:2] != reference[:2] or consumer != reference:
+        raise RuntimeError("registry DWARF outputs differ from independent compilation")
+    full = build("full", CARGO_PROFILE_RELEASE_DEBUG="2")
+    if full == reference:
+        raise RuntimeError("full debug control did not change the outputs")
+    build("split", CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO="unpacked")
+    # Keep every Cargo argument and the source bytes unchanged. Real
+    # compiler working directories are recorded in DW_AT_comp_dir.
+    sources = home / "registry/src"
+    assert not sources.is_symlink() and sources.resolve() == sources
+    moved = root / "relocated"
+    sources.rename(moved)
+    sources.symlink_to(moved, target_is_directory=True)
+    relocated = build("relocated_ref", SKYFORGE_REGISTRY_DEBUG="0")
+    relocated_peer = build("relocated_publisher", eligible=1, checkout=peer)
+    restored = build("relocated_user", hits=1, eligible=1)
+    if relocated_peer[:2] != relocated[:2] or restored != relocated:
+        raise RuntimeError("DWARF retained the previous registry location")
+    replace(manifest.parent / "src/lib.rs", b"100", b"200")
+    write(tree / "expected", "200")
+    changed = build("edit", eligible=1)
+    edited = build("edited_consumer", hits=1, eligible=1)
+    if changed == relocated or changed != edited:
+        raise RuntimeError("changed registry inputs produced stale or inconsistent outputs")
+    print("cross-copy DWARF, full/split fallback, registry relocation and dependency edit passed")
 
 
 def check_codegen(launcher, root, env):
@@ -292,10 +366,19 @@ fn copy_values() {
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("launcher", type=Path, nargs="?", default=LAUNCHER)
-    parser.add_argument("--codegen-only", action="store_true")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--codegen-only", action="store_true")
+    group.add_argument("--debug-only", action="store_true")
     args = parser.parse_args()
     env = {k: v for k, v in benchmark.environment(STABLE).items()
            if not k.startswith("SCCACHE") and k != "RUST_LOG"}
+    if args.debug_only:
+        host = subprocess.check_output(["rustc", "-vV"], env=env, text=True)
+        if "host: x86_64-unknown-linux-gnu" not in host.splitlines():
+            parser.error("--debug-only requires x86_64-unknown-linux-gnu")
+        with tempfile.TemporaryDirectory(prefix="sf-debug-") as tmp:
+            check_limited_debug(args.launcher.resolve(), Path(tmp).resolve(), env)
+        return
     with tempfile.TemporaryDirectory(prefix="sf-codegen-") as tmp:
         check_codegen(args.launcher.resolve(), Path(tmp).resolve(), env)
     if args.codegen_only:

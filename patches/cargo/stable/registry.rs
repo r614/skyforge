@@ -277,6 +277,28 @@ impl Cache {
                     let flag = value()?;
                     if let Some(hash) = flag.strip_prefix("extra-filename=-") {
                         ensure!(is_hash(hash) && suffix.replace(hash).is_none());
+                    } else if flag == "debuginfo=1" {
+                        // With the pinned x86-64 GNU/Linux target, limited
+                        // DWARF lives in the rlib. No split-debug outputs
+                        // or alternate targets are permitted by this parser.
+                        // DW_AT_comp_dir uses getcwd(), so a symlinked
+                        // ancestor of the package can change debug info
+                        // without changing Cargo's path or source bytes.
+                        ensure!(
+                            cfg!(all(
+                                target_os = "linux",
+                                target_arch = "x86_64",
+                                target_env = "gnu"
+                            )) && self
+                                .version
+                                .lines()
+                                .any(|line| line == "host: x86_64-unknown-linux-gnu")
+                                && cmd
+                                    .get_env("SKYFORGE_REGISTRY_DEBUG")
+                                    .is_none_or(|v| v == "1")
+                        );
+                        let cwd = fs::canonicalize(package)?;
+                        field(&mut key, cwd.as_os_str().as_encoded_bytes());
                     } else {
                         ensure!(matches!(
                             flag.split_once('=').map(|p| p.0),
