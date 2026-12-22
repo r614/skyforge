@@ -3,8 +3,9 @@
 //! does not store a separate on-disk value. No TyCtxt data survives a job.
 use rustc_data_structures::fingerprint::Fingerprint;
 use rustc_middle::{
-    dep_graph::{hash_result, DepKind, DepNode, DepNodeKey, TaskDepsRef},
+    dep_graph::{hash_result, DepKind, DepNode, DepNodeKey, SerializedDepNodeIndex, TaskDepsRef},
     queries,
+    query::{QueryCache, QueryVTable},
     ty::{self, Ty, TyCtxt},
 };
 use rustc_span::def_id::DefId;
@@ -93,12 +94,7 @@ pub fn install(providers: &mut queries::Providers) {
         ($name:ident, $index:expr, $($original:tt)+) => {
             providers.$name = |tcx, key| {
                 let query = &tcx.query_system.query_vtables.$name;
-                let answer = if query.hash_value_fn.is_some()
-                    && !query.eval_always
-                    && !query.feedable
-                    && !query.cache_on_disk_local
-                    && !query.separate_provide_extern
-                {
+                let answer = if eligible(query) {
                     recovered(tcx, query.dep_kind, &key)
                 } else {
                     None
@@ -121,7 +117,19 @@ pub fn install(providers: &mut queries::Providers) {
     );
 }
 
-fn recovered<'tcx>(tcx: TyCtxt<'tcx>, kind: DepKind, key: &impl DepNodeKey<'tcx>) -> Option<bool> {
+pub(super) fn eligible<C: QueryCache>(query: &QueryVTable<'_, C>) -> bool {
+    query.hash_value_fn.is_some()
+        && !query.eval_always
+        && !query.feedable
+        && !query.cache_on_disk_local
+        && !query.separate_provide_extern
+}
+
+pub(super) fn previous<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    kind: DepKind,
+    key: &impl DepNodeKey<'tcx>,
+) -> Option<(SerializedDepNodeIndex, Fingerprint)> {
     // rustc_query_impl::execution::load_from_disk_or_invoke_provider_green
     // calls the provider under with_ignore *after* checking dependencies
     // and promoting diagnostics. A normal computation records reads under
@@ -143,7 +151,11 @@ fn recovered<'tcx>(tcx: TyCtxt<'tcx>, kind: DepKind, key: &impl DepNodeKey<'tcx>
         return None;
     }
     let (index, _) = graph.try_mark_green(tcx, &node)?;
-    let prior = graph.prev_value_fingerprint_of(index);
+    Some((index, graph.prev_value_fingerprint_of(index)))
+}
+
+fn recovered<'tcx>(tcx: TyCtxt<'tcx>, kind: DepKind, key: &impl DepNodeKey<'tcx>) -> Option<bool> {
+    let (_, prior) = previous(tcx, kind, key)?;
     // This is the exact typed hash used by rustc_query_impl::query_vtables.
     // Exhaust the two possible values and require a unique match.
     let hashes = HASHES.get_or_init(|| {

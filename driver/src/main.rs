@@ -51,6 +51,8 @@ mod worker;
 mod gnu_tools;
 #[cfg(skyforge_shared)]
 mod green;
+#[cfg(skyforge_shared)]
+mod instances;
 
 use std::{
     any::Any,
@@ -513,6 +515,8 @@ impl CodegenBackend for Backend {
         }
         #[cfg(skyforge_shared)]
         green::install(&mut providers.queries);
+        #[cfg(skyforge_shared)]
+        instances::install(providers);
         if self.trace {
             queries::install(&mut providers.queries);
         }
@@ -798,6 +802,8 @@ fn compile(
         cpu::report("end");
         #[cfg(skyforge_shared)]
         green::report();
+        #[cfg(skyforge_shared)]
+        instances::report();
         eprintln!(
             "skyforge: compiler request_us={} worker={}",
             driver.start.elapsed().as_micros(),
