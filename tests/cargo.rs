@@ -97,6 +97,91 @@ fn session_shutdown_only_signals_live_private_sessions() {
 }
 
 #[test]
+fn session_reset_preserves_user_outputs_and_unknown_records() {
+    let port = port();
+    let sandbox =
+        Sandbox(env::temp_dir().join(format!("skyforge-reset-{}-{port}", std::process::id())));
+    fs::create_dir(&sandbox.0).unwrap();
+    let invoke = |args: &[&str]| {
+        let bin = if args.first() == Some(&"skyforge") {
+            BIN
+        } else {
+            env!("CARGO_BIN_EXE_skyforge")
+        };
+        launcher(bin, &port)
+            .env("HOME", &sandbox.0)
+            .env("LOCALAPPDATA", &sandbox.0)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert!(invoke(&["session", "shutdown"]).status.success());
+    let state = sandbox.0.join(".skyforge/sessions-v2");
+    let data = [b"SFLINK05".as_slice(), &[0; 56 + 65 + 32]].concat();
+    let left = state.join("links-00.sfl");
+    let right = state.join("links-7f.sfl");
+    let unrelated = sandbox.0.join("image");
+    for path in [&left, &right, &unrelated] {
+        fs::write(path, &data).unwrap();
+    }
+    fs::hard_link(&unrelated, state.join("links-0c.sfl")).unwrap();
+    let other = [b"SFLINK06".as_slice(), &data[8..]].concat();
+    for (name, contents) in [
+        ("links-80.sfl", data.as_slice()),
+        ("links-41.sfl", &other),
+        ("links-0a.sfl", b"SFLINK05short"),
+        ("links-00.sfl.tmp", &data),
+    ] {
+        fs::write(state.join(name), contents).unwrap();
+    }
+    fs::create_dir(state.join("links-01.sfl")).unwrap();
+    let reset = ["skyforge", "session", "reset"];
+    assert!(!invoke(&["session", "reset", "extra"]).status.success());
+    assert!(invoke(&["session", "shutdown"]).status.success());
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let _locked = fs::File::options()
+            .read(true)
+            .share_mode(0)
+            .open(&right)
+            .unwrap();
+        assert!(!invoke(&reset).status.success());
+    }
+    for path in [&left, &right] {
+        assert_eq!(fs::read(path).unwrap(), data);
+    }
+    let result = invoke(&reset);
+    assert!(result.status.success(), "{:?}", result.stderr);
+    #[cfg(windows)]
+    assert!(String::from_utf8(result.stdout)
+        .unwrap()
+        .contains("reset 2 saved link records"));
+    let again = invoke(&["session", "reset"]);
+    assert!(again.status.success());
+    #[cfg(windows)]
+    assert!(String::from_utf8(again.stdout)
+        .unwrap()
+        .contains("reset 0 saved link records"));
+    for path in [left, right] {
+        assert_eq!(
+            fs::read(path).unwrap(),
+            if cfg!(windows) { &data[..8] } else { &data[..] }
+        );
+    }
+    assert_eq!(fs::read(unrelated).unwrap(), data);
+    assert_eq!(fs::read(state.join("links-0c.sfl")).unwrap(), data);
+    assert_eq!(fs::read(state.join("links-80.sfl")).unwrap(), data);
+    assert_eq!(fs::read(state.join("links-41.sfl")).unwrap(), other);
+    assert_eq!(
+        fs::read(state.join("links-0a.sfl")).unwrap(),
+        b"SFLINK05short"
+    );
+    assert_eq!(fs::read(state.join("links-00.sfl.tmp")).unwrap(), data);
+    assert!(state.join("links-01.sfl").is_dir());
+}
+
+#[test]
 fn project_job_limit_and_custom_wrapper_match_cargo() {
     let port = port();
     let sandbox =

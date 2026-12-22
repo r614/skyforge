@@ -2,7 +2,7 @@
 //! session directories are distinct. In particular, invalidation unlinks
 //! old names rather than truncating them. Only the versioned private
 //! directory can retain green ThinLTO inputs across compiler sessions.
-use crate::storage::{file_info, local_ntfs, FileId};
+use crate::storage::{file_info, local_ntfs, pin_directory as directory, FileId};
 use std::{
     collections::BTreeMap,
     ffi::{OsStr, OsString},
@@ -15,9 +15,7 @@ use std::{
 
 const METADATA: [&str; 2] = ["dep-graph.bin", "query-cache.bin"];
 const READ: u32 = 1;
-const WRITE: u32 = 2;
 const DELETE: u32 = 4;
-const BACKUP: u32 = 0x0200_0000;
 const NO_FOLLOW: u32 = 0x0020_0000;
 const REPARSE: u32 = 0x400;
 
@@ -94,17 +92,6 @@ fn require(ok: bool) -> io::Result<()> {
     } else {
         Err(io::Error::other("unexpected incremental layout"))
     }
-}
-
-fn directory(path: &Path) -> io::Result<File> {
-    let f = File::options()
-        .read(true)
-        .share_mode(READ | WRITE)
-        .custom_flags(NO_FOLLOW | BACKUP)
-        .open(path)?;
-    let m = f.metadata()?;
-    require(m.is_dir() && m.file_attributes() & REPARSE == 0)?;
-    Ok(f)
 }
 
 // FILE_SHARE_DELETE lets rustc remove *its* aliases on a stale header
@@ -206,7 +193,7 @@ fn inventory(dir: &Path) -> io::Result<()> {
 
 fn alias(from: &Path, to: &Path, pins: &mut Vec<File>) -> io::Result<(FileId, u64)> {
     let input = pin(from)?;
-    let (id, size, _) = file_info(&input)?;
+    let (id, size, _, _) = file_info(&input)?;
     fs::hard_link(from, to)?;
     let link = pin(to)?;
     require(file_info(&link)?.0 == id && id != FileId::default())?;

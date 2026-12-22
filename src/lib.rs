@@ -42,6 +42,7 @@ cargo skyforge dev <build|test|run> [arguments...] (nightly Cranelift)
 cargo skyforge share [--remap-dependencies] <cargo-command> [arguments...]
 cargo skyforge session test --frozen [arguments...] (prepared stable installation)
 cargo skyforge session shutdown (close this user's idle prepared sessions)
+cargo skyforge session reset (require idle sessions and clear saved MSVC link records)
 cargo skyforge stats
 cargo skyforge benchmark [--help]
 
@@ -123,11 +124,13 @@ fn subcommand<T>(args: &[OsString], reserve: fn(&mut Command) -> T) -> io::Resul
             return Ok(exit(runtime::cargo(&args[1..])?.args(&args[1..]).status()?));
         }
         Some("dev") => return development(&args[1..]),
-        Some("session") if args.get(1).is_some_and(|v| v == "shutdown") => {
+        Some("session") if args.get(1).is_some_and(|v| v == "shutdown" || v == "reset") => {
             if args.len() != 2 {
-                return Err(io::Error::other("use skyforge session shutdown"));
+                return Err(io::Error::other(
+                    "use skyforge session shutdown or skyforge session reset",
+                ));
             }
-            persistent::shutdown()?;
+            persistent::shutdown(args[1] == "reset")?;
             return Ok(ExitCode::SUCCESS);
         }
         Some("session") if !runtime::bundled() => {

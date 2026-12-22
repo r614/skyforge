@@ -1,0 +1,5 @@
+{"case": "busy", "client_ms": 308, "exit_code": 0, "script_executions": 1, "next_command_checked": true, "reset_refused": true}
+{"case": "idle", "client_ms": 91, "exit_code": 0, "script_executions": 1, "next_command_checked": true}
+{"case": "unclaimed", "client_ms": 302, "exit_code": 0, "script_executions": 1, "next_command_checked": true}
+{"case": "accepted", "client_ms": 291, "exit_code": 1, "script_executions": 1, "next_command_checked": true}
+{"case": "racing", "client_ms": 95, "exit_code": 0, "script_executions": 1, "next_command_checked": true}

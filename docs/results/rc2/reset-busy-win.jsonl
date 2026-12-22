@@ -1,0 +1,4 @@
+{"case": "busy", "client_ms": 545, "exit_code": 0, "script_executions": 1, "next_command_checked": true, "reset_refused": true}
+{"case": "idle", "client_ms": 410, "exit_code": 0, "script_executions": 1, "next_command_checked": true}
+{"case": "unclaimed", "client_ms": 635, "exit_code": 0, "script_executions": 1, "next_command_checked": true}
+{"case": "accepted", "client_ms": 259, "exit_code": 1, "script_executions": 1, "next_command_checked": true}

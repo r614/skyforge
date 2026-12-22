@@ -99,21 +99,20 @@ def probe(root, args):
             retire_workers(root, args.launcher.resolve(), env)
         new_host = kind in ("restart", "reset")
         if new_host:
-            if args.shutdown:
-                ms, _ = run([command[0], "session", "shutdown"], tree, env, required_stdout="skipped 0 busy")
-                assert not any((root / "local/.skyforge/sessions-v2").glob("*/alive"))
-                print(json.dumps(dict(kind="shutdown", before=kind, diagnostic_ms=ms)), flush=True)
-            else:
+            if not args.shutdown:
                 time.sleep(11)
+            if args.shutdown or kind == "reset":
+                action = "reset" if kind == "reset" else "shutdown"
+                expected = "reset 2 saved link records" if action == "reset" else "skipped 0 busy"
+                ms, _ = run([command[0], "session", action], tree, env, required_stdout=expected)
+                assert not any((root / "local/.skyforge/sessions-v2").glob("*/alive"))
+                print(json.dumps(dict(kind=action, before=kind, diagnostic_ms=ms)), flush=True)
             assert not list(spool.glob("skyforge-objects-*"))
             records = list((root / "local/.skyforge/sessions-v2").glob("links-*.sfl"))
             assert len(records) == len(NAMES)
             for record in records:
                 assert record.read_bytes()[:8] == b"SFLINK05"
-                if kind == "reset":
-                    # Drop only the optional records in this temporary user profile.
-                    # Rustc histories and both LINK output pairs stay in place.
-                    record.unlink()
+                assert (record.stat().st_size == 8) == (kind == "reset")
         for name, value in zip(NAMES, values):
             edit(tree, name, value)
         if kind == "prime":

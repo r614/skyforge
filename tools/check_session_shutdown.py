@@ -107,6 +107,12 @@ def probe(tree, launcher, case):
                         elif case == "busy":
                             run([launcher, "session", "shutdown"], tree, env,
                                 required_stdout="closed 0 idle sessions, skipped 1")
+                            book = state / "links-00.sfl"
+                            saved = b"SFLINK05" + bytes(56 + 65 + 32)
+                            book.write_bytes(saved)
+                            _, error = run([launcher, "session", "reset"], tree, env, success=False)
+                            assert "cannot reset while a session is busy" in error, error
+                            assert book.read_bytes() == saved
                             assert not (old / "shutdown").exists()
                             (tree / "release").touch()
                         elif case == "unclaimed" and os.name == "nt":
@@ -155,8 +161,11 @@ def probe(tree, launcher, case):
     phase.write_text("finish", encoding="ascii")
     _, last = run(command, tree, env, success=False)
     assert "intentional stop" in last and (tree / "runs").read_text().splitlines() == calls + ["finish"]
-    print(json.dumps(dict(case=case, client_ms=elapsed, exit_code=client.returncode,
-                          script_executions=calls.count(case), next_command_checked=True)), flush=True)
+    result = dict(case=case, client_ms=elapsed, exit_code=client.returncode,
+                  script_executions=calls.count(case), next_command_checked=True)
+    if case == "busy":
+        result["reset_refused"] = True
+    print(json.dumps(result), flush=True)
 
 
 if __name__ == "__main__":

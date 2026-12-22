@@ -149,6 +149,42 @@ targets linked incrementally on restart, both required a full link
 after record removal and both updated incrementally again on the next
 edit. All 16 executions matched their independent expected values.
 
+## Resetting saved links
+
+Use [`skyforge session reset`](../../usage.md#reset-a-session) to close idle
+sessions and forget the optional MSVC link histories in your user profile.
+If any session is busy the command returns an error before clearing
+records. An idle session can close even when another one is busy.
+The [Windows](reset-busy-win.jsonl) and [WSL2](reset-busy-linux.jsonl)
+checks held a build script open during reset, verified that a saved record
+was untouched and observed a single script execution.
+
+On Windows the reset opens the current format's recognized files
+exclusively before clearing any. It checks for a plain directory, a
+single link, a valid length and the `SFLINK05` header. It keeps the
+eight-byte header as the compiler does when consuming a record. The
+[filesystem test](../../../tests/cargo.rs) checks a locked record,
+a hard link, unknown layouts, other files and a second reset.
+
+| One idle session | Reset ms | Preserved files | First edit after reset ms |
+| --- | ---: | ---: | ---: |
+| [Windows](reset-explicit-win.jsonl) | 25 | 18 | 349 |
+| [Windows with MSVC slots](reset-explicit-slots-win.jsonl) | 25 | 20 | 406 |
+| [WSL2](reset-explicit-linux.jsonl) | 23 | 18 | 74 |
+
+These are individual observations on small disposable copies. The
+checks compared identities, lengths, timestamps and SHA-256 digests
+of test executables and incremental objects. The MSVC run also checked
+the link databases. The next command used a fresh session and its
+executable returned the updated value.
+
+The [two-target check](reset-pair-slots-win.jsonl) exercised the
+commands with two retained compiler slots and early worker retirement.
+Shutdown took 53 ms and preserved both incremental links through a
+restart. Reset took 55 ms and cleared two records. The next edit did
+two full links and the following edit did two incremental links.
+All 16 executions matched their independent expected results.
+
 ## Reproduce
 
 Use a 0.0.2 [prepared component](../../driver.md#isolated-compiler-experiments)
@@ -162,6 +198,7 @@ Their limits apply only to the disposable scopes they create.
 python tools/check_session_shutdown.py --cpus 6 12
 python tools/check_session_reset.py --cpus 6 12
 # Windows, using the prepared MSVC bitcode driver
+python tools/check_session_reset.py --slots --launcher target/experiment/release/skyforge.exe --cpus 6 12
 python tools/check_link_targets.py --share --resume --retire --shutdown --cpus 6 12
 python tools/profile_edit.py --itoa target/rc2-itoa --cpus 6 12 --modes auto
 python tools/check_session_budget.py --itoa target/rc2-itoa --cpus 6 12 --first auto

@@ -1,5 +1,6 @@
-"""Check cargo clean and a copied target while the previous Cargo graph is live."""
+"""Check cargo clean, copied targets, session shutdown and explicit reset."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -62,7 +63,7 @@ def check(root, launcher, slots):
         if slots and not any((tree / "target/skyforge/skyforge-dev").glob("**/sf_clean-*.ilk")):
             raise RuntimeError("MSVC development link did not create a database")
         invalidated = "graph invalidated" in log
-        if (resumed != (kind not in ("prime", "peer", "restart"))
+        if (resumed != (kind not in ("prime", "peer", "restart", "after_reset"))
                 or hit != (kind in ("unchanged", "recheck", "edit"))
                 or invalidated != (kind in ("clean", "foreign")) or len(owners) != 1):
             raise RuntimeError(f"unexpected graph transition on {kind}: {log[-1600:]}")
@@ -103,6 +104,36 @@ def check(root, launcher, slots):
         print(json.dumps(dict(kind="shutdown", closed=2, slots=slots, diagnostic_ms=ms)), flush=True)
         (a / "value").write_text("3")
         build(a, "restart")
+
+        # The reset command only forgets saved session state. The foreign
+        # owner's tree, our own private outputs and compiler objects stay put.
+        def outputs():
+            files = [p for p in (a / "target/skyforge").rglob("sf_clean-*" + SUFFIX)
+                     if p.is_file() and p.parent.name in ("deps", "out") and os.access(p, os.X_OK)]
+            if slots:
+                files.extend((a / "target/skyforge").rglob("sf_clean-*.ilk"))
+            objects = list((root / "cargo/skyforge").rglob("*.o"))
+            if not files or not objects:
+                raise RuntimeError("expected a test image and incremental objects")
+            snapshot = {}
+            for path in files + objects:
+                meta = path.stat()
+                with path.open("rb") as stream:
+                    snapshot[path] = (meta.st_ino, meta.st_size, meta.st_mtime_ns,
+                                      hashlib.file_digest(stream, "sha256").digest())
+            return snapshot
+
+        original = outputs()
+        reset = [launcher, "session", "reset"]
+        ms, _ = run(reset, a, settings, required_stdout="closed 1 idle sessions, skipped 0")
+        assert not any(state.glob("*/alive"))
+        run(reset, a, settings, required_stdout="closed 0 idle sessions, skipped 0")
+        assert outputs() == original and owner_a.read_bytes() == owner_b.read_bytes()
+        assert all(p.read_bytes() == b"SFLINK05" for p in state.glob("links-*.sfl"))
+        print(json.dumps(dict(kind="reset", closed=1, slots=slots, unchanged_files=len(original),
+                              bytes_checked=True, diagnostic_ms=ms)), flush=True)
+        (a / "value").write_text("4")
+        build(a, "after_reset")
         run(shutdown, a, settings, required_stdout="closed 1 idle sessions, skipped 0")
         run(shutdown, a, settings, required_stdout="closed 0 idle sessions, skipped 0")
     finally:

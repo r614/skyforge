@@ -57,7 +57,8 @@ in large codegen units. Tests run in fresh foreground processes. Add
 
 Run [`skyforge session shutdown`](docs/usage.md#close-idle-sessions)
 to close idle sessions across your projects. This leaves running builds
-and incremental files alone.
+and incremental files alone. [`skyforge session reset`](docs/usage.md#reset-a-session)
+also clears saved MSVC link records once builds have stopped.
 
 Cargo and rustup still select the project's toolchain. Other Rust versions
 and custom backends keep their configured compiler.

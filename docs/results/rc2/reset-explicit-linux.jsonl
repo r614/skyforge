@@ -1,0 +1,11 @@
+{"kind": "prime", "slots": false, "resumed": false, "graph_hit": false, "invalidated": false, "verified": true, "diagnostic_ms": 285}
+{"kind": "peer", "slots": false, "resumed": false, "graph_hit": false, "invalidated": false, "verified": true, "diagnostic_ms": 98}
+{"kind": "unchanged", "slots": false, "resumed": true, "graph_hit": true, "invalidated": false, "verified": true, "diagnostic_ms": 23}
+{"kind": "clean", "slots": false, "resumed": true, "graph_hit": false, "invalidated": true, "verified": true, "diagnostic_ms": 71}
+{"kind": "recheck", "slots": false, "resumed": true, "graph_hit": true, "invalidated": false, "verified": true, "diagnostic_ms": 22}
+{"kind": "foreign", "slots": false, "resumed": true, "graph_hit": false, "invalidated": true, "verified": true, "diagnostic_ms": 95}
+{"kind": "edit", "slots": false, "resumed": true, "graph_hit": true, "invalidated": false, "verified": true, "diagnostic_ms": 60}
+{"kind": "shutdown", "closed": 2, "slots": false, "diagnostic_ms": 23}
+{"kind": "restart", "slots": false, "resumed": false, "graph_hit": false, "invalidated": false, "verified": true, "diagnostic_ms": 77}
+{"kind": "reset", "closed": 1, "slots": false, "unchanged_files": 18, "bytes_checked": true, "diagnostic_ms": 23}
+{"kind": "after_reset", "slots": false, "resumed": false, "graph_hit": false, "invalidated": false, "verified": true, "diagnostic_ms": 74}

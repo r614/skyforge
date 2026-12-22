@@ -41,9 +41,9 @@ A worker retains only the previous record's digest, target information
 and output identities between calls. It keeps no open executable or ILK
 handle while idle. The output scan is limited to 16 MiB per target.
 Two fixed positions per bucket bound the user store to 128 records of
-at most 266,336 bytes each. Wait for idle shutdown before removing any
-`links-XX.sfl` records under `%LOCALAPPDATA%/.skyforge/sessions-v2`.
-Deleting them costs a cold link. The rustc cache stays intact.
+at most 266,336 bytes each. Use [`skyforge session shutdown`](../../usage.md#close-idle-sessions)
+to retain the records or [`skyforge session reset`](../../usage.md#reset-a-session)
+to clear them. A reset costs a cold link. The rustc cache stays intact.
 
 ## Scoped check
 

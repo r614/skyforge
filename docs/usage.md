@@ -128,6 +128,19 @@ The next test starts a fresh Cargo session. Incremental files, saved
 link histories and project outputs stay on disk. The scheduling
 coordinator still expires on its own. See the [shutdown checks](results/rc2/sessions.md#closing-idle-sessions).
 
+### Reset a session
+
+Run `skyforge session reset` after stopping builds if you want to
+start over with fresh session state. It closes idle sessions **across
+all projects in your user profile**. If it finds a busy session it
+reports an error and leaves saved link records alone. A new invocation
+can start a session during either command.
+
+On Windows this also clears the saved records for the optional MSVC
+incremental linker. The next edit may need a full link. Executables,
+link databases and rustc histories stay on disk. Other platforms have
+no saved MSVC records. See the [reset checks](results/rc2/sessions.md#resetting-saved-links).
+
 To reset the build outputs for one checkout, stop its builds and run
 `cargo clean` there. Cargo removes that project's target files. Any shared
 target directory is also affected. A [live session rechecks ownership](results/rc2/sessions.md#cleaning-or-copying-a-target)

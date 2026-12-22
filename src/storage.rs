@@ -167,6 +167,24 @@ pub(crate) struct FileId {
     id: [u8; 16],
 }
 
+// Hold a directory against renames and reject junctions and symlinks.
+#[cfg(windows)]
+pub(crate) fn pin_directory(path: &Path) -> io::Result<fs::File> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    const READ_WRITE: u32 = 1 | 2;
+    const NO_FOLLOW_BACKUP: u32 = 0x0020_0000 | 0x0200_0000;
+    let file = fs::File::options()
+        .read(true)
+        .share_mode(READ_WRITE)
+        .custom_flags(NO_FOLLOW_BACKUP)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_dir() || meta.file_attributes() & 0x400 != 0 {
+        return Err(io::Error::other("expected a plain directory"));
+    }
+    Ok(file)
+}
+
 #[cfg(windows)]
 fn info(path: &Path, _: &fs::Metadata) -> io::Result<(FileId, u64, u64)> {
     use std::os::windows::fs::OpenOptionsExt;
@@ -176,12 +194,12 @@ fn info(path: &Path, _: &fs::Metadata) -> io::Result<(FileId, u64, u64)> {
         .access_mode(FILE_READ_ATTRIBUTES)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;
-    file_info(&file)
+    file_info(&file).map(|(id, size, allocation, _)| (id, size, allocation))
 }
 
 #[cfg(windows)]
 #[allow(unsafe_code)]
-pub(crate) fn file_info(file: &fs::File) -> io::Result<(FileId, u64, u64)> {
+pub(crate) fn file_info(file: &fs::File) -> io::Result<(FileId, u64, u64, u32)> {
     use std::os::windows::io::AsRawHandle;
     use std::{ffi::c_void, mem::size_of};
 
@@ -231,6 +249,7 @@ pub(crate) fn file_info(file: &fs::File) -> io::Result<(FileId, u64, u64)> {
         id,
         standard.end_of_file as u64,
         standard.allocation_size as u64,
+        standard.links,
     ))
 }
 
