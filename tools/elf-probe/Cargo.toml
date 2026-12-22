@@ -1,0 +1,10 @@
+[package]
+name = "skyforge-elf-probe"
+version = "0.0.2"
+publish = false
+edition = "2021"
+
+[workspace]
+
+[dependencies]
+blake3 = "=1.8.5"

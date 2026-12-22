@@ -20,7 +20,9 @@ Skyforge from the first checkout through concurrent warm edits.
 The [ripgrep archive experiment](archives.md) separates warm edits from
 rebuilding a second checkout and resetting just one test history on Linux.
 [Partial ELF links](elf.md) measure the validation and final link costs
-of combining unchanged ripgrep objects.
+of combining unchanged ripgrep objects. A [DWARF reuse probe](elf.md#reusing-the-debug-sections-in-a-private-test-image)
+matched four full links byte for byte. Verifying the complete images
+still requires the ordinary linker.
 The [Windows memory report](windows-memory.md) measures private commit
 at linker startup and the time spent reclaiming unused heap pages.
 The [Linux memory report](linux-memory.md) separates page cache, live

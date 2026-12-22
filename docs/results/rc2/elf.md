@@ -67,3 +67,79 @@ export CARGO_BUILD_JOBS=1 RAYON_NUM_THREADS=1
 systemd-run --user --scope --quiet -p MemoryMax=3G -p MemorySwapMax=0 -p CPUQuota=100% taskset -c 6 nice -n 10 python3 tools/profile_elf.py --fixture target/rc2-rg
 python3 tools/check_scaling.py ElfPartialLinks
 ```
+
+## Reusing the debug sections in a private test image
+
+The [second experiment](../../../tools/elf_dwarf.py) kept **16,610,894
+bytes of DWARF and padding** in a private 19,029,648-byte executable.
+All four warm candidates matched the full link byte for byte, including
+the build ID. Both test images ran after each edit. In a separate negative
+control we inserted a blank line without changing the expected answer.
+Reusing the old debug data would have been wrong. The probe rejected
+that update and confirmed the new full link changed `.debug_info` and
+`.debug_line`.
+
+A one-byte change inside a mergeable string can move other strings and
+their references. The probe lets the real linker recompute all allocated
+sections, symbols and addresses using a separate `--strip-debug` link
+with a placeholder build ID. It updates a private image only when the
+section layout matches. The original symbol and string table positions
+are restored, allowing the final string table to change length.
+The [pinned LLD source](https://github.com/rust-lang/llvm-project/blob/0a5579eb649d3634a9c30ac873300cc2944fa070/lld/ELF/Writer.cpp#L2721-L2779)
+describes the two-stage build ID calculation. The [probe helper](../../../tools/elf-probe/src/main.rs)
+reuses 15 intermediate hashes, 300 bytes in total, covering only whole
+1 MiB chunks within the untouched range.
+
+| Warm work per edit, four observations | Wall ms | CPU ms |
+| --- | ---: | ---: |
+| [Ordinary link](rg-dwarf-linux.jsonl) | 60.09 | 58.20 |
+| New link excluding debug sections | 30.19 | 29.39 |
+| Hash all dependencies | 35.77 | 35.73 |
+| Hash selected inputs instead | 22.40 | 22.39 |
+| Check selection, changed object and its debug sections | 0.38 | 0.39 |
+| Update private image and rebuild ID | 2.85 | 2.85 |
+| Candidate with all input hashes | 68.97 | 67.87 |
+| Candidate with selected input hashes | 55.77 | 54.51 |
+| Additional byte comparison against ordinary output | 3.93 | 3.94 |
+
+The candidate totals add one hashing strategy, the new link, input checks
+and image update within each edit, then take the median. The selected
+strategy took 3.96 ms less wall time and 2.66 ms less CPU in median paired
+differences. The [earlier control](rg-dwarf-first.jsonl) recomputed the
+entire build ID. The image update took 6.93 ms and the selected strategy
+was 1.21 ms slower per edit. The controls are separate runs. Only the
+second recorded the names of the changed debug sections.
+
+The linker reported 157 inputs amounting to 124,030,915 bytes.
+With `--trace`, we could select 117 members of Rust libraries and
+verify 70,489,917 bytes in all, including the other inputs. Each arm
+checked the object containing the edited text, the DWARF and debug
+relocation sections in it and the ordering of extracted Rust archive
+members. The tool executed both scans in alternating order, independently
+of which link went first. The first snapshot took 14.01 ms and used
+one extra private copy of the executable. It also needed 23.06 ms for
+the initial selected-input scan.
+
+**The ordinary link remains necessary.** For example,
+moving a referenced address can make an unchanged debug relocation
+produce a different value. The checks on the inputs and section layout
+do not prove the old addresses are correct. The probe still runs the
+ordinary link on every edit, gives Cargo its output and requires an
+independent byte comparison before running the second image. The
+candidate estimates exclude that reference link and comparison,
+startup of the Python shim and test execution. No link optimization
+from this probe runs in normal builds.
+
+### Reproduce the DWARF comparison
+
+Use the same pinned fixture, toolchain, Linux environment and CPU limit
+as above. The optional helper has its own manifest and lockfile. It
+does not add a dependency to Skyforge. Run one command at a time. Add
+`--rehash-image` to the last command to recompute every chunk hash.
+
+```sh
+cargo +1.100.1 test --locked -j 1 --manifest-path tools/elf-probe/Cargo.toml --target-dir target/elf-probe
+cargo +1.100.1 build --locked --release -j 1 --manifest-path tools/elf-probe/Cargo.toml --target-dir target/elf-probe
+python3 tools/check_scaling.py DwarfReplay
+systemd-run --user --scope --quiet -p MemoryMax=3G -p MemorySwapMax=0 -p CPUQuota=100% taskset -c 6 nice -n 10 python3 tools/profile_elf.py --fixture target/rc2-rg --reuse-dwarf
+```

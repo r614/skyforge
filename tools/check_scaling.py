@@ -87,6 +87,53 @@ class ElfPartialLinks(unittest.TestCase):
                 self.assertEqual(compare_images(left, right), "different")
 
 
+class DwarfReplay(unittest.TestCase):
+    def test_hashes_never_span_a_mixed_chunk(self):
+        from elf_dwarf import MIB, reusable_chunks
+
+        for low, high, expected in [(MIB, 3*MIB, (1, 3)), (MIB+1, 4*MIB-1, (2, 3)),
+                                    (MIB-1, 3*MIB+1, (1, 3))]:
+            self.assertEqual(reusable_chunks(SimpleNamespace(end=low, symbols=high)), expected)
+
+    def test_member_order_and_bytes_are_checked(self):
+        from elf_dwarf import changed
+        base = dict(trace=["a(x)", "a(y)"], files={"1": "same", "a": "before"})
+        self.assertEqual(changed(base, dict(base, files={"a": "new", "1": "same"})), ["a"])
+        with self.assertRaisesRegex(ValueError, "selection"):
+            changed(base, dict(base, trace=base["trace"][::-1]))
+        with self.assertRaisesRegex(ValueError, "selection"):
+            changed(base, dict(base, files={"1": "same"}))
+
+    def test_reject_unknown_trace_and_missing_compiler_objects(self):
+        from elf_dwarf import inputs
+        deps = SimpleNamespace(read_text=lambda: "out: \\\n x.o \\\n a.rlib \\\n b.rlib\n\nx.o:\n")
+        with self.assertRaisesRegex(ValueError, "archive trace"):
+            inputs(deps, "c.rlib(member.o)", ["x.o"], True)
+        with self.assertRaisesRegex(ValueError, "ambiguous"):
+            inputs(deps, "a.rlib(member.o)", ["x.o", "y.o"], True)
+        with patch("elf_dwarf.subprocess.check_output", return_value="10 x\n20 y\n") as scan:
+            info, record = inputs(deps, "a.rlib(member.o)", ["x.o"], True)
+            self.assertEqual(scan.call_args.kwargs["input"], "x.o\na.rlib\tmember.o\n")
+            self.assertEqual(info, dict(inputs=2, members=1, bytes=30))
+            self.assertEqual(record["files"], {"0": "x", "a.rlib": "y"})
+
+    def test_byte_comparison_ignores_metadata(self):
+        from elf_dwarf import MIB, same_bytes, update
+        with tempfile.TemporaryDirectory() as tmp:
+            a, b = Path(tmp) / "a", Path(tmp) / "b"
+            a.write_bytes(bytes(MIB) + b"0")
+            b.write_bytes(a.read_bytes())
+            self.assertTrue(same_bytes(a, b))
+            st = b.stat()
+            b.write_bytes(bytes(MIB) + b"1")
+            os.utime(b, ns=(st.st_atime_ns, st.st_mtime_ns))
+            self.assertFalse(same_bytes(a, b))
+            with self.assertRaisesRegex(ValueError, "private"):
+                update(a, a, b)
+            with self.assertRaisesRegex(ValueError, "expected x86-64"):
+                update(a, b, b)
+
+
 class ToolchainSelection(unittest.TestCase):
     def test_ambient_profile_and_test_overrides_are_ignored(self):
         from benchmark import clean_environment

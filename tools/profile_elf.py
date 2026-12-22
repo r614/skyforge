@@ -1,4 +1,4 @@
-"""Measure incremental ELF partial links on a disposable ripgrep checkout.
+"""Measure ELF partial links or DWARF reuse on a disposable ripgrep checkout.
 
 A separate cc invocation always produces the requested output. The experiment
 only builds extra test images in a private directory. Nothing is installed.
@@ -138,6 +138,11 @@ def link(cache, cc, lld, args):
         os.execv(cc, [cc, *args])
     step = int((cache / "step").read_text())
     output = Path(args[args.index("-o") + 1])
+    if (cache / "dwarf").exists():
+        from elf_dwarf import probe
+        row = probe(cache, cc, args, step, output)
+        (cache / f"step-{step}.json").write_text(json.dumps(row))
+        return
     row = dict(step=step)
     before = time.process_time_ns() / 1e6 + child_cpu_ms()
     updated, work = prepare(cache, args, lld, step)
@@ -182,6 +187,13 @@ def profile(opts, root):
     home = root / "home"
     cache = root / "probe"
     cache.mkdir()
+    if opts.reuse_dwarf:
+        from elf_dwarf import HELPER
+        if not HELPER.is_file():
+            raise ValueError("build the optional tools/elf-probe helper first")
+        (cache / "dwarf").touch()
+        if opts.rehash_image:
+            (cache / "rehash").touch()
     trees = [root / "first", root / "second"]
     tree = trees[0]
     env = environment()
@@ -207,13 +219,31 @@ def profile(opts, root):
     cmd = [launcher, "share", "test", "--release", "--frozen", *selection, "--no-run"]
     hits = 0
     try:
-        for n in range(opts.rounds + 1):
-            edits[0](n)
+        for n in range(opts.rounds + 1 + int(opts.reuse_dwarf)):
+            shifted = n > opts.rounds
+            if shifted:
+                # Hold the text and expected answer fixed. A shifted source
+                # line must invalidate debug information for this image.
+                from oss import PROJECTS
+                source = tree / PROJECTS[project].source
+                source.write_bytes(b"\n" + source.read_bytes())
+            else:
+                edits[0](n)
             (cache / "step").write_text(str(n))
             run(cmd, tree, env, timeout=300)
             verify_project(tree, env, project, True, False)
             result = json.loads((cache / f"step-{n}.json").read_text())
-            if n:
+            if shifted:
+                if result["eligible"] or not result.get("changed_debug"):
+                    raise RuntimeError("expected to reject stale debug information")
+                result["line_shift_rejected"] = True
+            elif n and opts.reuse_dwarf:
+                if not result["eligible"] or not result["identical"]:
+                    raise RuntimeError("expected a byte-identical image on the version edit")
+                verify(tree, env, cache / "shadow")
+                result["verified"] = True
+                hits += 1
+            elif n:
                 for name in ("ordinary", "stripped"):
                     verify(tree, env, cache / (name + "-candidate"))
                 verify(tree, env, cache / "stripped-ref")
@@ -221,7 +251,7 @@ def profile(opts, root):
                 hits += result["reused"]
             print(json.dumps(result), flush=True)
         if not hits:
-            raise RuntimeError("no partial links were reused on any edit")
+            raise RuntimeError("no link work was reused on any edit")
     finally:
         run([launcher, "session", "shutdown"], tree, env, required_stdout="skipped 0 busy")
 
@@ -233,10 +263,16 @@ if __name__ == "__main__":
     from check_persistent import FOLDER
 
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--reuse-dwarf", action="store_true",
+                        help="compare a private DWARF update with an independent full link")
+    parser.add_argument("--rehash-image", action="store_true",
+                        help="with --reuse-dwarf, recalculate all build ID chunks")
     parser.add_argument("--fixture", required=True, type=Path)
     parser.add_argument("--launcher", type=Path, default=FOLDER / "skyforge")
     parser.add_argument("--rounds", type=int, choices=range(2, 5), default=4)
     args = parser.parse_args()
+    if args.rehash_image and not args.reuse_dwarf:
+        parser.error("--rehash-image requires --reuse-dwarf")
     if sys.platform != "linux" or len(os.sched_getaffinity(0)) > 2:
         parser.error("use taskset with one or two CPUs on x86-64 GNU/Linux")
     with tempfile.TemporaryDirectory() as tmp:
