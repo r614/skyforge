@@ -181,9 +181,14 @@ impl Cache {
                 .context("no output")?[1],
         );
         let build = out.ancestors().nth(3).context("unsupported layout")?;
-        ensure!(build.ends_with("release/build") && out.is_absolute());
+        let test_profile = build.ends_with("debug/build");
+        ensure!((test_profile || build.ends_with("release/build")) && out.is_absolute());
         let unit = unit_dir(out, build)?;
-        let mut key = Hasher::new_derive_key("Skyforge registry v1");
+        let mut key = Hasher::new_derive_key(if test_profile {
+            "Skyforge registry debug v1"
+        } else {
+            "Skyforge registry v1"
+        });
         let compiler = self
             .compiler
             .get_or_init(|| digest(Path::new(cmd.get_program())).ok())
@@ -213,6 +218,7 @@ impl Cache {
         let mut deps = BTreeSet::new();
         let mut source_seen = false;
         let mut emitted = false;
+        let mut embedded_debug = false;
         let mut suffix = None;
         let mut iter = args.into_iter();
         while let Some(arg) = iter.next() {
@@ -277,9 +283,9 @@ impl Cache {
                     let flag = value()?;
                     if let Some(hash) = flag.strip_prefix("extra-filename=-") {
                         ensure!(is_hash(hash) && suffix.replace(hash).is_none());
-                    } else if flag == "debuginfo=1" {
-                        // With the pinned x86-64 GNU/Linux target, limited
-                        // DWARF lives in the rlib. No split-debug outputs
+                    } else if matches!(flag, "debuginfo=1" | "debuginfo=2") {
+                        // On the pinned x86-64 GNU/Linux target both limited
+                        // and full DWARF live in the rlib. No split outputs
                         // or alternate targets are permitted by this parser.
                         // DW_AT_comp_dir uses getcwd(), so a symlinked
                         // ancestor of the package can change debug info
@@ -297,6 +303,8 @@ impl Cache {
                                     .get_env("SKYFORGE_REGISTRY_DEBUG")
                                     .is_none_or(|v| v == "1")
                         );
+                        ensure!(!embedded_debug);
+                        embedded_debug = true;
                         let cwd = fs::canonicalize(package)?;
                         field(&mut key, cwd.as_os_str().as_encoded_bytes());
                     } else {
@@ -338,7 +346,9 @@ impl Cache {
             };
             field(&mut key, input.as_bytes());
         }
-        ensure!(source_seen && emitted);
+        // Accept debug/build only through the checked embedded DWARF
+        // path. Other hosts and debug layouts keep Cargo's normal build.
+        ensure!(source_seen && emitted && (!test_profile || embedded_debug));
         let name = format!(
             "{}-{}",
             target.crate_name(),

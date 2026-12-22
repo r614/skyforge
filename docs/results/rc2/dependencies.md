@@ -1,4 +1,4 @@
-# Release dependencies with debug information
+# Reusing dependencies with debug information
 
 On the [pinned ripgrep checkout](rg-dependency-final-linux.jsonl), the
 second copy built in **1.95 s with Skyforge and 22.92 s with Cargo**.
@@ -64,18 +64,50 @@ The [executor](../../../patches/cargo/stable/registry.rs) used to reject
 every explicit debug level. Ripgrep's release profile requests
 `debuginfo=1`. On the pinned x86-64 GNU/Linux host with no explicit
 target or split debug settings, rustc emits that DWARF in the archive.
-The key now includes the [compiler's actual working directory](https://github.com/rust-lang/rust/blob/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/compiler/rustc_codegen_llvm/src/debuginfo/metadata.rs#L908-L944)
+The key includes the [compiler's actual working directory](https://github.com/rust-lang/rust/blob/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/compiler/rustc_codegen_llvm/src/debuginfo/metadata.rs#L908-L944)
 as well as the lexical source path. The same check runs before
 publication. This matters if a symlink above a registry source
 directory points somewhere new without changing any source bytes.
 
-The [offline regression test](../../../tools/check_reuse.py) compiles
-a library in two separate roots. It compares the SHA-256 of the library
-and metadata against an independent compilation and compares final test
-binaries at the same consumer path. It moves the source directory behind
-a symlink, repeats the byte comparisons, then changes the dependency
-without changing file size or timestamp. Full and split debug controls
-must report zero candidates. The test executes all results.
+The [offline regression test](../../../tools/check_reuse.py) builds a
+chain of two libraries in separate roots. It compares both archives,
+metadata files and the final test at the same consumer path against
+independent builds. It moves the registry behind a symlink, repeats the
+comparisons, changes an upstream constant with the original file size
+and timestamp, then edits only the dependent library. Both limited and
+full debug information have positive and negative controls. Split debug
+information must report zero candidates. The test executes every result.
+
+## The standard test profile
+
+Removing `--release` requests Cargo's test profile. On the same pinned
+GNU/Linux toolchain, full debug information stays in the archive too.
+The cache now recognizes `debug/build` with either embedded level. It
+uses a separate key namespace from `release/build` and never changes
+a project's selected debug level.
+
+| [Cargo → Skyforge](rg-debug-cargo-linux.jsonl) | Wall ms | Tree CPU ms | Sampled rustc CPU ms | Sampled linker CPU ms | Peak anonymous MiB | Idle anonymous MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| First checkout | 10,037 → 10,457 | 17,749 → 18,174 | 16,400 → 16,720 | 200 → 150 | 316 → 312 | 0 → 10 |
+| Second checkout | 9,725 → 2,916 | 17,644 → 4,167 | 16,350 → 3,280 | 180 → 170 | 319 → 166 | 0 → 20 |
+| Two warm edits | 454.4 → 426.0 | 835.8 → 764.1 | 420 → 435 | 255 → 235 | 283.9 → 230.7 | 0 → 19.8 |
+| Two unchanged requests | 42.3 → 8.3 | 69.3 → 15.2 | 0 → 0 | 0 → 0 | 26.5 → 20.2 | 0 → 19.8 |
+
+The second fresh build was **3.34× faster**. Across both serial
+setups the speedup was 1.48×. The two warm edits were 6% faster.
+The same limits and runtime check applied as in the release comparison.
+The harness also checked the executable immediately after each setup.
+The compiler was still responsible for the local work on every edit.
+
+With [only the debug cache switched](rg-debug-control-linux.jsonl),
+the second checkout went from 8.05 s to 2.86 s. Tree CPU fell from
+14.28 s to 4.12 s and peak anonymous memory from 324 MiB to 161 MiB.
+All 24 candidates hit, down from 55 to 31 observed compiler processes.
+Four warm edit pairs went the other way, 415 to 432 ms and 756 to
+770 ms of CPU. Neither arm needed a registry compilation on the warm
+path. Total peak charge rose from 1,008 to 1,226 MiB with 220 MiB
+more file cache already present before the edits. Across both studies
+the cgroups recorded no limit events and all build processes exited.
 
 ## Reproduce
 
@@ -84,6 +116,8 @@ temporary directory and a user systemd instance with cgroup v2. The
 [pinned fixture](../../../tools/oss.py) uses ripgrep revision
 `4649aa9700619f94cf9c66876e9549d83420e16c`. These commands use two
 available CPUs and a Linux-only path under WSL. Run one at a time.
+For the test profile append `--cargo-profile test` to each of the last
+two commands.
 
 ```sh
 export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:/usr/local/bin:/usr/bin:/bin"

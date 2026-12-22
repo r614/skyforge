@@ -345,7 +345,8 @@ def profile(root, args):
                 settings["SKYFORGE_REGISTRY_DEBUG"] = "1" if name == "skyforge" else "0"
             environments[name] = settings
             exe = cargo(settings) if name == "cargo" else args.launcher.resolve()
-            command = [exe, "test", "--release", "--frozen", *selection]
+            profile_args = ["--release"] if args.cargo_profile == "release" else []
+            command = [exe, "test", *profile_args, "--frozen", *selection]
             if args.share and name != "cargo":
                 command.insert(1, "share")
             if not args.run_tests:
@@ -382,6 +383,9 @@ def profile(root, args):
                             if not caller.poll(375 if args.fixture else 75):
                                 raise TimeoutError(f"{name} setup did not report")
                             row, procs, latencies = caller.recv()
+                            if kind == "edit" and not args.run_tests:
+                                verify_project(trees[index], environments[name], project, prepared, development,
+                                               name == "skyforge" and args.split_runtime)
                             if args.share and kind == "edit":
                                 sharing = retained_objects(home) if prepared else {}
                                 if args.refork_peer:
@@ -392,6 +396,7 @@ def profile(root, args):
                                 print(json.dumps(dict(mode=name, kind="serial_setup", copy=index,
                                                       processes=procs, share=prepared, prime_first=first,
                                                       objects=sharing, calls_ms=latencies, project=project,
+                                                      cargo_profile=args.cargo_profile,
                                                       cpus=args.cpus, cargo_default_jobs=args.cargo_default_jobs,
                                                       scope_memory_mib=args.scope_memory_mib,
                                                       relative_archives=environments[name].get("SKYFORGE_RELATIVE_ARCHIVES"),
@@ -425,6 +430,7 @@ def profile(root, args):
                         samples.setdefault((name, stage), []).append(row)
                     print(json.dumps(dict(mode=name, project=project, kind=stage, round=wave, processes=procs,
                                           copies=len(trees), run_tests=args.run_tests, calls_ms=latencies,
+                                          cargo_profile=args.cargo_profile,
                                           prime_first=first, inherited_arenas=env.get("MALLOC_ARENA_MAX"),
                                           share=args.share and prepared, objects=sharing,
                                           workers=(args.workers or "auto") if name == "skyforge" else (
@@ -458,7 +464,7 @@ def profile(root, args):
                                        name == "skyforge" and args.split_runtime)
         for (name, kind), rows in samples.items():
             result = {k: round(median(r[k] for r in rows), 3) for k in rows[0]}
-            print(json.dumps(dict(mode=name, kind=kind, median=result)), flush=True)
+            print(json.dumps(dict(mode=name, kind=kind, cargo_profile=args.cargo_profile, median=result)), flush=True)
         if args.linux_cgroup:
             # Keep both scopes alive past the idle deadline so that the
             # kernel can distinguish surviving file charges from workers.
@@ -499,6 +505,8 @@ if __name__ == "__main__":
     parser.add_argument("--cargo-default-jobs", action="store_true",
                         help="leave Cargo's own job count unset in both arms")
     fixtures.add_argument("--fixture", type=Path, help="a pinned regex or ripgrep scaling fixture")
+    parser.add_argument("--cargo-profile", choices=("release", "test"), default="release",
+                        help="run a fixture with --release or Cargo's ordinary test profile")
     parser.add_argument("--rounds", type=int, default=4, choices=range(1, 5))
     parser.add_argument("--proxy", action="store_true")
     parser.add_argument("--compare-skyforge", action="store_true",
@@ -509,7 +517,7 @@ if __name__ == "__main__":
     comparison.add_argument("--compare-archives", action="store_true",
                             help="alternate absolute and relative static archive inputs in two Linux sessions")
     comparison.add_argument("--compare-registry-debug", action="store_true",
-                            help="compare registry reuse for dependencies with limited DWARF on Linux")
+                            help="compare registry reuse for dependencies with embedded DWARF on Linux")
     parser.add_argument("--capture-tests", action="store_true",
                         help="isolate test output when the dependency graph includes procedural macros")
     parser.add_argument("--prime-edit", action="store_true",
@@ -589,6 +597,8 @@ if __name__ == "__main__":
         parser.error("one-shot workers cannot be tuned")
     if (args.arenas is not None or args.whole_driver) and not args.linux_cgroup:
         parser.error("GNU heap controls need --linux-cgroup")
+    if args.cargo_profile == "test" and (not args.fixture or args.development or args.refork_peer):
+        parser.error("the test profile requires --fixture without MSVC presets or --refork-peer")
     if args.fixture and args.run_tests:
         parser.error("medium fixtures use --no-run and a separate runtime oracle")
     if (args.checkpoint or args.development) and not args.launcher.with_name("skyforge-native-session-v1").is_file():

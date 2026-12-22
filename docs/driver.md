@@ -191,7 +191,8 @@ both optimizations below for comparison.
   The session counts forwarded variables as `cache_paths`. Only sccache
   reports the resulting hits.
 * Without a wrapper, the [local store](../patches/cargo/stable/registry.rs)
-  accepts a subset of release libraries. Its key includes compiler and
+  accepts eligible release libraries and, on x86-64 GNU/Linux, libraries
+  built with the standard test profile. Its key includes compiler and
   driver identity, the arguments, the unpacked registry source tree and
   the contents of direct and transitive dependency metadata. The executor recognizes Cargo's
   private output layout, keeping package names, unit hashes and filenames
@@ -205,13 +206,14 @@ both optimizations below for comparison.
   archive still being written need not be hashed. No test executable
   or result enters this store.
 
-  On x86-64 GNU/Linux, a release profile with `debug = 1` can reuse
-  the embedded [DWARF in registry libraries](results/rc2/dependencies.md).
-  The key includes both Cargo's source directory and the resolved
+  On x86-64 GNU/Linux both `debug = 1` and `debug = 2` can reuse
+  [embedded DWARF](results/rc2/dependencies.md#the-standard-test-profile).
+  The test and release directories use separate cache keys. Each key
+  includes the debug level, Cargo's source directory and the resolved
   compiler working directory, even if a symlink redirects that path.
-  Other debug levels, split debug files and explicit `--target` selections
-  fall back to compilation. `SKYFORGE_REGISTRY_DEBUG=0` disables only
-  reuse for those limited-debug libraries.
+  Split debug files and explicit `--target` selections fall back to
+  compilation. `SKYFORGE_REGISTRY_DEBUG=0` disables only reuse for
+  libraries with these debug levels.
 
 The native store lives under `$CARGO_HOME/skyforge/registry-v1`. It assumes
 the same trusted local account, Cargo home and toolchain as the rest of the

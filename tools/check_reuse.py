@@ -17,11 +17,11 @@ from rustc import STABLE
 from session_bench import LAUNCHER
 
 
-def run(launcher, tree, env, snapshot, hit, eligible):
+def run(launcher, tree, env, snapshot, hit, eligible, *, release=True):
     # Enter requests a second, unchanged build. EOF then closes the session.
     before = snapshot() if snapshot else None
     child = subprocess.run(
-        [launcher, "session", "test", "--release", "--offline", "--locked", "--lib",
+        [launcher, "session", "test", *(["--release"] if release else []), "--offline", "--locked", "--lib",
          "--", "--format=pretty"], input="\n", cwd=tree, env=env, text=True, timeout=120,
         encoding="utf-8", errors="replace", stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     output = child.stdout
@@ -144,12 +144,24 @@ fn copy_values() {
     print(f"{'sccache' if cached else 'native'} {kind} passed")
 
 
-def check_limited_debug(launcher, root, base):
+def check_embedded_debug(launcher, root, base, release):
     """Share DWARF across roots and compare final ELF bytes at the consumer path."""
     home, tree = root / "home", root / "app"
     env = dict(base, CARGO_HOME=str(home), SKYFORGE_PORT=str(port()), SKYFORGE_SESSION_TRACE="1",
-               SKYFORGE_SESSION_IDLE="30", SKYFORGE_IDLE_SECS="2", CARGO_PROFILE_RELEASE_DEBUG="1")
-    _, manifest = sparse_fixture(home, b'#[inline(never)] pub fn read() -> u64 { 100 }\n')
+               SKYFORGE_SESSION_IDLE="30", SKYFORGE_IDLE_SECS="2", CARGO_BUILD_JOBS="1")
+    if release:
+        env["CARGO_PROFILE_RELEASE_DEBUG"] = "1"
+    profile = "RELEASE" if release else "TEST"
+    _, inner = sparse_fixture(home, b"""
+#[derive(Debug)] pub struct Sample<T>(pub T);
+pub const VALUE: u64 = 100;
+#[inline(never)] pub fn convert<T>(sample: Sample<T>) -> T { std::hint::black_box(sample).0 }
+""", package="sfinner")
+    _, manifest = sparse_fixture(home, b"""
+#[inline(never)] pub fn read() -> u64 {
+    sfinner::convert(sfinner::Sample(sfinner::VALUE + 0))
+}
+""", dep="sfinner")
     write(tree / "Cargo.toml", """[package]
 name="debug_test"
 version="0.1.0"
@@ -170,15 +182,17 @@ sfgraph="=1.0.0"
     shutil.copytree(tree, peer)
 
     def build(label, hits=0, eligible=0, checkout=tree, **settings):
-        stats = run(launcher, checkout, dict(env, **settings), None, hits, eligible)
+        stats = run(launcher, checkout, dict(env, **settings), None, hits, eligible, release=release)
         if stats["registry_candidates"] != eligible:
             raise RuntimeError(f"unexpected DWARF candidate count for {label}: {stats}")
         target = checkout / "target"
         rlib, = target.rglob("libsfgraph-*.rlib")
         rmeta, = target.rglob("libsfgraph-*.rmeta")
+        leaf, = target.rglob("libsfinner-*.rlib")
+        leaf_meta, = target.rglob("libsfinner-*.rmeta")
         binary, = [f for f in target.rglob("debug_test-*")
                    if f.is_file() and os.access(f, os.X_OK) and f.parent.name in ("out", "deps")]
-        result = tuple(hashlib.sha256(f.read_bytes()).hexdigest() for f in (rlib, rmeta, binary))
+        result = tuple(hashlib.sha256(f.read_bytes()).hexdigest() for f in (rlib, rmeta, leaf, leaf_meta, binary))
         if label != "split":
             archive = rlib.read_bytes()
             if b".debug_info" not in archive or os.fsencode(manifest.parent.resolve()) not in archive:
@@ -188,14 +202,19 @@ sfgraph="=1.0.0"
         return result
 
     reference = build("direct", SKYFORGE_REGISTRY_DEBUG="0")
-    producer = build("producer", eligible=1, checkout=peer)
-    consumer = build("consumer", hits=1, eligible=1)
-    if producer[:2] != reference[:2] or consumer != reference:
+    producer = build("producer", eligible=2, checkout=peer)
+    consumer = build("consumer", hits=2, eligible=2)
+    if producer[:-1] != reference[:-1] or consumer != reference:
         raise RuntimeError("registry DWARF outputs differ from independent compilation")
-    full = build("full", CARGO_PROFILE_RELEASE_DEBUG="2")
-    if full == reference:
-        raise RuntimeError("full debug control did not change the outputs")
-    build("split", CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO="unpacked")
+    # Change the embedded level in place. Neither level may consume
+    # the other's entry. Exercise the default test profile without flags.
+    other = {f"CARGO_PROFILE_{profile}_DEBUG": "2" if release else "1"}
+    alternate = build("other_direct", SKYFORGE_REGISTRY_DEBUG="0", **other)
+    published = build("other_publisher", eligible=2, checkout=peer, **other)
+    fetched = build("other_consumer", hits=2, eligible=2, **other)
+    if (alternate[0] == reference[0] or alternate[:-1] != published[:-1] or fetched != alternate):
+        raise RuntimeError("changing DWARF level reused stale or inconsistent outputs")
+    build("split", **{f"CARGO_PROFILE_{profile}_SPLIT_DEBUGINFO": "unpacked"})
     # Keep every Cargo argument and the source bytes unchanged. Real
     # compiler working directories are recorded in DW_AT_comp_dir.
     sources = home / "registry/src"
@@ -204,17 +223,22 @@ sfgraph="=1.0.0"
     sources.rename(moved)
     sources.symlink_to(moved, target_is_directory=True)
     relocated = build("relocated_ref", SKYFORGE_REGISTRY_DEBUG="0")
-    relocated_peer = build("relocated_publisher", eligible=1, checkout=peer)
-    restored = build("relocated_user", hits=1, eligible=1)
-    if relocated_peer[:2] != relocated[:2] or restored != relocated:
+    relocated_peer = build("relocated_publisher", eligible=2, checkout=peer)
+    restored = build("relocated_user", hits=2, eligible=2)
+    if relocated_peer[:-1] != relocated[:-1] or restored != relocated:
         raise RuntimeError("DWARF retained the previous registry location")
-    replace(manifest.parent / "src/lib.rs", b"100", b"200")
+    replace(inner.parent / "src/lib.rs", b"100", b"200")
     write(tree / "expected", "200")
-    changed = build("edit", eligible=1)
-    edited = build("edited_consumer", hits=1, eligible=1)
+    changed = build("edit", eligible=2)
+    edited = build("edited_consumer", hits=2, eligible=2)
     if changed == relocated or changed != edited:
         raise RuntimeError("changed registry inputs produced stale or inconsistent outputs")
-    print("cross-copy DWARF, full/split fallback, registry relocation and dependency edit passed")
+    replace(manifest.parent / "src/lib.rs", b"+ 0", b"+ 3")
+    write(tree / "expected", "203")
+    direct_edit = build("direct_edit", hits=1, eligible=2)
+    if direct_edit == edited or direct_edit != build("direct_edit_ref", SKYFORGE_REGISTRY_DEBUG="0"):
+        raise RuntimeError("recompiling a dependent after a metadata hit changed its outputs")
+    print(f"{profile} full and limited DWARF, split fallback, relocation and dependency edit passed")
 
 
 def check_codegen(launcher, root, env):
@@ -376,8 +400,9 @@ def main():
         host = subprocess.check_output(["rustc", "-vV"], env=env, text=True)
         if "host: x86_64-unknown-linux-gnu" not in host.splitlines():
             parser.error("--debug-only requires x86_64-unknown-linux-gnu")
-        with tempfile.TemporaryDirectory(prefix="sf-debug-") as tmp:
-            check_limited_debug(args.launcher.resolve(), Path(tmp).resolve(), env)
+        for release in (True, False):
+            with tempfile.TemporaryDirectory(prefix="sf-debug-") as tmp:
+                check_embedded_debug(args.launcher.resolve(), Path(tmp).resolve(), env, release)
         return
     with tempfile.TemporaryDirectory(prefix="sf-codegen-") as tmp:
         check_codegen(args.launcher.resolve(), Path(tmp).resolve(), env)
