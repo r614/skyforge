@@ -21,17 +21,19 @@ use std::{
     process::Command,
 };
 
+#[cfg(any(windows, target_os = "linux"))]
+const PINNED_HEADER: &[u8] = b"RSIC\0\0\x1e1.100.1 (20ddd0171 2026-11-25)";
+
 // This is a cheap structural check for the pinned compiler's own files.
 // It does not authenticate the producer or replace rustc's dep tracking.
 #[cfg(any(windows, target_os = "linux"))]
 #[doc(hidden)]
 pub fn validate_pinned_frame(mut input: fs::File, name: &OsStr) -> io::Result<()> {
     use io::Read;
-    const HEADER: &[u8] = b"RSIC\0\0\x1e1.100.1 (20ddd0171 2026-11-25)";
-    let mut header = [0; HEADER.len()];
+    let mut header = [0; PINNED_HEADER.len()];
     input.read_exact(&mut header)?;
-    let start = HEADER.len() as u64;
-    let valid = header.as_slice() == HEADER
+    let start = PINNED_HEADER.len() as u64;
+    let valid = header.as_slice() == PINNED_HEADER
         && if name == "dep-graph.bin" {
             frame::graph(input, start)?
         } else {
@@ -982,12 +984,12 @@ fn staging(dest: &Path) -> io::Result<PathBuf> {
 }
 
 // Older rustc versions pre-link the entire directory and overwrite .bc
-// in place. Only the pinned rolling store can opt into linking bitcode.
+// in place. Only the pinned rolling store can link bitcode and query data.
 // Native objects are installed by unlink-and-replace (rustc_fs_util).
-fn fork(base: &Path, dest: &Path, link_bitcode: bool) -> io::Result<()> {
+fn fork(base: &Path, dest: &Path, link_pinned: bool) -> io::Result<()> {
     let stage = staging(dest)?;
     let mut try_clone = true;
-    let result = copy_snapshot(base, &stage, 0, link_bitcode, &mut try_clone).and_then(|found| {
+    let result = copy_snapshot(base, &stage, 0, link_pinned, &mut try_clone).and_then(|found| {
         if !found {
             return Err(io::Error::other("missing finalized session"));
         }
@@ -1005,7 +1007,7 @@ fn copy_snapshot(
     from: &Path,
     to: &Path,
     depth: usize,
-    link_bitcode: bool,
+    link_pinned: bool,
     clone: &mut bool,
 ) -> io::Result<bool> {
     let mut found = false;
@@ -1024,13 +1026,12 @@ fn copy_snapshot(
             }
             fs::create_dir(&dst)?;
             let finalized = depth == 0 || name.as_encoded_bytes().starts_with(b"s-");
-            let child = copy_snapshot(&src, &dst, depth + 1, link_bitcode && finalized, clone)?;
+            let child = copy_snapshot(&src, &dst, depth + 1, link_pinned && finalized, clone)?;
             found |= child && finalized;
         } else if kind.is_file() {
             found |= depth == 2 && name == "dep-graph.bin";
             if depth == 2
-                && (matches!(src.extension().and_then(OsStr::to_str), Some("o" | "obj"))
-                    || (link_bitcode && name.as_encoded_bytes().ends_with(b".pre-lto.bc")))
+                && shareable(&src, &name, link_pinned)?
                 && fs::hard_link(&src, &dst).is_ok()
             {
                 continue;
@@ -1041,6 +1042,22 @@ fn copy_snapshot(
         }
     }
     Ok(found)
+}
+
+fn shareable(src: &Path, name: &OsStr, link_pinned: bool) -> io::Result<bool> {
+    // rustc 1.100.1 reads the old graph and query cache by their old
+    // paths. It writes a staging graph and a new query cache under a
+    // different working directory. All scratch writers in our native
+    // build require exclusive single-link access. Recheck both on upgrade.
+    #[cfg(any(windows, target_os = "linux"))]
+    if link_pinned && (name == "dep-graph.bin" || name == "query-cache.bin") {
+        validate_pinned_frame(fs::File::open(src)?, name)?;
+        return Ok(variable("SKYFORGE_LINK_METADATA").as_deref() != Some(OsStr::new("0")));
+    }
+    Ok(
+        matches!(src.extension().and_then(OsStr::to_str), Some("o" | "obj"))
+            || (link_pinned && name.as_encoded_bytes().ends_with(b".pre-lto.bc")),
+    )
 }
 
 fn copy_private(src: &Path, dst: &Path, _clone: &mut bool) -> io::Result<()> {

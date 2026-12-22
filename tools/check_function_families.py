@@ -253,6 +253,10 @@ def probe(root, driver, case, units):
                        "--crate-name", "families", "-Copt-level=3", f"-Ccodegen-units={units}",
                        f"-Cincremental={cache}", "--out-dir", mode]
             settings = dict(env, SKYFORGE_FUNCTIONS=mode)
+            if case == "lib":
+                # Native direct-driver calls bypass the prepared launcher,
+                # which selects caller grouping for primary libraries.
+                settings["SKYFORGE_CGU_GROUPS"] = "caller"
             if case == "link":
                 settings.update(SKYFORGE_CGU_GROUPS="adapt", SKYFORGE_MSVC_INCREMENTAL="force",
                                 SKYFORGE_OBJECT_STAGE="group" if step < 3 else "delta")

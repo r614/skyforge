@@ -12,7 +12,7 @@ const PREVIOUS: &str = "base-cwd-v1-previous";
 // session is read-only: submit_pre_lto_module_to_llvm links green inputs,
 // while execute_optimize_work_item writes dirty inputs into a fresh
 // working directory. Revisit this invariant before changing the pin.
-fn link_bitcode(_guard: &fs::File) -> bool {
+fn link_pinned(_guard: &fs::File) -> bool {
     #[cfg(windows)]
     {
         crate::storage::local_ntfs(_guard)
@@ -77,7 +77,7 @@ fn seed_with(
         }
         for candidate in choices {
             if candidate.symlink_metadata().is_ok_and(|m| m.is_dir())
-                && fork(candidate, private, link_bitcode(&reader)).is_ok()
+                && fork(candidate, private, link_pinned(&reader)).is_ok()
             {
                 return if candidate == base {
                     "baseline"
@@ -143,7 +143,7 @@ fn publish_with(
         return;
     }
     if !matches!(
-        super::copy_snapshot(private, &new, 0, link_bitcode(&publisher), &mut true),
+        super::copy_snapshot(private, &new, 0, link_pinned(&publisher), &mut true),
         Ok(true)
     ) {
         let _ = fs::remove_dir_all(new);
@@ -179,6 +179,49 @@ fn publish_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn graph_frame(contents: &[u8]) -> Vec<u8> {
+        let mut frame = super::super::PINNED_HEADER.to_vec();
+        frame.extend_from_slice(&[0; 8]);
+        frame.extend_from_slice(contents);
+        frame.extend_from_slice(&[0; 24]);
+        frame.extend_from_slice(b"rust-end-file");
+        frame
+    }
+
+    // Simulate the compiler installing a fresh inode, never truncating
+    // the old one in place. Another checkout may still own that data.
+    fn install(path: &Path, contents: &[u8]) {
+        if path.exists() {
+            fs::remove_file(path).unwrap();
+        }
+        fs::write(path, graph_frame(contents)).unwrap();
+    }
+
+    #[test]
+    fn refuse_torn_frames_before_a_pinned_fork() {
+        let root = std::env::temp_dir().join(format!("sf-framing-{}", std::process::id()));
+        let base = root.join("base");
+        let files = base.join("crate/s-final");
+        let private = root.join("tree");
+        fs::create_dir_all(&files).unwrap();
+        let graph = files.join("dep-graph.bin");
+        install(&graph, b"unchanged");
+        let bad = files.join("query-cache.bin");
+        fs::write(&bad, graph_frame(b"no query footer")).unwrap();
+        assert!(fork(&base, &private, true).is_err());
+        assert!(!private.exists());
+        fs::remove_file(&bad).unwrap();
+        fs::write(&graph, b"truncated").unwrap();
+        assert!(fork(&base, &private, true).is_err());
+        assert!(!private.exists());
+        // A stock compiler owns its own file format.
+        fork(&base, &private, false).unwrap();
+        fs::write(private.join("crate/s-final/dep-graph.bin"), b"stock").unwrap();
+        assert_eq!(fs::read(graph).unwrap(), b"truncated");
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn cold_reader_selects_similar_snapshot_and_preserves_private_history() {
         let root = std::env::temp_dir().join(format!("sf-similarity-{}", std::process::id()));
@@ -188,7 +231,7 @@ mod tests {
         fs::create_dir(&root).unwrap();
         fs::create_dir_all(private.join(graph.parent().unwrap())).unwrap();
         let publish_graph = |contents: &[u8]| {
-            fs::write(private.join(graph), contents).unwrap();
+            install(&private.join(graph), contents);
             publish_with(&base, &private, Duration::ZERO, || {
                 similarity::Sketch::new(contents)
             });
@@ -204,14 +247,14 @@ mod tests {
         );
         assert_eq!(
             fs::read(other.join(graph)).unwrap(),
-            b"old branch\nunchanged"
+            graph_frame(b"old branch\nunchanged")
         );
         assert_eq!(seed_with(&base, &other, || panic!()), "private");
         assert_eq!(seed_with(&base, &root.join("tree-c"), || None), "baseline");
         publish_graph(b"third");
         assert_eq!(
             fs::read(root.join(PREVIOUS).join(graph)).unwrap(),
-            b"new branch"
+            graph_frame(b"new branch")
         );
         fs::remove_dir_all(root).unwrap();
     }
@@ -223,12 +266,12 @@ mod tests {
         let base = root.join("base-cwd-v1");
         let graph = Path::new("crate/s-final/dep-graph.bin");
         fs::create_dir_all(private.join(graph.parent().unwrap())).unwrap();
-        fs::write(private.join(graph), b"a").unwrap();
+        install(&private.join(graph), b"a");
         refresh(&base, &private);
         assert_eq!(seed(&base, &private), "private");
-        fs::write(private.join(graph), b"b").unwrap();
+        install(&private.join(graph), b"b");
         refresh(&base, &private);
-        assert_eq!(fs::read(base.join(graph)).unwrap(), b"a");
+        assert_eq!(fs::read(base.join(graph)).unwrap(), graph_frame(b"a"));
         let reader = guard(&base, false).unwrap();
         assert!(guard(&base, true).is_err());
         publish(&base, &private, Duration::ZERO);
@@ -236,9 +279,9 @@ mod tests {
         assert_eq!(seed(&base, &other), "baseline");
         drop(reader);
         publish(&base, &private, Duration::ZERO);
-        assert_eq!(fs::read(base.join(graph)).unwrap(), b"b");
-        assert_eq!(fs::read(other.join(graph)).unwrap(), b"a");
-        assert_eq!(fs::read(private.join(graph)).unwrap(), b"b");
+        assert_eq!(fs::read(base.join(graph)).unwrap(), graph_frame(b"b"));
+        assert_eq!(fs::read(other.join(graph)).unwrap(), graph_frame(b"a"));
+        assert_eq!(fs::read(private.join(graph)).unwrap(), graph_frame(b"b"));
         fs::remove_dir_all(root).unwrap();
     }
 }

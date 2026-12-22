@@ -23,9 +23,28 @@ def source(count, change, invalid):
     let value = P{i}(x + {i});
     let next = value;
     sum += next.0 + value.0;""")
+    # Exercise automatic drop glue for an array and a zero-length array.
+    # The producer and some peers share their Drop implementation, others
+    # remove it without changing the type or call sites.
+    if change != 2 and change != 4:
+        definitions.append("""
+impl Drop for Token {
+    fn drop(&mut self) {
+        COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+""")
     return "\n".join(definitions) + f"""
+static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+struct Token;
+struct Wrap<T>(T);
+
 #[inline(never)]
 fn check_moves(x: u32) -> u32 {{
+    let values = Wrap([Token, Token]);
+    let empty: Wrap<[Token; 0]> = Wrap([]);
+    std::hint::black_box(&values);
+    std::hint::black_box(&empty);
     let mut sum = {change};
     {''.join(operations)}
     sum
@@ -35,6 +54,10 @@ fn answer() {{
     let expected = std::env::var("EXPECTED").unwrap().parse::<u32>().unwrap();
     assert_eq!(check_moves(std::hint::black_box(7)), expected);
     assert_eq!(env!("COPY_TAG"), std::env::var("COPY_TAG").unwrap());
+    let drops: usize = std::env::var("DROPS").unwrap().parse().unwrap();
+    assert_eq!(std::mem::needs_drop::<Wrap<[Token; 2]>>(), drops != 0);
+    assert!(!std::mem::needs_drop::<Wrap<[Token; 0]>>());
+    assert_eq!(COUNT.load(std::sync::atomic::Ordering::Relaxed), drops);
 }}
 """
 
@@ -48,7 +71,7 @@ def counters(log, mode):
     if mode == "off":
         assert not results, log
     else:
-        assert set(results) == {"is_copy_raw", "is_sized_raw", "is_freeze_raw", "is_unpin_raw"}, log
+        assert set(results) == {"is_copy_raw", "is_sized_raw", "is_freeze_raw", "is_unpin_raw", "needs_drop_raw"}, log
         for row in results.values():
             assert row["audited"] <= row["runs"], log
             assert not row["reused" if mode == "audit" else "audited"], log
@@ -72,7 +95,8 @@ def probe(root, args):
         exe = tree / "target" / ("green_probe" + SUFFIX)
         exe.unlink(missing_ok=True)
         expected = edit + 2 * sum(range(7, 7 + args.types))
-        env = dict(base, SKYFORGE_GREEN=mode, COPY_TAG=f"{copy}-{edit}", EXPECTED=str(expected))
+        env = dict(base, SKYFORGE_GREEN=mode, COPY_TAG=f"{copy}-{edit}", EXPECTED=str(expected),
+                   DROPS="0" if edit in (2, 4) else "2")
         ms, log = run(command, tree, env, success=not invalid)
         assert ("semantic restored=1" in log) == restored, log
         assert "frontend flight=" not in log, log
@@ -83,7 +107,11 @@ def probe(root, args):
         rows = counters(log, mode)
         if mode != "off" and not invalid:
             metric = "audited" if mode == "audit" else "reused"
-            assert rows["is_copy_raw"][metric] > 0, log
+            # Most Copy calls are nested in needs_drop. A direct green
+            # answer can eliminate that entire subtree on a hit.
+            assert rows["needs_drop_raw"][metric] > 0, log
+            if mode == "audit":
+                assert rows["is_copy_raw"][metric] > 0, log
         print(json.dumps(dict(case=case, mode=mode, wall_ms=ms, restored=restored,
                               invalid=invalid, providers=rows)), flush=True)
 
@@ -107,6 +135,8 @@ def probe(root, args):
     compile_one("invalid_peer", "bad", "1", 3, restored=True, invalid=True)
     compile_one("invalid_warm", "peer", "1", 3, invalid=True)
     compile_one("repaired", "peer", "1", 4)
+    compile_one("restore_drop", "peer", "1", 5)
+    compile_one("remove_drop", "without", "1", 2, restored=True)
     assert before == {p: hashlib.sha256(p.read_bytes()).digest()
                       for p in store.rglob("*") if p.is_file()}
 

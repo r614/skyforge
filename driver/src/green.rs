@@ -18,13 +18,15 @@ use std::{
 type Input<'tcx> = ty::PseudoCanonicalInput<'tcx, Ty<'tcx>>;
 type Predicate = for<'tcx> fn(TyCtxt<'tcx>, Input<'tcx>) -> bool;
 
-// Only common_traits::is_trait_raw providers. They construct a fresh
-// inference context and return one boolean. None is feedable or eval_always.
-const NAMES: [&str; 4] = [
+// Common trait selection and drop glue. The latter reads tcx.limits(())
+// for its recursion budget. rustc must validate that edge, along with
+// destructor selection and all component types, before we can recover it.
+const NAMES: [&str; 5] = [
     "is_copy_raw",
     "is_sized_raw",
     "is_freeze_raw",
     "is_unpin_raw",
+    "needs_drop_raw",
 ];
 struct Hooks {
     original: [Predicate; NAMES.len()],
@@ -49,6 +51,7 @@ pub fn install(providers: &mut queries::Providers) {
         providers.is_sized_raw,
         providers.is_freeze_raw,
         providers.is_unpin_raw,
+        providers.needs_drop_raw,
     ];
     // A worker serves serial jobs with the same backend. Decline a change
     // of provider table or mode rather than call the wrong original.
@@ -95,6 +98,7 @@ pub fn install(providers: &mut queries::Providers) {
     wrap!(is_sized_raw, 1);
     wrap!(is_freeze_raw, 2);
     wrap!(is_unpin_raw, 3);
+    wrap!(needs_drop_raw, 4);
 }
 
 fn recovered<'tcx>(tcx: TyCtxt<'tcx>, kind: DepKind, key: &Input<'tcx>) -> Option<bool> {

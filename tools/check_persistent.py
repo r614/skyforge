@@ -29,15 +29,19 @@ def environment():
     return env
 
 
-def products(crate_dir):
+def latest_session(crate_dir):
+    return max(p.parent for p in crate_dir.glob("s-*/work-products.bin")
+               if not p.parent.name.endswith("-working"))
+
+
+def products(crate_dir, metadata=False):
     # Inspect only finalized directories after a successful, serial build.
     # The file identity, mtime and bytes must agree. This is conservative on
     # filesystems where rustc copies a cached work product instead of linking.
-    latest = max(p.parent for p in crate_dir.glob("s-*/work-products.bin")
-                 if not p.parent.name.endswith("-working"))
+    latest = latest_session(crate_dir)
     objects = {}
     for path in latest.iterdir():
-        if path.suffix in (".bc", ".o"):
+        if path.suffix in (".bc", ".o") or (metadata and path.name in ("dep-graph.bin", "query-cache.bin")):
             stat = path.stat()
             if not stat.st_ino:
                 raise RuntimeError("object identity unavailable")
@@ -234,7 +238,7 @@ pub fn value() -> i32 {{ {value} }}
             time.sleep(1)
 
 
-def shared(exe, root, env, race=False, early=False):
+def shared(exe, root, env, race=False, early=False, require_metadata=False):
     """Full native sharing plus persistent Cargo, rustc and foreground tests."""
     import compare
     trees = [root / "copy a", root / "copy b"]
@@ -306,7 +310,7 @@ include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/included.rs"));
                 assert "resumed prepared session" in log and "graph_hit=1" in log and "reused=1" in log, log
             unit, = home.glob("skyforge/v3/copies-*/unit-*")
             base, = (unit / "base-cwd-v1").glob("coupled-*")
-            saved = products(base)
+            saved = products(base, metadata=True)
             if baseline is None:
                 baseline = saved
             else:
@@ -318,7 +322,11 @@ include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/included.rs"));
             history.setdefault(idx, private)
             assert history[idx] == private and len(set(history.values())) == len(history)
             crate, = private.glob("coupled-*")
-            native = products(crate)
+            native = products(crate, metadata=True)
+            if step == 0 and require_metadata:
+                for name in ('dep-graph.bin', 'query-cache.bin'):
+                    assert name in baseline and native.get(name) == baseline[name], name
+                print('shared finalized graph and query cache')
             retained = sum(name.endswith(".o") and baseline.get(name) == stamp
                            for name, stamp in native.items())
             bitcode = sum(name.endswith(".pre-lto.bc") and baseline.get(name) == stamp
@@ -349,7 +357,7 @@ include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/included.rs"));
         # Make the next request fail and ensure no previously valid test runs.
         (trees[0] / "src/lib.rs").write_text(common + "fn changed() -> u32 { false }")
         _, log = run(session, trees[0], settings, success=False)
-        assert "E0308" in log and products(base) == baseline, log
+        assert "E0308" in log and products(base, metadata=True) == baseline, log
     finally:
         time.sleep(11)
 
@@ -556,6 +564,7 @@ def main():
     parser.add_argument("--auto", action="store_true", help="time automatic selection and default workers")
     parser.add_argument("--proxy", action="store_true", help="keep the normal PATH for rustup")
     parser.add_argument("--race", action="store_true", help="start both copies together with --shared-only")
+    parser.add_argument("--require-linked-metadata", action="store_true")
     parser.add_argument("--early", action="store_true", help="publish the cold baseline before native link")
     parser.add_argument("--launcher", type=Path, help="use this prepared installation")
     args = parser.parse_args()
@@ -563,6 +572,8 @@ def main():
         parser.error("--itoa, --auto and --proxy require --timing")
     if args.race and not args.shared_only:
         parser.error("--race requires --shared-only")
+    if args.require_linked_metadata and not args.shared_only:
+        parser.error("--require-linked-metadata needs --shared-only")
     if args.early and not args.race:
         parser.error("--early requires --race")
     env = environment()
@@ -576,7 +587,7 @@ def main():
         if args.foreground_only:
             return foreground(exe, root, env)
         if args.shared_only:
-            return shared(exe, root, env, args.race, args.early)
+            return shared(exe, root, env, args.race, args.early, args.require_linked_metadata)
         if args.pin_only:
             return pinned_driver(root, env)
         if args.toolchain_only:

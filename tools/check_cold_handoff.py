@@ -17,7 +17,9 @@ from compare import port
 from profile_edit import limit_cpus, numbers
 
 
-def wave(pool, opts, env, root, step, early):
+def wave(pool, opts, env, root, step, variant):
+    early = opts.metadata or variant
+    metadata = opts.metadata and variant
     store = root / "cache"
     trees = [root / str(i) for i in range(2)]
     start = threading.Barrier(3, timeout=15)
@@ -29,7 +31,7 @@ def wave(pool, opts, env, root, step, early):
         settings = dict(env, CARGO_MANIFEST_DIR=str(tree), SKYFORGE_BUILD=str(i), TREE=str(i),
                         SKYFORGE_INTERNAL_SOURCE=str(tree), SKYFORGE_INTERNAL_STORE=str(store),
                         SKYFORGE_INTERNAL_ROOTS=os.pathsep.join(map(str, trees)),
-                        SKYFORGE_EARLY_BASELINE=str(int(early)))
+                        SKYFORGE_EARLY_BASELINE=str(int(early)), SKYFORGE_LINK_METADATA=str(int(metadata)))
         target = tree / "target"
         args = [opts.driver, "--test", "lib.rs", "--crate-name", "twin", "--emit=link",
                 "-C", "incremental=" + str(target / "incremental"), "-C", "metadata=twin",
@@ -54,11 +56,17 @@ def wave(pool, opts, env, root, step, early):
     for i, tree in enumerate(trees):
         run([tree / "target" / ("twin-1234567890abcdef" + SUFFIX)], tree, dict(env, EXPECTED=str(i)))
     base, = store.glob("unit-*/base-cwd-v1/twin-*")
-    baseline = products(base)
+    baseline = products(base, metadata=True)
+    frames = ["dep-graph.bin", "query-cache.bin"]
+    frame_bytes = sum(next(base.glob("s-*/" + n)).stat().st_size for n in frames)
+    linked_frames = 0
     retained = []
     for private in base.parent.parent.glob("*.cwd-v1/twin-*"):
+        fork = products(private, metadata=True)
+        linked_frames += sum(fork.get(n) == baseline[n] for n in frames)
         retained.append(sum(n.endswith(".o") and baseline.get(n) == stamp
-                            for n, stamp in products(private).items()))
+                            for n, stamp in fork.items()))
+    assert linked_frames == (len(frames) if metadata else 0), (linked_frames, combined)
     assert len(retained) == 2 and min(retained) > 0, (retained, combined)
 
     def one(log, name):
@@ -69,7 +77,8 @@ def wave(pool, opts, env, root, step, early):
               for log in logs for k in ("user", "kernel"))
     checks = [numbers(log, "typeck_runs")[-1] for log in (leader, follower)]
     assert checks[1] < checks[0], (checks, combined)
-    return dict(early=early, iteration=step, functions=opts.functions, wall_ms=wall,
+    return dict(early=early, metadata=metadata, iteration=step, functions=opts.functions, wall_ms=wall,
+                linked_frames=linked_frames, frame_bytes=frame_bytes,
                 compiler_cpu_ms=cpu / 1000, typeck=checks, baseline_objects=min(retained),
                 publish_us=one(leader, "publish_us") if early else None,
                 admission_us=one(follower, "admission_us"), link_us=one(leader, "link_us"),
@@ -82,6 +91,7 @@ def main():
     parser.add_argument("--cpus", nargs="+", type=int)
     parser.add_argument("--rounds", type=int, choices=range(1, 5), default=2)
     parser.add_argument("--functions", type=int, default=48)
+    parser.add_argument("--metadata", action="store_true", help="vary frame links with early release fixed")
     opts = parser.parse_args()
     if not 16 <= opts.functions <= 256:
         parser.error("use 16..256 functions")
@@ -108,18 +118,21 @@ def main():
                 raise RuntimeError("no broker")
             with ThreadPoolExecutor(2) as pool:
                 for i in range(opts.rounds):
-                    for early in ([False, True] if i % 2 == 0 else [True, False]):
+                    for variant in ([False, True] if i % 2 == 0 else [True, False]):
                         with tempfile.TemporaryDirectory() as tmp:
-                            row = wave(pool, opts, env, Path(tmp), i, early)
+                            row = wave(pool, opts, env, Path(tmp), i, variant)
                             rows.append(row)
                             print(json.dumps(row), flush=True)
         finally:
             if broker.poll() is None:
                 broker.terminate()
-    for early in (False, True):
-        summary = {k: median(r[k] for r in rows if r["early"] == early)
-                   for k in ("wall_ms", "compiler_cpu_ms", "admission_us", "link_us")}
-        print(json.dumps(dict(early=early, median=summary)))
+    axis = "metadata" if opts.metadata else "early"
+    for variant in (False, True):
+        fields = ["wall_ms", "compiler_cpu_ms", "admission_us", "link_us"]
+        if opts.metadata:
+            fields.extend(["publish_us", "frame_bytes"])
+        summary = {k: median(r[k] for r in rows if r[axis] == variant) for k in fields}
+        print(json.dumps({axis: variant, "median": summary}))
 
 
 if __name__ == "__main__":
