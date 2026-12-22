@@ -281,6 +281,19 @@ fn record(f: impl FnOnce(&mut Guard) -> Result<()>) {
     }
 }
 
+// Cargo can accept relocated fingerprints. The suffix in a live Workspace
+// is only valid for the checkout that claimed it, even when no manifest
+// changed. Re-enter shared_output on clean, replacement or redirection.
+pub(super) fn shared_target(dir: &Path, owner: &Path, key: &[u8; 32]) {
+    record(|guard| {
+        ensure!(
+            guard.entry(dir.to_owned())? == Kind::Directory,
+            "missing shared target directory"
+        );
+        guard.bytes(owner, Some(key))
+    });
+}
+
 pub(crate) fn lockfile(path: &Path, contents: &str) {
     record(|guard| guard.bytes(path, Some(contents.as_bytes())));
 }

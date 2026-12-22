@@ -347,7 +347,8 @@ include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/included.rs"));
         other = second / owner.relative_to(first)
         assert len(other.read_bytes()) == 32 and other.read_bytes() != owner.read_bytes()
         other.write_bytes(owner.read_bytes())
-        # Force a new workspace. Existing hosts keep the original graph.
+        # Also check a fresh workspace through the environment form of
+        # share. check_session_reset.py covers a still-live graph.
         alternative = dict(settings, SKYFORGE_SHARE="1")
         _, log = run([exe, *session[2:]], trees[1], alternative,
                      required_stdout="test result: ok. 1 passed")

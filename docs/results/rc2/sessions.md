@@ -86,6 +86,32 @@ and verifies that it leaves the existing link slot intact. The first
 edit after the 32-command rotation linked incrementally. See the
 [linker reproduction steps](restart.md#scoped-check).
 
+## Cleaning or copying a target
+
+A live Cargo graph used to remember the selected directory after
+`cargo clean`. That left a rebuilt target without its checkout marker.
+Copying a peer's target there could then run the peer's executable.
+On both Windows and WSL2 the old executable returned `1` for an included
+file that contained `0` in the local copy.
+
+The [reset probe](../../../tools/check_session_reset.py) uses two
+temporary packages with identical manifests. It builds the peer after
+writing the local source, so the copied fingerprints can look fresh.
+The probe also restores the previous marker timestamp. The prepared
+Cargo component now checks the directory type and all 32 bytes of the
+expected marker on graph reuse.
+
+All seven requests ran the correct test on [WSL2](reset-current-linux.jsonl),
+[Windows](reset-current-win.jsonl), and [Windows with MSVC slots](reset-slots-win.jsonl).
+The same host reselected the workspace after both resets. The clean
+target regained its marker. The copied target kept the peer's marker
+and Cargo created a separate local fingerprint directory. Each following
+request reported a graph hit. These timings include the actual test.
+They check correctness and do not measure a speedup.
+
+To include the MSVC check, use the [prepared bitcode driver](restart.md#scoped-check)
+and run `python tools/check_session_reset.py --slots --launcher target/experiment/release/skyforge.exe --cpus 6 12`.
+
 ## Reproduce
 
 Use a 0.0.2 [prepared component](../../driver.md#isolated-compiler-experiments)
@@ -97,6 +123,7 @@ Their limits apply only to the disposable scopes they create.
 
 ```sh
 python tools/check_session_shutdown.py --cpus 6 12
+python tools/check_session_reset.py --cpus 6 12
 python tools/profile_edit.py --itoa target/rc2-itoa --cpus 6 12 --modes auto
 python tools/check_session_budget.py --itoa target/rc2-itoa --cpus 6 12 --first auto
 python3 tools/check_linux_retention.py --cpus 6 12

@@ -84,7 +84,7 @@ pub(crate) fn shared_output(ws: &Workspace<'_>, name: &str, development: bool) -
     let key = blake3::hash(manifest.as_os_str().as_encoded_bytes());
     parent.create_dir().ok()?;
     match fs::create_dir(&dir) {
-        Ok(()) => File::create_new(owner)
+        Ok(()) => File::create_new(&owner)
             .ok()?
             .write_all(key.as_bytes())
             .ok()?,
@@ -95,13 +95,14 @@ pub(crate) fn shared_output(ws: &Workspace<'_>, name: &str, development: bool) -
             let info = owner.symlink_metadata().ok()?;
             if !info.is_file()
                 || info.len() != 32
-                || fs::read(owner).ok()?.as_slice() != key.as_bytes()
+                || fs::read(&owner).ok()?.as_slice() != key.as_bytes()
             {
                 return None;
             }
         }
         Err(_) => return None,
     }
+    validation::shared_target(&dir, &owner, key.as_bytes());
     Some(suffix)
 }
 

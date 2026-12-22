@@ -108,14 +108,18 @@ manifest path. That can also change `--out-dir` across copies and invalidate
 every native unit. For the private `target/skyforge` directory, the
 [Cargo overlay](../patches/cargo/stable/mod.rs) can use the manifest path
 relative to the checkout. A newly created directory records a 32-byte
-digest of its absolute manifest. A missing or mismatched owner in an
-existing directory selects the original isolated path. The marker handles
-accidental moves and copies. It does not protect against a malicious writer.
+digest of its absolute manifest. The session checks the directory and
+marker contents again before reusing its graph. After `cargo clean`,
+Cargo reselects the output directory and can create a new marker. A
+missing or mismatched marker in an existing directory selects the
+original isolated path. The marker handles accidental moves and copies.
+It does not protect against a malicious writer.
 
 `python tools/check_persistent.py --shared-only` uses two disposable copies
 with divergent source and embedded files. It checks per-copy executable
 results, baseline object identity and content, session reuse, owner mismatch
-and a subsequent compile error.
+and a subsequent compile error. The [live reset test](results/rc2/sessions.md#cleaning-or-copying-a-target)
+also replaces a target between commands while the original host is alive.
 
 Use `--shared-only --race` to launch both cold requests together, then
 edit both copies at once. Only the pinned driver is eligible to hard-link

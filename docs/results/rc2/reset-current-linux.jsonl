@@ -1,0 +1,7 @@
+{"kind": "prime", "slots": false, "resumed": false, "graph_hit": false, "invalidated": false, "verified": true, "diagnostic_ms": 134}
+{"kind": "peer", "slots": false, "resumed": false, "graph_hit": false, "invalidated": false, "verified": true, "diagnostic_ms": 93}
+{"kind": "unchanged", "slots": false, "resumed": true, "graph_hit": true, "invalidated": false, "verified": true, "diagnostic_ms": 16}
+{"kind": "clean", "slots": false, "resumed": true, "graph_hit": false, "invalidated": true, "verified": true, "diagnostic_ms": 69}
+{"kind": "recheck", "slots": false, "resumed": true, "graph_hit": true, "invalidated": false, "verified": true, "diagnostic_ms": 17}
+{"kind": "foreign", "slots": false, "resumed": true, "graph_hit": false, "invalidated": true, "verified": true, "diagnostic_ms": 102}
+{"kind": "edit", "slots": false, "resumed": true, "graph_hit": true, "invalidated": false, "verified": true, "diagnostic_ms": 64}
