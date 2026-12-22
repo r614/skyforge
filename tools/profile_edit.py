@@ -100,6 +100,11 @@ def metrics(log, wall, unchanged, previous, current):
         result["worker_anon_swap_mib"] = sum(numbers(log, "anon_swap_bytes")) / 2**20
     if numbers(log, "private_bytes"):
         result["worker_private_mib"] = sum(numbers(log, "private_bytes")) / 2**20
+        probes = re.findall(r"worker reclaim_us=(\d+) reclaim_ok=(\d+) before_bytes=(\d+) after_bytes=(\d+)", log)
+        result["heap_calls"] = len(probes)
+        result["heap_ok"] = sum(int(p[1]) for p in probes)
+        result["heap_ms"] = sum(int(p[0]) for p in probes) / 1000
+        result["heap_drop_mib"] = sum(int(p[2]) - int(p[3]) for p in probes if int(p[2]) and int(p[3])) / 2**20
     return {k: round(v, 3) for k, v in result.items()}
 
 

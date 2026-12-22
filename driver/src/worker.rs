@@ -14,6 +14,8 @@ use std::{
 const REQUESTS: usize = 32;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 const TRIM_FLOOR: usize = 6 * 1024 * 1024;
+#[cfg(windows)]
+const TRIM_FLOOR: usize = 8 * 1024 * 1024;
 #[cfg(any(windows, target_os = "linux"))]
 const MAX_RETAINED: usize = 64 * 1024 * 1024;
 #[cfg(not(any(windows, target_os = "linux")))]
@@ -67,17 +69,23 @@ mod eligibility;
 
 // One policy per immutable worker command. Nothing is set in the
 // project's environment, including the environment observed by env!().
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(any(windows, all(target_os = "linux", target_env = "gnu")))]
 static TRIM_BEFORE_LINK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
-#[allow(unsafe_code)]
+#[cfg(any(windows, all(target_os = "linux", target_env = "gnu")))]
 pub fn configure() {
-    extern crate libc;
     TRIM_BEFORE_LINK.store(
         env::var_os("SKYFORGE_TRIM_WORKERS").is_none_or(|v| v == "link"),
         std::sync::atomic::Ordering::Relaxed,
     );
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    configure_arenas();
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[allow(unsafe_code)]
+fn configure_arenas() {
+    extern crate libc;
     // glibc can create a new arena for every short-lived compiler
     // thread. Avoid serializing allocation in highly parallel workers.
     let single = match env::var_os("SKYFORGE_WORKER_ARENAS") {
@@ -109,7 +117,7 @@ pub fn configure() {
     }
 }
 
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(any(windows, all(target_os = "linux", target_env = "gnu")))]
 pub fn before_link() {
     // The global type context is gone. Return its free pages before
     // launching the external linker. A one-shot compiler never opts in.
@@ -130,14 +138,24 @@ fn release_free_pages() {
     }
     // HEAP_OPTIMIZE_RESOURCES_INFORMATION, version 1 with no flags.
     let mut info = [1_u32, 0];
+    let probe = env::var_os("SKYFORGE_TRACE").map(|_| (retained(), std::time::Instant::now()));
     // SAFETY: HeapOptimizeResources (3) accepts a null heap to trim all
     // process heaps. The mutable pair of DWORDs lives through the call.
-    unsafe {
+    let ok = unsafe {
         HeapSetInformation(
             std::ptr::null_mut(),
             3,
             info.as_mut_ptr().cast(),
             std::mem::size_of_val(&info),
+        )
+    };
+    if let Some((before, start)) = probe {
+        eprintln!(
+            "skyforge: worker reclaim_us={} reclaim_ok={} before_bytes={} after_bytes={}",
+            start.elapsed().as_micros(),
+            u8::from(ok != 0),
+            before.unwrap_or_default(),
+            retained().unwrap_or_default()
         );
     }
 }
@@ -183,11 +201,7 @@ pub fn finish_library(args: &[String]) {
 }
 
 fn idle_usage(keep: bool) -> Option<usize> {
-    #[cfg(windows)]
-    if keep && env::var_os("SKYFORGE_TRIM_WORKERS").as_deref() == Some("1".as_ref()) {
-        release_free_pages();
-    }
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[cfg(any(windows, all(target_os = "linux", target_env = "gnu")))]
     if keep {
         match env::var_os("SKYFORGE_TRIM_WORKERS") {
             Some(mode) if mode == "1" || mode == "link" => release_free_pages(),

@@ -148,6 +148,7 @@ class CpuProfile:
                     self.io_base[key] = self._transfers(saved)
         else:
             self.records[key][2] = cpu
+        return self.records[key][0]
 
     def finish(self):
         stopped = _filetime()

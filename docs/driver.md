@@ -289,6 +289,13 @@ backend and LLD limits take precedence. Cargo resolves the job count,
 including project configuration. Use `SKYFORGE_RUSTC_WORKERS=0` to keep
 the Cargo session and release every compiler after use.
 
+On Windows a retained compiler uses [HeapOptimizeResources](https://learn.microsoft.com/en-us/windows/win32/api/heapapi/nf-heapapi-heapsetinformation)
+before starting an executable link and between requests above 8 MiB of
+private commit. In the [Windows comparison](results/rc2/windows-memory.md),
+the policy saved about 25 MiB of retained private commit across two
+copies and added about 10 ms to the median edit. Use
+`SKYFORGE_TRIM_WORKERS=0` to favor latency.
+
 On glibc Linux a retained worker asks [malloc_trim](https://man7.org/linux/man-pages/man3/malloc_trim.3.html)
 to return unused heap pages before an executable link and between
 requests above 6 MiB. It uses a single glibc arena when at most two
@@ -306,7 +313,7 @@ setting disables the extra exit call. See the [measured tradeoff](results/rc2/li
 | --- | --- |
 | `SKYFORGE_TRIM_WORKERS=0` | Skip worker and library reclamation |
 | `SKYFORGE_TRIM_WORKERS=1` | Release free pages only between requests on glibc Linux or Windows, using [HeapOptimizeResources](https://learn.microsoft.com/en-us/windows/win32/api/heapapi/nf-heapapi-heapsetinformation) on Windows |
-| `SKYFORGE_TRIM_WORKERS=link` | On glibc Linux, request both calls even for small workers |
+| `SKYFORGE_TRIM_WORKERS=link` | On glibc Linux or Windows, request both calls even for small workers |
 | `SKYFORGE_WORKER_ARENAS=0` or `1` | Leave the arena count alone or try a single arena on glibc Linux |
 | `SKYFORGE_STREAM_DRIVER=0` | Use a full compiler validation buffer instead of the Linux streaming hash |
 

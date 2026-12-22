@@ -121,13 +121,14 @@ class Session:
 
 class Meter:
     """Start one job for the lifetime of each arm after cold preparation."""
-    def __init__(self, profiler=None, *, timeline=False, disk_sample=None):
+    def __init__(self, profiler=None, *, timeline=False, disk_sample=None, attribute_commit=False):
         self.profiler = profiler
         self.timeline = timeline
         self.disk_sample = disk_sample
         if disk_sample and not timeline:
             raise ValueError("disk counters require a timeline")
-        self.totals, self.sample = parallel.accounting(live=True, profiler=profiler)
+        self.commit = {} if attribute_commit else None
+        self.totals, self.sample = parallel.accounting(live=True, profiler=profiler, commit=self.commit)
         if timeline and (not self.sample or not profiler):
             raise ValueError("timeline requires Windows CPU profiling")
 
@@ -146,6 +147,7 @@ class Meter:
                 if self.disk_sample:
                     self.disk_sample(prime=True)
             self.start_usage = self.totals()
+            self.at_peak = {}
             self.peak = [0, 0, 0]  # Private commit, working set, optional private working set.
             self.area = [0, 0, 0]  # Twice the trapezoidal integral in byte-nanoseconds.
             self.previous = None
@@ -171,6 +173,10 @@ class Meter:
         self.previous = current
         self.last_sample_ns = now
         self.sample_count += 1
+        # Save one simultaneous observation. Summing each executable's
+        # individual peak would overstate the Job's private commitment.
+        if self.commit is not None and current[0] > self.peak[0]:
+            self.at_peak = self.commit.copy()
         self.peak = list(map(max, self.peak, current))
         if self.timeline and now >= self.next_ns:
             self.next_ns = now + 250_000_000
@@ -230,6 +236,8 @@ class Meter:
         if resident:
             after["private_ws_byte_seconds"] = self.area[2] // 2_000_000_000
             after.update(sampled_peak_private_ws_bytes=self.peak[2], retained_private_ws_bytes=resident[0])
+        if self.commit is not None:
+            after.update(commit_at_peak_bytes=self.at_peak, retained_commit_bytes=self.commit.copy())
         if self.timeline:
             after["timeline"] = self.series
         after["page_faults"] = (after["page_faults"] - self.start_usage["page_faults"]) % 2**32

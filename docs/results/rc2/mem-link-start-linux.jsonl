@@ -1,0 +1,4 @@
+{"host": "x86_64-unknown-linux-gnu", "rust": "1.100.1", "cpus": [6], "step": 1, "tool": "rust-lld", "file_bytes": 11880816, "returncode": 0, "spawn_us": 149, "spawn_parent_cpu_us": 116, "wall_us": 4016}
+{"host": "x86_64-unknown-linux-gnu", "rust": "1.100.1", "cpus": [6], "step": 2, "tool": "rust-lld", "file_bytes": 11880816, "returncode": 0, "spawn_us": 122, "spawn_parent_cpu_us": 95, "wall_us": 3633}
+{"host": "x86_64-unknown-linux-gnu", "rust": "1.100.1", "cpus": [6], "step": 3, "tool": "rust-lld", "file_bytes": 11880816, "returncode": 0, "spawn_us": 115, "spawn_parent_cpu_us": 90, "wall_us": 3195}
+{"host": "x86_64-unknown-linux-gnu", "rust": "1.100.1", "cpus": [6], "step": 4, "tool": "rust-lld", "file_bytes": 11880816, "returncode": 0, "spawn_us": 112, "spawn_parent_cpu_us": 87, "wall_us": 3114}

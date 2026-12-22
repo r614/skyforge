@@ -1101,9 +1101,12 @@ class Scaling(unittest.TestCase):
         meter.timeline = False
         meter.peak = [0, 0, 0]
         meter.sample = iter([(100, 60, 10), (200, 80, 20), (0, 20, 0)]).__next__
+        meter.commit = {}
         with patch("session_bench.perf_counter_ns", side_effect=[1_000_000_000, 3_000_000_000, 4_000_000_000]):
-            for _ in range(3):
+            for rustc, link in [(100, 0), (30, 170), (0, 0)]:
+                meter.commit.update(rustc=rustc, link=link)
                 meter.record_sample()
+        self.assertEqual(meter.at_peak, {"rustc": 30, "link": 170})
         self.assertEqual(meter.area, [v * 2_000_000_000 for v in (500, 250, 50)])
         row = dict(sampled_peak_private_bytes=200, sampled_peak_ws_bytes=80, sampled_peak_private_ws_bytes=20,
                    memory_window_us=4_000_000, private_byte_seconds=500, ws_byte_seconds=250,
@@ -1122,7 +1125,7 @@ class Scaling(unittest.TestCase):
         probe = """
 import json, subprocess, sys
 from session_bench import Meter
-m = Meter()
+m = Meter(attribute_commit=True)
 with subprocess.Popen([sys.executable, "-c", "data=bytearray(8388608);print(1,flush=True);input()"],
                       stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
     try:
@@ -1135,6 +1138,8 @@ with subprocess.Popen([sys.executable, "-c", "data=bytearray(8388608);print(1,fl
 """
         data = json.loads(subprocess.check_output([sys.executable, "-c", probe], timeout=30,
                                                   cwd=Path(__file__).parent, text=True))
+        self.assertEqual(sum(data["commit_at_peak_bytes"].values()), data["sampled_peak_private_bytes"])
+        self.assertEqual(sum(data["retained_commit_bytes"].values()), data["retained_private_bytes"])
         self.assertGreater(data["retained_ws_bytes"], 0)
         self.assertGreater(data["memory_window_us"], 0)
         self.assertGreater(scaling.wave_metrics(data)["working_set_gib_seconds"], 0)

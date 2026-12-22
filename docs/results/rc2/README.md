@@ -9,6 +9,8 @@ improved arithmetic edit time but made the formatting loop slower.
 through arithmetic edits and measured the runtime cost of the extra call.
 [Reusing diagnostic paths](compiler.md#reusing-public-paths-in-diagnostics)
 reduced frontend time and peak memory with mixed wall-time results.
+The [Windows memory report](windows-memory.md) measures private commit
+at linker startup and the time spent reclaiming unused heap pages.
 The [Linux memory report](linux-memory.md) separates page cache, live
 compilers and idle retention. The [restart check](restart.md) covers
 preserving and resetting incremental links on Windows. The

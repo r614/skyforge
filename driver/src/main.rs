@@ -655,7 +655,7 @@ impl CodegenBackend for Backend {
             .unwrap_or(0);
         #[cfg(not(skyforge_shared))]
         let published = 0;
-        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        #[cfg(any(windows, all(target_os = "linux", target_env = "gnu")))]
         if info.crate_types.contains(&CrateType::Executable) {
             worker::before_link();
         }
@@ -697,7 +697,7 @@ fn main() -> ExitCode {
     let mut args = rustc_driver::args::raw_args(&dcx);
     let worker = args.get(1).is_some_and(|s| s == "--skyforge-worker-v1");
     if worker {
-        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        #[cfg(any(windows, all(target_os = "linux", target_env = "gnu")))]
         worker::configure();
         args.remove(1);
     }

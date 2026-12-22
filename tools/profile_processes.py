@@ -16,13 +16,15 @@ from check_persistent import FOLDER, SUFFIX, cargo, environment, itoa, products,
 from profile_edit import limit_cpus
 from session_bench import Meter
 
+LINKERS = ("link", "link/child", "lld-link", "rust-lld")
+
 
 def measure(channel, command, trees, env, setup_timeout=60, linux=None):
     # Each observer owns its Job for the whole trial. This includes persistent
     # children but excludes the other arm, even during the host's idle window.
     if linux is None:
         from cpu_profile import CpuProfile
-        meter = Meter(CpuProfile())
+        meter = Meter(CpuProfile(), attribute_commit=True)
     else:
         meter = linux
     def invoke(tree, timeout=60):
@@ -60,13 +62,32 @@ def measure(channel, command, trees, env, setup_timeout=60, linux=None):
             procs = usage["observed_processes"]
             row = dict(wall_ms=wall, tree_cpu_ms=usage["tree_cpu_us"] / 1000,
                        rustc_cpu_ms=sum(v for k, v in cpu.items() if k.startswith("rustc/")) / 1000,
-                       linker_cpu_ms=sum(v for k, v in cpu.items() if k.startswith("link")) / 1000,
+                       linker_cpu_ms=sum(v for k, v in cpu.items() if k in LINKERS) / 1000,
                        faults=usage["page_faults"], samples=usage["memory_samples"],
                        read_mib=usage["read_bytes"] / 2**20, write_mib=usage["write_bytes"] / 2**20)
+            for split, total in (("commit_at_peak", "sampled_peak_private_bytes"),
+                                 ("retained_commit", "retained_private_bytes")):
+                parts = usage[split + "_bytes"]
+                if sum(parts.values()) != usage[total]:
+                    raise RuntimeError(f"missing process accounting for {split}")
+                groups = dict(cargo=0, rustc=0, test=0, linker=0, other=0)
+                for exe, size in parts.items():
+                    if exe in ("cargo", "skyforge-cargo"):
+                        role = "cargo"
+                    elif exe in LINKERS:
+                        role = "linker"
+                    elif exe == "rustc/test":
+                        role = "test"
+                    elif exe.startswith("rustc/"):
+                        role = "rustc"
+                    else:
+                        role = "other"
+                    groups[role] += size
+                row.update({f"{split}_{k}_mib": v / 2**20 for k, v in groups.items()})
             transfers = usage["observed_io_bytes"]
             for label, match in (("cargo", lambda n: n in ("cargo", "skyforge-cargo")),
                                  ("compiler", lambda n: n.startswith("rustc/")),
-                                 ("linker", lambda n: n in ("link", "link/child"))):
+                                 ("linker", lambda n: n in LINKERS)):
                 counters = [v for name, v in transfers.items() if match(name)]
                 row[label + "_read_mib"] = sum(v[0] for v in counters) / 2**20
                 row[label + "_write_mib"] = sum(v[1] for v in counters) / 2**20
@@ -221,6 +242,8 @@ def profile(root, args):
                 if args.backend_jobs:
                     settings["SKYFORGE_BACKEND_JOBS"] = str(args.backend_jobs)
                 if args.lld_jobs:
+                    if os.name == "nt":
+                        settings["SKYFORGE_RUST_LLD"] = "1"
                     settings["SKYFORGE_LLD_JOBS"] = str(args.lld_jobs)
                 if args.gnu_tools:
                     settings["SKYFORGE_GNU_TOOLS"] = "1"
@@ -296,6 +319,9 @@ def profile(root, args):
                         raise RuntimeError("unexpected second Cargo process on the direct path")
                     if kind == "edit" and sum(v for k, v in procs.items() if k.startswith("rustc/")) < len(trees):
                         raise RuntimeError(f"no compiler observed in {procs}")
+                    if os.name == "nt" and args.lld_jobs and name == "skyforge" and kind == "edit":
+                        if not (procs.get("rust-lld") or procs.get("lld-link")) or procs.get("link"):
+                            raise RuntimeError(f"expected the bundled LLD linker in this wave: {procs}")
                     samples.setdefault((name, kind), []).append(row)
                     print(json.dumps(dict(mode=name, project=project, kind=kind, round=n, processes=procs,
                                           copies=len(trees), run_tests=args.run_tests, calls_ms=latencies,
@@ -385,14 +411,14 @@ if __name__ == "__main__":
     trim.add_argument("--untrimmed", dest="trim_mode", action="store_const", const="0",
                       help="disable worker heap reclamation")
     trim.add_argument("--prelink-trim", dest="trim_mode", action="store_const", const="link",
-                      help="trim both before GNU linking and after every request")
+                      help="trim both before executable linking and after every request")
     arenas = parser.add_mutually_exclusive_group()
     arenas.add_argument("--single-arena", dest="arenas", action="store_const", const="1",
                         help="limit glibc arenas inside rustc workers")
     arenas.add_argument("--system-arenas", dest="arenas", action="store_const", const="0",
                         help="leave glibc worker arenas alone")
     parser.add_argument("--backend-jobs", type=int, choices=(1, 2), help="cap rustc codegen jobs")
-    parser.add_argument("--lld-jobs", type=int, choices=(1, 2), help="cap rust-lld jobs")
+    parser.add_argument("--lld-jobs", type=int, choices=(1, 2), help="cap rust-lld jobs and select rust-lld on MSVC")
     parser.add_argument("--copies", type=int, choices=[1, 2], default=1,
                         help="prime separately, then measure simultaneous divergent edits")
     parser.add_argument("--run-tests", action="store_true", help="include the 11 tests in every timed command")
@@ -437,12 +463,14 @@ if __name__ == "__main__":
         parser.error("use --no-run with a separate test runtime dependency check")
     if args.workers == "0" and (args.trim_mode is not None or args.arenas is not None):
         parser.error("one-shot workers cannot be tuned")
-    if (args.arenas is not None or args.trim_mode == "link" or args.whole_driver) and not args.linux_cgroup:
+    if (args.arenas is not None or args.whole_driver) and not args.linux_cgroup:
         parser.error("GNU heap controls need --linux-cgroup")
     if args.fixture and args.run_tests:
         parser.error("medium fixtures use --no-run and a separate runtime oracle")
     if (args.checkpoint or args.development) and not args.launcher.with_name("skyforge-native-session-v1").is_file():
         parser.error("checkpoint and development experiments need a --bitcode build")
+    if args.development and args.lld_jobs:
+        parser.error("incremental MSVC links require LINK")
     if args.development and (args.checkpoint or args.run_tests):
         parser.error("development link measurement needs the preset's checkpoint interval and --no-run oracle")
     limit_cpus(args.cpus)
