@@ -340,7 +340,8 @@ pub fn host<T>(
 
 fn serve<T>(dir: &Path, cmd: &mut Command, owner: T) -> io::Result<()> {
     let mut changes = Watch::new(dir);
-    let alive = heartbeat::create(&dir.join("alive"))?;
+    let workers = budget::workers();
+    let alive = heartbeat::create(&dir.join("alive"), workers)?;
     let mut owner = Some(owner);
     let mut tick = Instant::now();
     let mut pause = |timeout| -> io::Result<()> {
@@ -372,7 +373,7 @@ fn serve<T>(dir: &Path, cmd: &mut Command, owner: T) -> io::Result<()> {
         .stderr(err.try_clone()?)
         .spawn()?;
     const CYCLES: usize = 32;
-    let mut budget = budget::Idle::default();
+    let mut budget = budget::Idle::new(workers);
     for cycle in 1..=CYCLES {
         let status = loop {
             if complete.is_file() {

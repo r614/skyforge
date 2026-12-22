@@ -192,12 +192,13 @@ impl Pool {
         // Cargo with just the worker limit or just the thread limits.
         // Keep the normal policy for larger allocations and explicit
         // worker choices. Cargo still controls unit-level parallelism.
-        let compact = managed
-            && configured.is_none()
-            && (bcx.jobs() == 1
-                || bcx.jobs() == 2
-                    && std::thread::available_parallelism().is_ok_and(|n| n.get() <= 2));
-        let limit = configured.unwrap_or(if compact {
+        let automatic = managed && configured.is_none();
+        // Match the launcher's one-worker reservation on a small CPU
+        // allocation even for a project that requests more parallel jobs.
+        // In that case leave the compiler and linker job counts alone.
+        let small = automatic && std::thread::available_parallelism().is_ok_and(|n| n.get() <= 2);
+        let compact = automatic && (bcx.jobs() == 1 || bcx.jobs() == 2 && small);
+        let limit = configured.unwrap_or(if compact || small {
             1
         } else if managed {
             2

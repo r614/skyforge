@@ -1,4 +1,4 @@
-"""Measure the third warm checkout with two existing hosts. Run one build at a time."""
+"""Measure the last warm checkout with existing hosts. Run one build at a time."""
 import argparse
 from contextlib import ExitStack
 import json
@@ -16,10 +16,10 @@ from profile_edit import limit_cpus
 from profile_processes import measure
 
 
-def observer(stack, name, settings, cmd, trees):
+def observer(stack, name, settings, cmd, trees, memory_mib=None):
     if sys.platform == "linux":
         from profile_scope import Observer
-        return Observer(stack, name, settings, cmd, trees, 60)
+        return Observer(stack, name, settings, cmd, trees, 60, memory_mib=memory_mib)
     ctx = multiprocessing.get_context("spawn")
     caller, child = ctx.Pipe()
     process = ctx.Process(target=measure, args=(child, cmd, trees, settings, 60))
@@ -38,7 +38,9 @@ def observer(stack, name, settings, cmd, trees):
 
 
 def probe(root, opts, mode):
-    trees = [root / f"copy-{i}" for i in range(3)]
+    total = 2 if opts.compact else 3
+    last = total - 1
+    trees = [root / f"copy-{i}" for i in range(total)]
     home = root / "home"
     state = home / ".skyforge/sessions-v2"
     prepare = []
@@ -53,13 +55,17 @@ def probe(root, opts, mode):
     env.pop("SKYFORGE_RUSTC_WORKERS")
     env.setdefault("RUSTUP_HOME", str(Path.home() / ".rustup"))
     env["LOCALAPPDATA" if os.name == "nt" else "HOME"] = str(home)
+    if opts.compact:
+        # More Cargo jobs than CPUs must not cause the executor to
+        # reserve more idle workers than the launcher's estimate.
+        env["CARGO_BUILD_JOBS"] = "3"
     if mode == "limited":
-        env["SKYFORGE_SESSION_LIMIT"] = "2"
+        env["SKYFORGE_SESSION_LIMIT"] = str(last)
     command = [opts.launcher.resolve(strict=True), "share", "test", "--release", "--frozen",
                "--test", "test", "--no-run"]
     with ExitStack() as stack:
-        caller = observer(stack, mode, env, command, trees)
-        expected = 2 if mode == "limited" else 3
+        caller = observer(stack, mode, env, command, trees, 3072 if opts.compact else None)
+        expected = last if mode == "limited" else total
         hosts = set()
 
         def submit(i, kind, n):
@@ -71,6 +77,8 @@ def probe(root, opts, mode):
             current = set(state.glob("*/alive"))
             assert len(current) == min(i + 1, expected) and hosts <= current, (
                 "unexpected live host count, check the available memory and user session budget", len(current))
+            if opts.compact:
+                assert all(marker.read_bytes() == b"\x01" for marker in current)
             hosts.update(current)
             print(json.dumps(dict(mode=mode, copy=i, round=n, kind=kind, hosts=len(current),
                                   cpus=opts.cpus, processes=procs,
@@ -84,18 +92,20 @@ def probe(root, opts, mode):
             change(i)
             submit(i, "setup", 0)
         for n in range(1, opts.rounds + 1):
-            prepare[2](n + 2)
-            submit(2, "edit", n)
-            submit(2, "unchanged", n)
-        if mode == "auto":
+            prepare[last](n + 2)
+            submit(last, "edit", n)
+            submit(last, "unchanged", n)
+        if mode == "auto" and not opts.compact:
             # Longer than the compiler-only deadline, shorter than the
             # host deadline. The next clean request still has its graph.
             time.sleep(3)
-            submit(2, "quiet", opts.rounds + 1)
-            prepare[2](opts.rounds + 3)
-            submit(2, "restart", opts.rounds + 1)
+            submit(last, "quiet", opts.rounds + 1)
+            prepare[last](opts.rounds + 3)
+            submit(last, "restart", opts.rounds + 1)
         if sys.platform == "linux":
             idle = caller.wait_for_shutdown()
+            if opts.compact:
+                assert idle["limit_events"] == idle["oom_kills"] == 0
         else:
             deadline = time.monotonic() + 16
             while any(state.glob("*/alive")) and time.monotonic() < deadline:
@@ -112,7 +122,11 @@ if __name__ == "__main__":
     parser.add_argument("--cpus", type=int, nargs="+", required=True)
     parser.add_argument("--rounds", type=int, choices=(2, 4), default=4)
     parser.add_argument("--first", choices=("limited", "auto"), default="limited")
+    parser.add_argument("--compact", action="store_true",
+                        help="test two checkouts under a 3 GiB GNU/Linux limit with three Cargo jobs")
     args = parser.parse_args()
+    if args.compact and sys.platform != "linux":
+        parser.error("--compact requires GNU/Linux with cgroup v2")
     if not 1 <= len(args.cpus) <= 2 or (os.name != "nt" and sys.platform != "linux"):
         parser.error("use one or two CPUs on Linux with systemd or on Windows")
     limit_cpus(args.cpus)

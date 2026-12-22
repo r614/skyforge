@@ -10,7 +10,7 @@ use std::{
 
 pub(super) const STALE: Duration = Duration::from_secs(5);
 
-pub(super) fn create(path: &Path) -> io::Result<File> {
+pub(super) fn create(path: &Path, _workers: usize) -> io::Result<File> {
     let mut options = File::options();
     options.read(true).write(true).create_new(true);
     #[cfg(windows)]
@@ -24,7 +24,18 @@ pub(super) fn create(path: &Path) -> io::Result<File> {
     // never acquire its shared probe before the host owns the file.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     match crate::storage::try_lock(&file, true) {
-        Ok(()) => file.set_len(1)?,
+        Ok(()) => {
+            // Publish the reservation with the same one-byte marker as
+            // before. Older clients only check its length. Zero remains
+            // the legacy marker with an unknown reservation.
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            {
+                use std::io::Write;
+                (&file).write_all(&[_workers as u8])?;
+            }
+            #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+            file.set_len(1)?;
+        }
         // Without advisory locks retain the age check and ticket withdrawal.
         Err(e) if e.kind() == io::ErrorKind::Unsupported => file.set_len(2)?,
         Err(e) => return Err(e),
@@ -33,6 +44,15 @@ pub(super) fn create(path: &Path) -> io::Result<File> {
 }
 
 pub(super) fn recent(path: &Path) -> bool {
+    live(path, None)
+}
+
+pub(super) fn reservation(path: &Path, fallback: usize) -> Option<usize> {
+    let mut workers = fallback;
+    live(path, Some(&mut workers)).then_some(workers)
+}
+
+fn live(path: &Path, _workers: Option<&mut usize>) -> bool {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return false;
     };
@@ -49,9 +69,27 @@ pub(super) fn recent(path: &Path) -> bool {
     // dead host cannot cause each other to see a false positive.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     return match meta.len() {
-        1 => File::open(path)
-            .and_then(|file| crate::storage::try_lock(&file, false))
-            .is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock),
+        1 => {
+            let Ok(file) = File::open(path) else {
+                return false;
+            };
+            if !crate::storage::try_lock(&file, false)
+                .is_err_and(|e| e.kind() == io::ErrorKind::WouldBlock)
+            {
+                return false;
+            }
+            // Admission already has the descriptor. Ordinary lookups
+            // and shutdown do not need another read.
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            if let Some(workers) = _workers {
+                use std::io::Read;
+                let mut value = [0];
+                if (&file).read_exact(&mut value).is_ok() && (1..=8).contains(&value[0]) {
+                    *workers = value[0] as usize;
+                }
+            }
+            true
+        }
         2 => true,
         _ => false,
     };
@@ -70,9 +108,11 @@ mod tests {
             "skyforge-heartbeat-{:x}",
             crate::fingerprint((std::process::id(), SystemTime::now()))
         ));
-        let owner = create(&path).unwrap();
+        let owner = create(&path, 1).unwrap();
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        assert_eq!(reservation(&path, 2), Some(1));
         assert!(recent(&path));
-        assert!(create(&path).is_err());
+        assert!(create(&path, 2).is_err());
         owner
             .set_modified(SystemTime::now() - STALE - Duration::from_secs(2))
             .unwrap();
@@ -97,6 +137,7 @@ mod tests {
             assert!(!recent(&path), "unpublished marker");
             reader.set_len(2).unwrap();
             assert!(recent(&path), "age-only fallback");
+            assert_eq!(reservation(&path, 2), Some(2));
             fs::remove_file(path).unwrap();
         }
     }

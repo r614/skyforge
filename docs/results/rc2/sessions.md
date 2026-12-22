@@ -168,3 +168,66 @@ python tools/check_session_budget.py --itoa target/rc2-itoa --cpus 6 12 --first 
 python3 tools/check_linux_retention.py --cpus 6 12
 python3 tools/check_session_pressure.py --cpus 6 12
 ```
+
+## Two checkouts under a 3 GiB limit
+
+On two CPUs the glibc Linux executor normally keeps at most one test
+compiler per checkout. Charging two for every idle Cargo session used
+the full 3 GiB headroom estimate before admitting a second checkout.
+In the [earlier ripgrep run](rg-default-paired-linux.jsonl) only one
+session stayed warm and a pair of unchanged requests took 44.9 ms.
+Both the [archive change](archives.md) and the budget adjustment landed
+between that observation and the following comparisons.
+
+A session now records the number of worker slots it reserves in the
+existing liveness marker. The launcher reads that byte through the
+descriptor already used to check the owner, only when assessing the
+idle pool. The allowance is still one eighth of available memory.
+With two CPUs and the automatic worker setting, a host now counts as
+128 MiB. An eight-worker host counts as 576 MiB even when a project
+using one worker is the next to start. The coordinator still limits
+active compilations independently.
+
+The [controlled itoa probe](budget-compact-linux.jsonl) compared an
+explicit limit of one host with automatic retention, one invocation
+at a time under a 3 GiB limit. It requested three Cargo jobs on two
+CPUs to test that worker reservation stays bounded. The second copy's
+four edits took a median 142 → 110.5 ms, using 144 → 113 ms of CPU.
+Unchanged requests went from 26 → 2 ms. The extra host and compiler
+cost memory. The sampled anonymous peak rose from 33.3 to 36.7 MiB,
+and the idle footprint rose from 9.5 to 20.2 MiB.
+
+We then compared two simultaneous ripgrep builds with stock incremental
+Cargo on WSL2. Each arm had two CPUs, its own 3 GiB cgroup and no swap.
+Neither reported a limit event or OOM kill. Both sides used Cargo's
+default job count. We excluded initial builds, one priming edit and
+the runtime checks. Each row is the median of four pairs.
+
+| Setup order, Cargo → Skyforge | Edited wall ms | Tree CPU ms | Sampled compiler CPU ms | Sampled linker CPU ms | Peak anonymous MiB | Unchanged wall ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| [Skyforge first](rg-compact-linux.jsonl) | 374.8 → 365.0 | 698.8 → 666.1 | 455 → 480 | 85 → 80 | 225.8 → 201.2 | 42.8 → 8.4 |
+| [Cargo first](rg-compact-reverse-linux.jsonl) | 388.1 → 379.5 | 713.3 → 686.3 | 460 → 500 | 90 → 90 | 229.6 → 199.6 | 41.8 → 9.4 |
+
+The large gain here is in starting an unchanged request. Both edit
+medians improved by about 2–3%, and sampled compiler CPU increased.
+Two idle Cargo sessions retained 19.3–19.5 MiB of anonymous memory
+after the edits. No build processes remained after expiry. Total
+peak cgroup charges went from 843 to 966 MiB with Skyforge first,
+and from 1,265 to 862 MiB with Cargo first. The scope starting first
+also carried more file cache into the warm edits in each experiment.
+
+The [pressure check](budget-compact-pressure-linux.jsonl) retired the
+idle host in 2.04 s after lowering `memory.high` to 1 GiB. An accepted
+build completed once under the same pressure. A [worker check](budget-compact-retention-linux.jsonl)
+separately confirmed retirement, recovery and respect for an existing
+allocator setting.
+
+Use the [ext4 setup and pinned ripgrep fixture](archives.md#reproduce)
+and the [pinned itoa fixture](linux-memory.md) with the prepared
+components. Run these one at a time. Repeat the ripgrep command with
+`--prime-first cargo`.
+
+```sh
+taskset -c 6,12 python3 tools/check_session_budget.py --itoa target/rc2-itoa --rounds 4 --cpus 6 12 --compact
+taskset -c 6,12 python3 tools/profile_processes.py --fixture target/rc2-rg --share --copies 2 --cpus 6 12 --rounds 4 --prime-first skyforge --prime-edit --cargo-default-jobs --linux-cgroup --scope-memory-mib 3072
+```

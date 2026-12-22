@@ -292,10 +292,15 @@ The [session budget](../src/persistent/budget.rs) sizes the pool of
 prepared Cargo hosts across projects for the current user.
 
 The launcher bases the estimate on one eighth of available memory.
-It counts 64 MiB for a Cargo graph and 64 MiB per compiler worker,
-with at least two workers in the estimate for each host. Explicit counts
-above two raise the estimate up to a maximum of eight workers. With
-the ordinary settings, about 1.5 GiB of headroom permits one host.
+It counts 64 MiB for a Cargo graph and 64 MiB per possible compiler
+worker. On glibc Linux with at most two available CPUs the automatic
+pool reserves one worker. Each host records its reservation in the
+existing one-byte liveness marker, so a larger pool in another project
+still counts against the same budget. Explicit settings reserve one
+to eight workers, including one unit of headroom at zero. Other systems
+and unmarked older hosts keep an estimate of at least two workers.
+A one-worker host needs about 1 GiB of headroom and a two-worker host
+needs about 1.5 GiB. See the [two-checkout probe](results/rc2/sessions.md#two-checkouts-under-a-3-gib-limit).
 Linux considers available physical memory and each visible cgroup v2
 limit. Windows uses the tighter of available physical memory and
 [commit headroom](https://learn.microsoft.com/en-us/windows/win32/api/sysinfoapi/ns-sysinfoapi-memorystatusex).
@@ -318,9 +323,11 @@ See [third-checkout and shutdown checks](results/rc2/sessions.md).
 
 The prepared launcher normally retains up to two compiler workers per
 session. On glibc Linux it keeps at most one test worker when Cargo
-resolves one job, or when Cargo resolves two jobs and the process has
-at most two CPUs available. The same policy caps the primary package's
-ordinary compiler backend and supported LLD links at one job each. An explicit
+resolves one job or the process has at most two CPUs available.
+The primary package's compiler backend and supported LLD links use
+one job each if Cargo resolves one job or resolves two jobs on at most
+two CPUs. Requests for more Cargo jobs keep their backend and linker
+parallelism even on a small CPU allocation. An explicit
 `SKYFORGE_RUSTC_WORKERS` disables this automatic selection. Explicit
 backend and LLD limits take precedence. Cargo resolves the job count,
 including project configuration. Use `SKYFORGE_RUSTC_WORKERS=0` to keep
