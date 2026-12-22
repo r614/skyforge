@@ -1,6 +1,6 @@
-//! Replay a narrow subset of *dirty* registry compilations in a locked
-//! Cargo session. Cargo still owns resolution, freshness, and the output
-//! directory. Never import a fingerprint or a writable file from a peer.
+//! Replay a narrow subset of *dirty* registry compilations. Cargo still
+//! owns resolution, freshness and the output directory. Never import a
+//! fingerprint or a writable file from a peer.
 use crate::compiler::{
     BuildContext, CompileKind, CompileMode, DefaultExecutor, Executor, fingerprint,
 };
@@ -212,6 +212,11 @@ impl Cache {
             }
         }
         field(&mut key, package.as_os_str().as_encoded_bytes());
+        // Even without DWARF, rustc serializes source locations relative
+        // to its physical working directory into crate metadata. The
+        // lexical path alone does not catch a redirected registry root.
+        let cwd = fs::canonicalize(package)?;
+        field(&mut key, cwd.as_os_str().as_encoded_bytes());
         let version = cmd.get_env("CARGO_PKG_VERSION").context("no version")?;
         let version = version.to_str().context("non-Unicode version")?;
         field(&mut key, version.as_bytes());
@@ -287,9 +292,6 @@ impl Cache {
                         // On the pinned x86-64 GNU/Linux target both limited
                         // and full DWARF live in the rlib. No split outputs
                         // or alternate targets are permitted by this parser.
-                        // DW_AT_comp_dir uses getcwd(), so a symlinked
-                        // ancestor of the package can change debug info
-                        // without changing Cargo's path or source bytes.
                         ensure!(
                             cfg!(all(
                                 target_os = "linux",
@@ -305,8 +307,6 @@ impl Cache {
                         );
                         ensure!(!embedded_debug);
                         embedded_debug = true;
-                        let cwd = fs::canonicalize(package)?;
-                        field(&mut key, cwd.as_os_str().as_encoded_bytes());
                     } else {
                         ensure!(matches!(
                             flag.split_once('=').map(|p| p.0),
@@ -437,20 +437,22 @@ fn tree_digest(root: &Path, key: &mut Hasher, limit: u64) -> Result<u64> {
             use std::os::windows::fs::MetadataExt;
             ensure!(meta.file_attributes() & 0x400 == 0);
         }
+        // Include the root and all directories, even empty ones. On
+        // Unix, include_str!("empty/../file") requires a searchable
+        // 'empty' directory. Listing its contents only requires read
+        // access. A failed path lookup must go back to the compiler.
+        let path = entry.path();
+        field(key, path.strip_prefix(root)?.as_os_str().as_encoded_bytes());
         if meta.is_dir() {
+            #[cfg(unix)]
+            ensure!(path.join(".").metadata()?.is_dir());
+            key.update(b"d");
             continue;
         }
         ensure!(meta.is_file() && meta.len() <= limit - bytes);
         bytes += meta.len();
-        field(
-            key,
-            entry
-                .path()
-                .strip_prefix(root)?
-                .as_os_str()
-                .as_encoded_bytes(),
-        );
-        key.update(digest(entry.path())?.as_bytes());
+        key.update(b"f");
+        key.update(digest(path)?.as_bytes());
     }
     Ok(bytes)
 }

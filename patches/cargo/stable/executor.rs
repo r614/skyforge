@@ -272,8 +272,14 @@ impl Pool {
                 }
             }
         }
+        // For an ordinary command Cargo has just resolved this graph.
+        // A dirty library can use the same checked entry even though
+        // the next request must resolve again. Keep the separate sccache
+        // and registry CGU protocols on their previous eligibility rules.
+        let codegen = bcx.gctx.get_env_os("SKYFORGE_REGISTRY_CGU") == Some("1".as_ref())
+            && bcx.rustc().wrapper.is_none();
         let libraries = if reusable
-            && retain_graph
+            && (retain_graph || (bcx.rustc().wrapper.is_none() && !codegen))
             && bcx.gctx.get_env_os("SKYFORGE_SESSION_DRIVER") == Some("1".as_ref())
             && bcx.gctx.get_env_os("SKYFORGE_REGISTRY_REUSE") != Some("0".as_ref())
         {
@@ -285,8 +291,7 @@ impl Pool {
             driver,
             registry: super::registry::Cache::new(bcx),
             libraries,
-            codegen: bcx.gctx.get_env_os("SKYFORGE_REGISTRY_CGU") == Some("1".as_ref())
-                && bcx.rustc().wrapper.is_none(),
+            codegen,
             driver_protocol: OnceLock::new(),
             cache_protocol: OnceLock::new(),
             cache_paths: AtomicUsize::new(0),
@@ -416,7 +421,11 @@ impl Pool {
     }
 
     pub(super) fn has_workers(&self) -> bool {
-        !self.slots.is_empty()
+        // Called only between builds. A reserved slot can be empty after
+        // an unsupported invocation, a fresh build or worker retirement.
+        self.slots
+            .iter()
+            .any(|slot| slot.idle.lock().is_ok_and(|idle| idle.is_some()))
     }
 
     pub(super) fn release_workers(&self) {

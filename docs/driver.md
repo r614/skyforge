@@ -175,14 +175,19 @@ opt-in and the cost of releasing unused pages.
 ## Reusing registry libraries
 
 After Cargo selects dirty units, the [executor](../patches/cargo/stable/executor.rs)
-can share work for crates.io libraries in validated, locked and offline sessions.
-It excludes local packages, build script targets, custom compiler flags,
+can share work for crates.io libraries. A [resumed command](results/rc2/dependencies.md#letting-cargo-update-the-lockfile)
+can do this even when Cargo must resolve dependencies again. Each new
+graph has to qualify independently. A lockfile rewrite during resolution
+disables the lookup for that build. If there is no graph or compiler
+to retain, the session releases the graph before waiting for a command.
+
+The executor excludes local packages, build script targets, custom compiler flags,
 procedural macros and their consumers. Every graph variant of a candidate
 package, target and compile mode must qualify. The launcher and prepared
 compiler must support the same protocol. `SKYFORGE_REGISTRY_REUSE=0` disables
 both optimizations below for comparison.
 
-* With **sccache 0.18.0**, Cargo's own checkout-relative
+* In a locked, offline session with **sccache 0.18.0**, Cargo's own checkout-relative
   `CARGO_RUSTC_CURRENT_DIR` can cause misses for every dependency. The
   [driver](../driver/src/registry.rs) receives this value separately and
   restores it before both dependency discovery and compilation. If Rust code

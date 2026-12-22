@@ -83,6 +83,9 @@ invocations keep their existing behavior.
   graph with only local path dependencies can stay resident. Other
   commands let Cargo resolve dependencies again and can keep compatible
   compiler workers. Skyforge never adds lock or offline flags.
+  Without a wrapper, the prepared compiler can [reuse registry libraries](driver.md#reusing-registry-libraries)
+  after a fresh resolution. Cargo decides which units need building on
+  every request. A lockfile rewrite bypasses this cache for that build.
 * Arguments, environment, directory and toolchain must match. Diagnostics
   and status are returned after compilation, using a per-user directory
   for buffered output. A host exits after ten idle seconds, a failed
@@ -199,7 +202,7 @@ cargo fetch --locked
 
 Press **Enter** after each edit. Type **q** to stop. EOF, a failed run or ten idle seconds also end the session. Set `SKYFORGE_SESSION_IDLE` to change the timeout. Restart after changing the command, toolchain or environment. The first run uses a private target directory, so it may build from scratch. Use `--frozen` or `--offline --locked` to allow graph reuse. Unsupported configurations go through fresh Cargo resolution.
 
-Locked, offline sessions can also [reuse registry libraries](driver.md#reusing-registry-libraries) between checkouts. Skyforge uses your configured sccache or keeps eligible release libraries in your Cargo home. It checks source and dependency contents and gives each checkout private outputs. Local builds, build scripts and tests still run under Cargo's control.
+Locked, offline sessions can also [reuse registry libraries](driver.md#reusing-registry-libraries) between checkouts. Skyforge uses your configured sccache or keeps eligible libraries in your Cargo home. It checks source and dependency contents and gives each checkout private outputs. Local builds, build scripts and tests still run under Cargo's control.
 
 **Sessions are for development.** They enable incremental compilation by default.
 Set `SKYFORGE_RUSTC_WORKERS=0` to keep Cargo warm while releasing compiler

@@ -394,13 +394,30 @@ pub(crate) fn run<'gctx>(
         } else {
             eprintln!("skyforge: ready cycle={cycle}");
         }
-        if std::env::var_os("SKYFORGE_INTERNAL_ONCE").is_some()
-            || !next(Duration::from_secs(timeout), &pool)?
-        {
+        if std::env::var_os("SKYFORGE_INTERNAL_ONCE").is_some() {
+            return Ok(());
+        }
+        // With neither a reusable graph nor a worker to transfer there
+        // is no reason to keep this graph resident or take Cargo's index
+        // and lockfile locks again to validate it before discarding it.
+        if guard.is_err() || (!retain_graph && !pool.has_workers()) {
+            drop(guard);
+            drop(bcx);
+            drop(interner);
+            drop(server);
+            if next(Duration::from_secs(timeout), &pool)? {
+                SINCE.set(Some(Instant::now()));
+                AGAIN.set(true);
+            }
+            return Ok(());
+        }
+        if !next(Duration::from_secs(timeout), &pool)? {
             return Ok(());
         }
         SINCE.set(Some(Instant::now()));
-        if guard.is_err() {
+        // Workers can retire during the wait. Validate the old graph
+        // before parking any survivor for the new resolution.
+        if !retain_graph && !pool.has_workers() {
             AGAIN.set(true);
             return Ok(());
         }

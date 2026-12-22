@@ -79,10 +79,11 @@ Skyforge discovers Git worktrees automatically. For
 build and keeps its own incremental history, binaries and generated files.
 Rustc validates what it can reuse.
 
-With a warm baseline, a [second ripgrep checkout](docs/results/rc2/dependencies.md)
-built in **1.95 s** with the prepared compiler and **22.92 s** with Cargo
-on WSL2. The first checkout took 2.77 s longer with Skyforge. Once both
-were warm, two simultaneous edits took **381 ms** versus **396 ms**.
+A [second ripgrep checkout](docs/results/rc2/dependencies.md) built in
+**1.91–1.99 s** with the prepared compiler and **23.11–23.33 s** with
+Cargo in two runs on WSL2. The first checkout took 2.22–2.92 s longer
+with Skyforge. Once both were warm, two simultaneous edits took
+**358 ms** with Skyforge and **355–370 ms** with Cargo.
 
 Sharing enables incremental release builds and remaps source paths, which
 can affect diagnostics and `file!()`. Use ordinary Cargo for final release

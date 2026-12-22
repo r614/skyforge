@@ -144,6 +144,170 @@ fn copy_values() {
     print(f"{'sccache' if cached else 'native'} {kind} passed")
 
 
+def check_registry_paths(launcher, root, base):
+    """Compare a changed registry path with independent compilation on GNU/Linux."""
+    home, tree = root / "home", root / "app"
+    env = dict(base, CARGO_HOME=str(home), SKYFORGE_PORT=str(port()), SKYFORGE_SESSION_TRACE="1",
+               SKYFORGE_IDLE_SECS="2", CARGO_BUILD_JOBS="1", CARGO_PROFILE_RELEASE_DEBUG="0")
+    _, manifest = sparse_fixture(home, b'pub fn note() -> &\'static str { include_str!("empty/../note") }\n')
+    write(tree / "Cargo.toml", '[package]\nname="probe"\nversion="0.1.0"\nedition="2021"\n'
+          '[workspace]\n[dependencies]\nsfgraph="=1.0.0"\n')
+    write(tree / "src/lib.rs", '#[test] fn copy_values() { assert_eq!(sfgraph::note(), "ok"); }\n')
+    subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=tree, env=env, check=True)
+    subprocess.run(["cargo", "fetch", "--frozen"], cwd=tree, env=env, check=True)
+    source = manifest.parent / "src"
+    write(source / "note", "ok")
+    empty = source / "empty"
+    empty.mkdir()
+
+    def build(label, enabled=True, hits=0):
+        checkout = root / label
+        shutil.copytree(tree, checkout)
+        settings = dict(env, SKYFORGE_REGISTRY_REUSE=str(int(enabled)))
+        run(launcher, checkout, settings, None, hits, int(enabled))
+        hashes = []
+        for suffix in ("rmeta", "rlib"):
+            output, = (checkout / "target").rglob("libsfgraph-*." + suffix)
+            hashes.append(hashlib.sha256(output.read_bytes()).hexdigest())
+        return hashes
+
+    def rejected(label, error, enabled):
+        checkout = root / f"{label}-{enabled}"
+        shutil.copytree(tree, checkout)
+        settings = dict(env, SKYFORGE_REGISTRY_REUSE=str(int(enabled)))
+        result = subprocess.run([launcher, "session", "test", "--release", "--frozen", "--lib"],
+                                cwd=checkout, env=settings, input="", text=True, capture_output=True, timeout=60)
+        if result.returncode == 0 or error not in result.stderr:
+            raise RuntimeError(f"{label} directory was accepted or misdiagnosed with reuse={enabled}"
+                               f"\n{result.stderr[-800:]}")
+
+    original = build("prime")
+    if original != build("warm", hits=1):
+        raise RuntimeError("positive registry control changed the archive")
+    # The file still exists, but resolving the recorded compiler input now
+    # fails at the empty directory, before '..' can return to its parent.
+    empty.rmdir()
+    for enabled in (False, True):
+        rejected("missing", "os error 2", enabled)
+    empty.mkdir()
+    permissions = empty.stat().st_mode & 0o777
+    try:
+        empty.chmod(0o644)
+        if not os.access(empty, os.X_OK):
+            for enabled in (False, True):
+                rejected("inaccessible", "os error 13", enabled)
+    finally:
+        empty.chmod(permissions)
+    if original != build("restored", hits=1):
+        raise RuntimeError("restoring the include directory changed the outputs")
+    registry = home / "registry/src"
+    assert registry.resolve() == registry
+    moved = root / "relocated"
+    registry.rename(moved)
+    registry.symlink_to(moved, target_is_directory=True)
+    reference = build("relocated_ref", enabled=False)
+    if original == reference:
+        raise RuntimeError("relocation did not exercise the non-debug compilation directory")
+    if reference != build("relocated_producer") or reference != build("relocated_peer", hits=1):
+        raise RuntimeError("non-debug metadata retained the old compilation directory")
+    print("empty include directory and non-debug registry relocation passed")
+
+
+def check_resolution(launcher, root, base, workers):
+    """Let Cargo resolve a mutable lockfile, then cache only validated dirty units."""
+    from check_persistent import run as invoke
+
+    home = root / "cargo"
+    profile = root / "profile"
+    profile.mkdir()
+    env = dict(base, CARGO_HOME=str(home), CARGO_NET_OFFLINE="true", CARGO_BUILD_JOBS="1",
+               SKYFORGE_SESSION_TRACE="1", SKYFORGE_PORT=str(port()), RUST_TEST_THREADS="1",
+               SKYFORGE_RUSTC_WORKERS=str(workers), SKYFORGE_IDLE_SECS="2")
+    env.setdefault("RUSTUP_HOME", str(Path.home() / ".rustup"))
+    env["LOCALAPPDATA" if os.name == "nt" else "HOME"] = str(profile)
+    sparse_fixture(home, b"pub fn value() -> usize { 100 }\n")
+    index, _ = sparse_fixture(home, b"pub fn value() -> usize { 150 }\n", version="1.0.1")
+    sparse_fixture(home, b"pub fn value() -> usize { 200 }\n", package="sfother")
+    first, other = root / "first", root / "other"
+    manifest = '[package]\nname="sfapp"\nversion="0.1.0"\nedition="2021"\n[workspace]\n[dependencies]\n'
+    write(first / "Cargo.toml", manifest + 'sfgraph="1"\n')
+    write(first / "src/lib.rs", """
+#[test] fn resolved() {
+    assert_eq!(sfgraph::value().to_string(), std::fs::read_to_string("expected").unwrap());
+}
+""")
+    write(first / "expected", "100")
+    invoke(["cargo", "generate-lockfile", "--offline"], first, env)
+    invoke(["cargo", "update", "-p", "sfgraph", "--precise", "1.0.0", "--offline"], first, env)
+    shutil.copytree(first, other)
+
+    def build(tree, cycle, hits, stores):
+        # No --locked, --offline, --frozen or persistence flag. The
+        # environment keeps every request offline, including on CI.
+        _, log = invoke([launcher, "test", "--release", "--lib"], tree, env,
+                        required_stdout="test resolved ... ok")
+        reports = [counters(s) for s in log.splitlines() if s.startswith("skyforge: session cycle=")]
+        if len(reports) != 1:
+            raise RuntimeError(f"expected one prepared Cargo session cycle\n{log[-1500:]}")
+        report = reports[0]
+        observed = tuple(report[k] for k in ("cycle", "graph_hit", "registry_hits", "registry_stores"))
+        if observed != (cycle, 0, hits, stores) or report["registry_candidates"] != hits + stores:
+            raise RuntimeError(f"unexpected fresh resolution {observed}\n{log[-1500:]}")
+        if tree == other and cycle == 2 and report["reused"] != workers:
+            raise RuntimeError(f"unexpected compiler handoff\n{log[-1500:]}")
+        if cycle == 3 and workers and ("graph invalidated" not in log or "Cargo.lock" not in log):
+            raise RuntimeError(f"missed lockfile invalidation before worker transfer\n{log[-1500:]}")
+
+    try:
+        build(first, 1, 0, 1)
+        build(other, 1, 1, 0)
+        if workers:
+            with (other / "src/lib.rs").open("a") as stream:
+                stream.write("\nconst _: usize = 1;\n")
+        build(other, 2, 0, 0)
+        # Upgrade only Cargo.lock under the original semver requirement.
+        # The host, Cargo command and manifest all stay the same.
+        lockfile = other / "Cargo.lock"
+        before = lockfile.stat()
+        index_before = index.read_bytes()
+        invoke(["cargo", "update", "-p", "sfgraph", "--precise", "1.0.1", "--offline"], other, env)
+        if ('version = "1.0.1"' not in lockfile.read_text()
+                or before.st_size != lockfile.stat().st_size or index_before != index.read_bytes()):
+            raise RuntimeError("expected a locked version change with a fixed sparse index and lockfile size")
+        os.utime(lockfile, ns=(before.st_atime_ns, before.st_mtime_ns))
+        write(other / "expected", "150")
+        build(other, 3, 0, 1)
+        # An alias changes the package while keeping the crate name.
+        # The same detached host must let Cargo rewrite the lockfile.
+        write(other / "Cargo.toml", manifest + 'sfgraph={ package="sfother", version="=1.0.0" }\n')
+        write(other / "expected", "200")
+        # Rewriting Cargo.lock invalidates the observation for this very
+        # build. Neither lookup nor publication is permitted on that pass.
+        build(other, 4, 0, 0)
+        lock = (other / "Cargo.lock").read_text()
+        if 'name = "sfother"' not in lock or 'name = "sfgraph"' in lock:
+            raise RuntimeError("Cargo did not update the dependency in the lockfile")
+        # Change the source kind, keeping the previous package ID's
+        # name and version. A path dependency must not hit the registry.
+        write(other / "local/Cargo.toml", '[package]\nname="sfother"\nversion="1.0.0"\nedition="2021"\n')
+        write(other / "local/src/lib.rs", "pub fn value() -> usize { 300 }\n")
+        write(other / "Cargo.toml", manifest + 'sfgraph={ package="sfother", path="local" }\n')
+        write(other / "expected", "300")
+        build(other, 5, 0, 0)
+        if "registry+" in (other / "Cargo.lock").read_text():
+            raise RuntimeError("Cargo left a stale registry entry")
+        # The graph is now local only. Capture the new lockfile before
+        # attempting to reuse it on the next request.
+        build(other, 6, 0, 0)
+        _, log = invoke([launcher, "test", "--release", "--lib"], other, env,
+                        required_stdout="test resolved ... ok")
+        if "cycle=7 graph_hit=1" not in log:
+            raise RuntimeError(f"failed to recover local graph reuse\n{log[-800:]}")
+    finally:
+        invoke([launcher, "session", "shutdown"], first, env, required_stdout="skipped 0 busy")
+    print(f"ordinary Cargo resolution, cache hit, package and path replacement passed ({workers} workers)")
+
+
 def check_embedded_debug(launcher, root, base, release):
     """Share DWARF across roots and compare final ELF bytes at the consumer path."""
     home, tree = root / "home", root / "app"
@@ -393,13 +557,23 @@ def main():
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--codegen-only", action="store_true")
     group.add_argument("--debug-only", action="store_true")
+    group.add_argument("--resolution-only", action="store_true")
     args = parser.parse_args()
     env = {k: v for k, v in benchmark.environment(STABLE).items()
            if not k.startswith("SCCACHE") and k != "RUST_LOG"}
+    if args.resolution_only:
+        if not args.launcher.with_name("skyforge-session-v3").is_file():
+            parser.error("--resolution-only needs the prepared launcher from tools/rustc.py --stable session-setup")
+        for workers in (0, 1):
+            with tempfile.TemporaryDirectory(prefix="sf-resolution-") as tmp:
+                check_resolution(args.launcher.resolve(), Path(tmp).resolve(), env, workers)
+        return
     if args.debug_only:
         host = subprocess.check_output(["rustc", "-vV"], env=env, text=True)
         if "host: x86_64-unknown-linux-gnu" not in host.splitlines():
             parser.error("--debug-only requires x86_64-unknown-linux-gnu")
+        with tempfile.TemporaryDirectory(prefix="sf-registry-paths-") as tmp:
+            check_registry_paths(args.launcher.resolve(), Path(tmp).resolve(), env)
         for release in (True, False):
             with tempfile.TemporaryDirectory(prefix="sf-debug-") as tmp:
                 check_embedded_debug(args.launcher.resolve(), Path(tmp).resolve(), env, release)

@@ -197,6 +197,10 @@ Unchanged requests went from 26 → 2 ms. The extra host and compiler
 cost memory. The sampled anonymous peak rose from 33.3 to 36.7 MiB,
 and the idle footprint rose from 9.5 to 20.2 MiB.
 
+> **Benchmark correction.** The two ripgrep runs below charged stock
+> Cargo for [three extra compiler probes](probes.md) on each request.
+> Use the [updated comparison](dependencies.md) for current timings.
+
 We then compared two simultaneous ripgrep builds with stock incremental
 Cargo on WSL2. Each arm had two CPUs, its own 3 GiB cgroup and no swap.
 Neither reported a limit event or OOM kill. Both sides used Cargo's
@@ -208,8 +212,9 @@ the runtime checks. Each row is the median of four pairs.
 | [Skyforge first](rg-compact-linux.jsonl) | 374.8 → 365.0 | 698.8 → 666.1 | 455 → 480 | 85 → 80 | 225.8 → 201.2 | 42.8 → 8.4 |
 | [Cargo first](rg-compact-reverse-linux.jsonl) | 388.1 → 379.5 | 713.3 → 686.3 | 460 → 500 | 90 → 90 | 229.6 → 199.6 | 41.8 → 9.4 |
 
-The large gain here is in starting an unchanged request. Both edit
-medians improved by about 2–3%, and sampled compiler CPU increased.
+The earlier measurements suggested a 2–3% edit speedup. With the probe
+cache working, one setup order showed a small slowdown and the other
+a 3.3% improvement. Unchanged requests benefited in both orders.
 Two idle Cargo sessions retained 19.3–19.5 MiB of anonymous memory
 after the edits. No build processes remained after expiry. Total
 peak cgroup charges went from 843 to 966 MiB with Skyforge first,
